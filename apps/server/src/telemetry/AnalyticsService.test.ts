@@ -73,6 +73,7 @@ const SentBatch = Schema.fromJsonString(
         properties: Schema.Struct({
           telemetryChannel: Schema.String,
           installId: Schema.optionalKey(Schema.String),
+          serverOs: Schema.optionalKey(Schema.String),
           ownerSource: Schema.optionalKey(Schema.String),
           observedBy: Schema.optionalKey(Schema.String),
         }),
@@ -250,7 +251,7 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))("AnalyticsService
     { name: "off", startupConfig: {}, resolvesIdentity: false },
     { name: "on", startupConfig: { T3CODE_TELEMETRY_ENABLED: true }, resolvesIdentity: true },
   ])(
-    "reads provider login files and server owners only while telemetry is $name",
+    "reads the anonymous id and server owners only while telemetry is $name, and never provider login files",
     ({ startupConfig, resolvesIdentity }) =>
       Effect.gen(function* () {
         const home = "/tmp/t3-telemetry-test-home";
@@ -286,7 +287,7 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))("AnalyticsService
               "server",
             );
             yield* analytics.flush;
-            // The anonymous id is written by the same identity lookup that reads the login files.
+            // The anonymous id is written by the identity lookup, which telemetry being off skips.
             anonymousIdCreated = yield* fileSystem.exists(anonymousIdPath).pipe(Effect.orDie);
           }),
           undefined,
@@ -295,7 +296,7 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))("AnalyticsService
         );
         assert.deepEqual(
           reads.filter((path) => path.startsWith(home)),
-          resolvesIdentity ? [`${home}/.codex/auth.json`, `${home}/.claude.json`] : [],
+          [],
         );
         assert.equal(anonymousIdCreated, resolvesIdentity);
         assert.equal(ownersResolved, resolvesIdentity);
@@ -331,7 +332,7 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))("AnalyticsService
             const fileSystem = yield* FileSystem.FileSystem;
             const identityResolved = fileSystem.exists(anonymousIdPath).pipe(Effect.orDie);
             yield* analytics.record("test.consent");
-            // Recording never waits on the login-file reads; the first send does them.
+            // Recording never waits on the identity lookup; the first send does it.
             assert.isFalse(yield* identityResolved);
             // Resolved here so the flush fiber, which would not wait for file I/O under the test clock, finds it.
             yield* analytics.flush;
@@ -454,6 +455,52 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))("AnalyticsService
       }),
   );
 
+  it.effect("sends nothing while DO_NOT_TRACK is set", () =>
+    Effect.gen(function* () {
+      const env: NodeJS.ProcessEnv = { DO_NOT_TRACK: "1" };
+      const batches = yield* sendFor(
+        0,
+        respondWithStatus(204),
+        Effect.gen(function* () {
+          const analytics = yield* AnalyticsService.AnalyticsService;
+          yield* analytics.record("test.do-not-track");
+          yield* analytics.flush;
+          env.DO_NOT_TRACK = "0";
+          yield* analytics.record("test.allowed");
+          yield* analytics.flush;
+        }),
+      ).pipe(Effect.provideService(HostProcess.Environment, env));
+      assert.deepEqual(
+        batches.flat().map((event) => event.event),
+        ["test.allowed"],
+      );
+    }),
+  );
+
+  it.effect("sends an anonymous event under its own id and without the install id", () =>
+    Effect.gen(function* () {
+      const batches = yield* sendFor(
+        0,
+        respondWithStatus(204),
+        Effect.gen(function* () {
+          const analytics = yield* AnalyticsService.AnalyticsService;
+          yield* analytics.record("test.linked");
+          yield* analytics.record("test.anonymous", {}, { anonymous: true });
+          yield* analytics.flush;
+        }),
+      );
+      assert.equal(batches.length, 2);
+      const [linked, anonymous] = batches.map(([event]) => event);
+
+      assert.isDefined(linked?.properties.installId);
+      assert.isDefined(linked?.properties.serverOs);
+      assert.equal(anonymous?.distinct_id, anonymous?.uuid);
+      assert.notEqual(anonymous?.distinct_id, linked?.distinct_id);
+      assert.isUndefined(anonymous?.properties.installId);
+      assert.isUndefined(anonymous?.properties.serverOs);
+    }),
+  );
+
   it.effect("client owner reports cannot use up the server's owner cap", () =>
     Effect.gen(function* () {
       const batches = yield* sendFor(
@@ -519,6 +566,17 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))("AnalyticsService
         });
         assert.deepEqual(denied, []);
       }),
+  );
+
+  it.effect("sends nothing on a CI runner unless the environment opts in", () =>
+    Effect.gen(function* () {
+      const onCi = (startupConfig: Parameters<typeof analyticsLayerWith>[2]) =>
+        sendFor(1, respondWithStatus(204), recordTwentyEvents, undefined, startupConfig).pipe(
+          Effect.provideService(HostProcess.Environment, { GITHUB_ACTIONS: "true" }),
+        );
+      assert.deepEqual(yield* onCi({}), []);
+      assert.equal((yield* onCi({ T3CODE_TELEMETRY_ENABLED: true })).length, 1);
+    }),
   );
 
   it.effect("drops a batch the endpoint rejects without sending it again", () =>
