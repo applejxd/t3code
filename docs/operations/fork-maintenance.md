@@ -21,6 +21,10 @@ fork の重複を消します。意図が反映されていなければ、新し
   `docs/user/providers-pi.md` の Background Jobs。
 - 取り込み時: upstream は v0.1.11（#38582）で同じ `backgroundTasksEndWithProcess: true` を足しました。
   宣言は upstream の 1 つにまとめ、`hasPendingBackgroundWork` の `|| backgroundJobs.size > 0` は残します。
+  v0.1.12 は、同じ 2 つの関数に pi-subagents の非同期 run（`piAsyncRuns`、`hasPendingBackgroundWorkForThread` の
+  第 2 引数 `probe`）を足しました。fork の条件と upstream の条件を `||` で両方残します。upstream は、Pi の終了を
+  「何も進行中でない idle 終了」と判定する `idle` に `piAsyncRuns.size === 0` を入れたので、`backgroundJobs.size === 0` も
+  同じ式に足します（ジョブが走る間の終了は、停止ではなく失敗として扱います）。
 
 ### 2. Pi のアイドル pin を最大 7 日にする（`a82f2317`）
 
@@ -117,10 +121,11 @@ fork の重複を消します。意図が反映されていなければ、新し
   環境に頼らず、コードの既定を OFF にします。これを主たる防御とし、`T3CODE_TELEMETRY_ENABLED=false` は補助です。
   `T3CODE_TELEMETRY_ENABLED=true`（`Config.Boolean` が受け付ける `yes`・`on`・`1`・`y` も同じ）で従来どおり送ります
   （dev サーバでの試験用）。managed policy の `limits.telemetry=false` は有効化より優先します（upstream のまま）。
-- テレメトリ目的の読み取りも、無効の間は止めます。upstream は起動時に無条件で `~/.codex/auth.json`・`~/.claude.json` と、
-  secret store の Connect ユーザー ID を読み、`account_id`、`id_token` の `user_id`、`accountUuid`、Connect のユーザー ID
-  （と、マシンごとの `userID`）を SHA-256 にして、`distinct_id` と `install.owner_observed` に使います。fork では、識別子
-  （匿名 ID ファイルの作成を含む）を、起動時に有効なら起動時に（upstream と同じ）、そうでなければ最初の送信のときに解決し、
+- テレメトリ目的の読み取りも、無効の間は止めます。upstream は v0.1.11 まで、起動時に無条件で `~/.codex/auth.json`・
+  `~/.claude.json` と、secret store の Connect ユーザー ID を読んでいました。v0.1.12 は provider のログインファイルを
+  読まなくなり（識別子は匿名 ID ファイルのハッシュのみ。同じ意図なので upstream を優先し、fork のテストは「ログイン
+  ファイルを読まない」ことの確認に直しました）、残るのは、匿名 ID ファイル（作成を含む）と Connect ユーザー ID の読み取りです。
+  fork では、識別子（匿名 ID ファイルの作成を含む）を、起動時に有効なら起動時に（upstream と同じ）、そうでなければ最初の送信のときに解決し、
   完了した結果をキャッシュします（`Effect.cached`。タイムアウトした解決は、バックオフの後の送信でやり直します）。
   解決の間に無効へ切り替わったときは、解決の後に有効かどうかをもう一度確かめ、送りません。`record` と接続の処理は、識別子の読み取りを待ちません。解決中の defect は、警告を出して識別子を
   null にし、送信しません（型付きのエラーは upstream どおり、匿名 ID が `null` になるだけです）。起動時のサーバの owner 読み取りは、
@@ -132,7 +137,7 @@ fork の重複を消します。意図が反映されていなければ、新し
   2 か所の `Config.withDefault(false)`。確認待ちの間は起動時の値を使わず、確認後の環境で判定します。識別子の遅延解決と
   `recordOwners` も同じファイルです）、`apps/server/src/serverRuntimeStartup.ts`（owner 読み取りを Effect のまま渡す）、
   `packages/shared/src/otelEnvironment.ts` の `isRelayTracingEnabled`（`telemetry.value === true`）。テストは
-  `AnalyticsService.test.ts`（「not opted in」の行、デスクトップの確認後の opt-in、無効の間に認証情報を読まないこと）、`otelEnvironment.test.ts`、
+  `AnalyticsService.test.ts`（「not opted in」の行、デスクトップの確認後の opt-in、無効の間に識別子を読まないこと）、`otelEnvironment.test.ts`、
   `apps/desktop/src/ipc/methods/window.test.ts`。
 - 挙動の差: デスクトップの画面（renderer）の relay トレースは、最初の問い合わせの時点でプロセスの環境が opt-in していなければ
   `false` を返し、renderer はそれを保持します（以後に login シェルが opt-in しても変わりません）。それ以前にシェル探索が
@@ -143,7 +148,11 @@ fork の重複を消します。意図が反映されていなければ、新し
   upstream のままです（i18n 全言語に及ぶため直しません）。
 - 取り込み時: upstream がこれらの既定値や `isRelayTracingEnabled` を変えたら、同じ意図（既定 OFF）で当て直します。
   upstream が opt-in 化していたら、fork の変更を消します。`T3CODE_TELEMETRY_ENABLED` 未設定で ON を前提にする新しいテストは、
-  `true` を明示して直します。
+  `true` を明示して直します。v0.1.12 は、CI 環境（`CI` など）では既定 OFF、`DO_NOT_TRACK=1` では明示的な有効化があっても OFF に
+  しました（`isCiEnvironment`、`isDoNotTrackSet`。既定は ON のまま）。fork は既定 OFF のまま、`DO_NOT_TRACK` の判定
+  （`telemetryEnabled`、`isRelayTracingEnabled`、起動時の識別子の解決）だけを upstream から取り入れ、CI の判定は
+  使いません（未設定は CI でなくても OFF のため）。`record` が返す真偽（`anonymous` オプションの upstream の追加）は、
+  telemetry が無効のときだけ `false` です。識別子の解決が `null` に終わる送信は、`record` の時点では分からないので `true` のままです。
 
 ## upstream の取り込み手順
 
