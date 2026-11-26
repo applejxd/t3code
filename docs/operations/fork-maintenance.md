@@ -153,6 +153,8 @@ fork の重複を消します。意図が反映されていなければ、新し
   （`telemetryEnabled`、`isRelayTracingEnabled`、起動時の識別子の解決）だけを upstream から取り入れ、CI の判定は
   使いません（未設定は CI でなくても OFF のため）。`record` が返す真偽（`anonymous` オプションの upstream の追加）は、
   telemetry が無効のときだけ `false` です。識別子の解決が `null` に終わる送信は、`record` の時点では分からないので `true` のままです。
+  v0.1.13 は送信先の設定名を `T3CODE_POSTHOG_KEY`・`T3CODE_POSTHOG_HOST` から `T3CODE_TELEMETRY_KEY`・`T3CODE_TELEMETRY_HOST` に変えました
+  （`AnalyticsService.test.ts` の衝突は、fork の `startupConfig` と `env` を残し、新しい名前に揃えて解決しました）。
 
 ## upstream の取り込み手順
 
