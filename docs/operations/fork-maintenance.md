@@ -320,6 +320,10 @@ R=applejxd/t3code; V=0.1.11-fork.1
    gh workflow disable release-fork.yml -R $R                        # 完了後
    ```
 
+   GitHub Actions の `macos-15` ランナー障害（[actions/runner-images#15291](https://github.com/actions/runner-images/issues/15291)）で
+   `Build macOS arm64` が 15 分タイムアウトし続ける場合のみ、`-f skip_macos=true` を付けて Linux + Windows の 7 ファイルで
+   出せます（既定は `false` なので、ランナー復帰後はそのまま通常どおり macOS 込みになります）。
+
    有効な間は、`v*-fork.*` のタグを push しないでください（ビルドが走ります）。run が実行中のまま無効にした場合の挙動は
    未確認です（v0.1.11 では、完了の約 1 分前に無効にしても、run は最後まで成功しました）。
 

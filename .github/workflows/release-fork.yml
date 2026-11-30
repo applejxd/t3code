@@ -61,6 +61,11 @@ on:
         required: false
         default: true
         type: boolean
+      skip_macos:
+        description: "Skip the macOS arm64 CLI build (workaround when GitHub-hosted macOS runners are unavailable)."
+        required: false
+        default: false
+        type: boolean
 
 # Per version, so two quick tags both run instead of the second replacing the first in the queue.
 concurrency:
@@ -82,6 +87,8 @@ jobs:
       version: ${{ steps.meta.outputs.version }}
       tag: ${{ steps.meta.outputs.tag }}
       draft: ${{ steps.meta.outputs.draft }}
+      skip_macos: ${{ steps.meta.outputs.skip_macos }}
+      cli_matrix: ${{ steps.meta.outputs.cli_matrix }}
       clerk_publishable_key: ${{ steps.meta.outputs.clerk_publishable_key }}
       clerk_jwt_template: ${{ steps.meta.outputs.clerk_jwt_template }}
       clerk_cli_oauth_client_id: ${{ steps.meta.outputs.clerk_cli_oauth_client_id }}
@@ -99,15 +106,18 @@ jobs:
         env:
           DISPATCH_VERSION: ${{ inputs.version }}
           DISPATCH_DRAFT: ${{ inputs.draft }}
+          DISPATCH_SKIP_MACOS: ${{ inputs.skip_macos }}
         run: |
           set -euo pipefail
 
           if [[ "$GITHUB_EVENT_NAME" == "workflow_dispatch" ]]; then
             raw="$DISPATCH_VERSION"
             draft="$DISPATCH_DRAFT"
+            skip_macos="$DISPATCH_SKIP_MACOS"
           else
             raw="$GITHUB_REF_NAME"
             draft=false
+            skip_macos=false
           fi
           version="${raw#v}"
           # x.y.z-fork.n only: the installers look for exactly this form, and it
@@ -140,10 +150,19 @@ jobs:
             fi
           done
 
+          linux_entries='{"label":"Linux x64","runner":"ubuntu-24.04","platform":"linux","arch":"x64","rust_target":"x86_64-unknown-linux-gnu","resource_key":"linux-x64"},{"label":"Linux arm64","runner":"ubuntu-24.04-arm","platform":"linux","arch":"arm64","rust_target":"aarch64-unknown-linux-gnu","resource_key":"linux-arm64"}'
+          if [[ "$skip_macos" == "true" ]]; then
+            cli_matrix="[${linux_entries}]"
+          else
+            cli_matrix="[${linux_entries},{\"label\":\"macOS arm64\",\"runner\":\"macos-15\",\"platform\":\"mac\",\"arch\":\"arm64\",\"rust_target\":\"aarch64-apple-darwin\",\"resource_key\":\"darwin-arm64\"}]"
+          fi
+
           {
             echo "version=$version"
             echo "tag=$tag"
             echo "draft=$draft"
+            echo "skip_macos=$skip_macos"
+            echo "cli_matrix=$cli_matrix"
             echo "clerk_publishable_key=$clerk_publishable_key"
             echo "clerk_jwt_template=$clerk_jwt_template"
             echo "clerk_cli_oauth_client_id=$clerk_cli_oauth_client_id"
@@ -222,25 +241,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        include:
-          - label: Linux x64
-            runner: ubuntu-24.04
-            platform: linux
-            arch: x64
-            rust_target: x86_64-unknown-linux-gnu
-            resource_key: linux-x64
-          - label: Linux arm64
-            runner: ubuntu-24.04-arm
-            platform: linux
-            arch: arm64
-            rust_target: aarch64-unknown-linux-gnu
-            resource_key: linux-arm64
-          - label: macOS arm64
-            runner: macos-15
-            platform: mac
-            arch: arm64
-            rust_target: aarch64-apple-darwin
-            resource_key: darwin-arm64
+        include: ${{ fromJson(needs.preflight.outputs.cli_matrix) }}
     env:
       T3CODE_CLERK_PUBLISHABLE_KEY: ${{ needs.preflight.outputs.clerk_publishable_key }}
       T3CODE_CLERK_JWT_TEMPLATE: ${{ needs.preflight.outputs.clerk_jwt_template }}
@@ -413,17 +414,22 @@ jobs:
         shell: bash
         env:
           VERSION: ${{ needs.preflight.outputs.version }}
+          SKIP_MACOS: ${{ needs.preflight.outputs.skip_macos }}
         run: |
           set -euo pipefail
           cd release-assets
           ls -l
+          expected=(
+            "t3-${VERSION}-linux-x64.tar.gz"
+            "t3-${VERSION}-linux-arm64.tar.gz"
+            "t3-${VERSION}-win32-x64.zip"
+            "T3-Code-${VERSION}-x64.exe"
+          )
+          if [[ "$SKIP_MACOS" != "true" ]]; then
+            expected+=("t3-${VERSION}-darwin-arm64.tar.gz")
+          fi
           missing=0
-          for file in \
-            "t3-${VERSION}-linux-x64.tar.gz" \
-            "t3-${VERSION}-linux-arm64.tar.gz" \
-            "t3-${VERSION}-darwin-arm64.tar.gz" \
-            "t3-${VERSION}-win32-x64.zip" \
-            "T3-Code-${VERSION}-x64.exe"; do
+          for file in "${expected[@]}"; do
             if [[ ! -f "$file" ]]; then
               echo "::error::Missing release asset $file"
               missing=1
