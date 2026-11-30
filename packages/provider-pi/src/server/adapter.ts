@@ -67,12 +67,12 @@ import { turnScopedSelectionTransition } from "@t3tools/provider-core/server/sel
 import {
   findReportedPiModel,
   makePiRpcConnection,
+  PiRpcError,
   resolvePiModelSlug,
   piRecordField as recordField,
   piRecordNumber as recordNumber,
   piRecordString as recordString,
   type PiRpcConnection,
-  type PiRpcError,
   type PiRpcRecord,
 } from "./rpc.ts";
 import {
@@ -80,7 +80,11 @@ import {
   materializePiT3McpExtension,
   resolvePiLaunchArgs,
 } from "./mcpInjection.ts";
-import { PI_FILE_CHANGE_TOOLS, PI_T3_SERVICE_TIER_COMMAND } from "./mcpExtensionSource.ts";
+import {
+  PI_FILE_CHANGE_TOOLS,
+  PI_T3_SERVICE_TIER_COMMAND,
+  PI_T3_TRUST_RESTART_STATUS_KEY,
+} from "./mcpExtensionSource.ts";
 import { PI_STANDARD_SERVICE_TIER } from "./modelCapabilities.ts";
 
 export const PI_PROVIDER = ProviderDriverKind.make("pi");
@@ -404,6 +408,11 @@ interface ActivePiTurn {
   rejectedPromptFailure: ReturnType<typeof makeProviderFailure> | null;
   /** Steers Pi queued in send order; it reads them at a step boundary, after running tools return. */
   readonly unreadSteers: Array<MessageId>;
+  readonly initialPromptRecord: PiRpcRecord | null;
+  pendingTrustRestart: {
+    readonly mode: "saved" | "approve" | "no-approve";
+    readonly replayPrompt: boolean;
+  } | null;
   stopTreeRefs?: PiTurnTreeRefs | null;
   /** The provider/model Pi reported on its latest assistant message. */
   reportedModel?: string;
@@ -548,7 +557,11 @@ export const makePiAdapterV2 = Effect.fn("makePiAdapterV2")(function* (
         (yield* sessionHeaderNamesCwd(input.initialNativeThreadId))
           ? input.initialNativeThreadId
           : undefined;
-      const startConnection = Effect.fnUntraced(function* (sessionPath?: string) {
+      let sessionTrustOverride: "approve" | "no-approve" | undefined = undefined;
+      const startConnection = Effect.fnUntraced(function* (
+        sessionPath?: string,
+        trustOverride: "approve" | "no-approve" | undefined = sessionTrustOverride,
+      ) {
         const connectionScope = yield* Scope.fork(scope, "sequential");
         return yield* Effect.gen(function* () {
           const launch = buildPiRpcLaunch({
@@ -558,6 +571,7 @@ export const makePiAdapterV2 = Effect.fn("makePiAdapterV2")(function* (
             mcpSession,
             extensionPath,
             sessionPath,
+            trustOverride,
             runtimeMode: input.runtimePolicy.runtimeMode,
           });
           const scopedLaunch = yield* agentScope.wrap({
@@ -617,6 +631,8 @@ export const makePiAdapterV2 = Effect.fn("makePiAdapterV2")(function* (
       const initialActivationDone = yield* Deferred.make<void>();
       let initialActivationPending = initialSessionPath !== undefined;
       let initialRequestStarted = false;
+      let connectionReplacement: Deferred.Deferred<void> | null = null;
+      let restartingForTrust = false;
       const now = yield* DateTime.now;
       let sessionEntity: OrchestrationV2ProviderSession = {
         id: input.providerSessionId,
@@ -2364,6 +2380,23 @@ export const makePiAdapterV2 = Effect.fn("makePiAdapterV2")(function* (
         }
         // A native wake may wait for a turn owner; status belongs to the live session immediately.
         if (event["type"] === "extension_ui_request" && event["method"] === "setStatus") {
+          if (recordString(event, "statusKey") === PI_T3_TRUST_RESTART_STATUS_KEY) {
+            const rawPayload = recordString(event, "statusText");
+            const decoded =
+              rawPayload === undefined
+                ? undefined
+                : Option.getOrUndefined(decodePiJson(rawPayload));
+            const mode = recordString(decoded, "mode");
+            const replayPrompt = recordField(decoded, "replayPrompt") === true;
+            const turn = threadState?.activeTurn ?? null;
+            if (
+              turn !== null &&
+              (mode === "saved" || mode === "approve" || mode === "no-approve")
+            ) {
+              turn.pendingTrustRestart = { mode, replayPrompt };
+            }
+            return;
+          }
           yield* updateExtensionStatus(event);
           return;
         }
@@ -2795,6 +2828,32 @@ export const makePiAdapterV2 = Effect.fn("makePiAdapterV2")(function* (
                 responseTurn.unreadSteers.push(pendingPrompt.messageId);
                 yield* emitSteerStatus(responseTurn, pendingPrompt.messageId, "pending");
               }
+              if (
+                pendingPrompt !== undefined &&
+                responseTurn !== null &&
+                responseTurn.pendingTrustRestart !== null &&
+                !responseTurn.interrupted &&
+                !closed &&
+                !stopRequested &&
+                state !== null
+              ) {
+                const restartSpec = responseTurn.pendingTrustRestart;
+                responseTurn.pendingTrustRestart = null;
+                if (pendingPrompt.kind === "steer") {
+                  yield* emitSystemNotice(
+                    responseTurn,
+                    `project-trust-steer-pending:${responseTurn.providerTurn.id}:${responseTurn.nextItemOrdinal}`,
+                    "Project trust choice saved. Run /trust after the current turn completes to reload Pi.",
+                    "info",
+                  );
+                } else {
+                  restartingForTrust = true;
+                  yield* restartSessionForTrust(state, responseTurn, restartSpec).pipe(
+                    Effect.forkIn(scope),
+                  );
+                  return;
+                }
+              }
               // Consumed input may emit no agent_settled; probe idle behind preceding native events.
               if (
                 responseTurn !== null &&
@@ -2928,8 +2987,9 @@ export const makePiAdapterV2 = Effect.fn("makePiAdapterV2")(function* (
             Effect.catchTags({
               // Untraced: this runs inside the per-event pump loop.
               PiRpcError: Effect.fnUntraced(function* (error: PiRpcError) {
-                // Let activation replace the failed startup before publishing its transport error.
+                // Let activation or a planned restart swap in the replacement before failing the pump.
                 if (initialActivationPending) yield* Deferred.await(initialActivationDone);
+                if (connectionReplacement !== null) yield* Deferred.await(connectionReplacement);
                 if (activeConnection !== connection) return undefined;
                 return yield* error;
               }),
@@ -3489,6 +3549,211 @@ export const makePiAdapterV2 = Effect.fn("makePiAdapterV2")(function* (
         }
       });
 
+      // Reloading project trust requires a fresh Pi process; restart in place and replay the turn when needed.
+      const restartSessionForTrust = Effect.fn("PiAdapter.restartSessionForTrust")(function* (
+        state: PiThreadState,
+        turn: ActivePiTurn,
+        spec: {
+          readonly mode: "saved" | "approve" | "no-approve";
+          readonly replayPrompt: boolean;
+        },
+      ) {
+        const replacement = yield* Deferred.make<void>();
+        connectionReplacement = replacement;
+        const previousStarted = started;
+        const previousConnection = connection;
+        const previousOverride = sessionTrustOverride;
+        const nextOverride: "approve" | "no-approve" | undefined =
+          spec.mode === "saved" ? undefined : spec.mode;
+        let spawnedNext: {
+          readonly connection: PiRpcConnection;
+          readonly scope: Scope.Closeable;
+        } | null = null;
+        let swapped = false;
+        const restartResult = yield* Effect.gen(function* () {
+          const liveState = yield* previousConnection
+            .request({ type: "get_state" }, 2_000)
+            .pipe(Effect.orElseSucceed(() => undefined));
+          const resumeSessionPath =
+            recordString(liveState, "sessionFile") ??
+            state.providerThread.nativeThreadRef?.nativeId ??
+            undefined;
+          const canResumeOnDisk =
+            resumeSessionPath !== undefined &&
+            (yield* fileSystem.exists(resumeSessionPath).pipe(Effect.orElseSucceed(() => false)));
+          const nextStarted = yield* startConnection(
+            canResumeOnDisk ? resumeSessionPath : undefined,
+            nextOverride,
+          ).pipe(Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, spawner));
+          spawnedNext = nextStarted;
+          const nextConnection = nextStarted.connection;
+          const nextState = yield* nextConnection.request(
+            { type: "get_state" },
+            PI_SESSION_TIMEOUT_MS,
+          );
+          if (closed || stopRequested || turn.interrupted) {
+            yield* Scope.close(nextStarted.scope, Exit.void);
+            spawnedNext = null;
+            if (turn.interrupted && !closed && !stopRequested) {
+              yield* sessionEventPermit.withPermits(1)(
+                Effect.gen(function* () {
+                  if (state.activeTurn === turn && !closed) yield* finalizeTurn(state);
+                }),
+              );
+            }
+            return "aborted" as const;
+          }
+          // Swap connection before closing the old one so the pump stays alive on the new queue.
+          sessionTrustOverride = nextOverride;
+          started = nextStarted;
+          connection = nextConnection;
+          swapped = true;
+          appliedModel = null;
+          appliedThinking = null;
+          appliedSessionName = null;
+          baselineModel = null;
+          baselineThinking = null;
+          contextWindow = null;
+          discoveredModels = null;
+          serviceTierMayBeSet = false;
+          yield* sessionEventPermit.withPermits(1)(
+            Effect.gen(function* () {
+              const droppedSteerIds = new Set<MessageId>();
+              for (const pending of pendingPromptResponses.splice(0)) {
+                if (pending.kind === "steer" && pending.messageId !== undefined) {
+                  droppedSteerIds.add(pending.messageId);
+                }
+              }
+              pendingCompactResponses.length = 0;
+              for (const held of heldPrompts.splice(0)) {
+                if (held.kind === "steer" && held.messageId !== undefined) {
+                  droppedSteerIds.add(held.messageId);
+                }
+              }
+              rejectedHeldCount = 0;
+              nativeCompacting = false;
+              turn.manualCompactInFlight = false;
+              if (pendingPromptResponsesDrained !== null) {
+                yield* Deferred.succeed(pendingPromptResponsesDrained, undefined);
+                pendingPromptResponsesDrained = null;
+              }
+              for (const messageId of turn.unreadSteers.splice(0)) {
+                droppedSteerIds.add(messageId);
+              }
+              for (const messageId of droppedSteerIds) {
+                yield* emitSteerStatus(turn, messageId, "cancelled");
+              }
+              yield* endBackgroundJobs();
+              yield* clearExtensionStatuses();
+              yield* cancelPendingPrompts(yield* DateTime.now);
+            }),
+          );
+          yield* Queue.fail(
+            previousConnection.events,
+            new PiRpcError({ operation: "read", detail: "Pi restarted to apply project trust" }),
+          );
+          yield* Scope.close(previousStarted.scope, Exit.void);
+          yield* Deferred.succeed(replacement, undefined);
+          if (connectionReplacement === replacement) connectionReplacement = null;
+          yield* discoverModels();
+          const stateModel = recordField(nextState, "model");
+          const provider = recordString(stateModel, "provider");
+          const modelId = recordString(stateModel, "id");
+          if (provider !== undefined && modelId !== undefined) {
+            baselineModel = { provider, modelId };
+          }
+          baselineThinking = recordString(nextState, "thinkingLevel") ?? null;
+          appliedThinking = baselineThinking;
+          contextWindow = rememberModelContextWindow(stateModel);
+          const nextSessionFile = recordString(nextState, "sessionFile");
+          if (nextSessionFile !== undefined) {
+            const previousSessionFile = state.providerThread.nativeThreadRef?.nativeId;
+            if (previousSessionFile != null && previousSessionFile !== nextSessionFile) {
+              state.supersededSessionFiles.add(previousSessionFile);
+            }
+            lastNativeThreadId = nextSessionFile;
+            yield* updateProviderThread(state, {
+              nativeThreadRef: providerRef(nextSessionFile),
+            });
+          }
+          yield* applySelection(turn.turnInput.modelSelection);
+          yield* request({
+            type: "set_session_name",
+            name: turn.turnInput.appThread.title,
+          }).pipe(
+            Effect.tap(() =>
+              Effect.sync(() => (appliedSessionName = turn.turnInput.appThread.title)),
+            ),
+            Effect.ignore,
+          );
+          yield* sessionEventPermit.withPermits(1)(
+            Effect.gen(function* () {
+              if (closed || stopRequested || state.activeTurn !== turn) return;
+              if (turn.interrupted) {
+                yield* finalizeTurn(state);
+                return;
+              }
+              yield* emitSystemNotice(
+                turn,
+                `project-trust-reloaded:${turn.providerTurn.id}:${turn.nextItemOrdinal}`,
+                spec.mode === "approve"
+                  ? "Pi reloaded with project trust enabled for this session."
+                  : spec.mode === "no-approve"
+                    ? "Pi reloaded without project trust for this session."
+                    : "Pi reloaded with updated project trust settings.",
+                "info",
+              );
+              if (spec.replayPrompt && turn.initialPromptRecord !== null) {
+                turn.promptMayBeCommandOnly =
+                  recordString(turn.initialPromptRecord, "message")?.trimStart().startsWith("/") ??
+                  false;
+                restartingForTrust = false;
+                yield* sendPrompt({
+                  providerTurnId: turn.providerTurn.id,
+                  kind: "turn_start",
+                  record: turn.initialPromptRecord,
+                });
+                return;
+              }
+              restartingForTrust = false;
+              yield* finalizeTurn(state);
+            }),
+          );
+          return "ok" as const;
+        }).pipe(
+          Effect.ensuring(
+            Effect.gen(function* () {
+              if (!swapped && spawnedNext !== null) {
+                yield* Scope.close(spawnedNext.scope, Exit.void);
+                spawnedNext = null;
+              }
+              restartingForTrust = false;
+              yield* Deferred.succeed(replacement, undefined);
+              if (connectionReplacement === replacement) connectionReplacement = null;
+            }),
+          ),
+          Effect.exit,
+        );
+        if (Exit.isFailure(restartResult)) {
+          if (!swapped) sessionTrustOverride = previousOverride;
+          yield* sessionEventPermit.withPermits(1)(
+            Effect.gen(function* () {
+              if (state.activeTurn !== turn || closed || stopRequested) return;
+              if (turn.interrupted) {
+                yield* finalizeTurn(state, false);
+                return;
+              }
+              turn.failure = makeProviderFailure({
+                cause: restartResult.cause,
+                message: "Pi could not restart after updating project trust.",
+                class: "transport_error",
+              });
+              yield* finalizeTurn(state, false);
+            }),
+          );
+        }
+      });
+
       const resolvePromptPayload = Effect.fnUntraced(function* (
         text: string,
         attachments: ReadonlyArray<ChatAttachment>,
@@ -3684,6 +3949,16 @@ export const makePiAdapterV2 = Effect.fn("makePiAdapterV2")(function* (
               failure: null,
               rejectedPromptFailure: null,
               unreadSteers: [],
+              initialPromptRecord:
+                payload === null
+                  ? null
+                  : {
+                      type: "prompt",
+                      message: payload.message,
+                      streamingBehavior: "steer",
+                      ...(payload.images.length === 0 ? {} : { images: payload.images }),
+                    },
+              pendingTrustRestart: null,
             };
             // Lock only install/send/start events; correlated setup must leave the pump free for dialogs.
             while (true) {
@@ -3809,6 +4084,11 @@ export const makePiAdapterV2 = Effect.fn("makePiAdapterV2")(function* (
                 if (threadState?.activeTurn !== turn) {
                   return yield* protocolError(`Pi turn ${steerInput.providerTurnId} is not active`);
                 }
+                if (restartingForTrust) {
+                  return yield* protocolError(
+                    "Cannot steer while Pi is restarting to apply project trust",
+                  );
+                }
                 if (compactCommand !== null) {
                   turn.manualCompactInFlight = true;
                   yield* connection.send(compactRpcRecord(compactCommand));
@@ -3863,6 +4143,10 @@ export const makePiAdapterV2 = Effect.fn("makePiAdapterV2")(function* (
               return yield* protocolError(`Pi turn ${interruptInput.providerTurnId} is not active`);
             }
             turn.interrupted = true;
+            if (restartingForTrust && interruptInput.requestRuntimeRestart !== true) {
+              // restartSessionForTrust observes turn.interrupted and finalizes the turn cleanly.
+              return;
+            }
             if (
               interruptInput.requestRuntimeRestart === true ||
               turn.settleWhenIdle ||

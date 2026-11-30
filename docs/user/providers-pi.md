@@ -40,6 +40,6 @@ session as before.
 
 ## Troubleshooting
 
-- **Untrusted project folder**: If Pi skips project extensions/skills/MCP, run `pi` in that folder on the server (with the same `PI_CODING_AGENT_DIR` if set), run `/trust`, and start a new thread in that worktree. Add `--no-approve` to launch arguments to keep project files disabled without the notice.
+- **Untrusted project folder**: When an untrusted folder has project resources (`.pi/` or `.agents/skills`), Pi prompts in the composer on the first turn so you can trust the folder, its parent folder, trust for the current session only, or decline; choosing a trust option automatically restarts Pi and continues your turn. Run `/trust` at any time in chat to inspect, change, or clear project trust. Add `--no-approve` to launch arguments to keep project files disabled without prompting, or `--approve` to trust all folders.
 - **Discovery fails**: T3 Code keeps Pi usable with `Pi default` so an interactive session can handle startup prompts.
 - **Context window**: Enable **Settings → Appearance → Thread details → Context window** (some model providers report usage only after the first reply completes).

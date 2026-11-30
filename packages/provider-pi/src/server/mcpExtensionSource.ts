@@ -8,13 +8,16 @@ export const T3_MCP_URL_ENV = "T3_MCP_URL";
 export const T3_MCP_BEARER_ENV = "T3_MCP_BEARER_TOKEN";
 export const T3_PI_RUNTIME_MODE_ENV = "T3_PI_RUNTIME_MODE";
 export const T3_PI_MCP_EXTENSION_PATH_ENV = "T3_PI_MCP_EXTENSION_PATH";
+export const T3_PI_TRUST_OVERRIDE_ENV = "T3_PI_TRUST_OVERRIDE";
 export const PI_T3_SERVICE_TIER_COMMAND = "t3-service-tier";
+export const PI_T3_TRUST_COMMAND = "trust";
+export const PI_T3_TRUST_RESTART_STATUS_KEY = "t3-project-trust-restart";
 
 // These tools trigger file-change approvals, bypassed by Auto-accept edits.
 export const PI_FILE_CHANGE_TOOLS = ["edit", "write"] as const;
 
 export const PI_T3_MCP_EXTENSION_SOURCE = `\
-import { stripFrontmatter, type ExtensionAPI, type ExtensionContext } from "@earendil-works/pi-coding-agent";
+import { getAgentDir, ProjectTrustStore, stripFrontmatter, type ExtensionAPI, type ExtensionContext } from "@earendil-works/pi-coding-agent";
 import * as NodeCrypto from "node:crypto";
 import * as NodeFSP from "node:fs/promises";
 import * as NodePath from "node:path";
@@ -24,9 +27,12 @@ const URL_ENV = ${JSON.stringify(T3_MCP_URL_ENV)};
 const TOKEN_ENV = ${JSON.stringify(T3_MCP_BEARER_ENV)};
 const RUNTIME_MODE_ENV = ${JSON.stringify(T3_PI_RUNTIME_MODE_ENV)};
 const EXTENSION_PATH_ENV = ${JSON.stringify(T3_PI_MCP_EXTENSION_PATH_ENV)};
+const TRUST_OVERRIDE_ENV = ${JSON.stringify(T3_PI_TRUST_OVERRIDE_ENV)};
 const ORCHESTRATION_INSTRUCTIONS = ${JSON.stringify(T3_CODE_ORCHESTRATION_INSTRUCTIONS.trim())};
 const PULL_REQUEST_LINKING_INSTRUCTIONS = ${JSON.stringify(PULL_REQUEST_LINKING_INSTRUCTIONS)};
 const SERVICE_TIER_COMMAND = ${JSON.stringify(PI_T3_SERVICE_TIER_COMMAND)};
+const TRUST_COMMAND = ${JSON.stringify(PI_T3_TRUST_COMMAND)};
+const TRUST_RESTART_STATUS_KEY = ${JSON.stringify(PI_T3_TRUST_RESTART_STATUS_KEY)};
 const PROTOCOL = "2025-06-18";
 const READ_ONLY_TOOLS = new Set(["read", "grep", "find", "ls"]);
 const FILE_CHANGE_TOOLS = new Set(${JSON.stringify(PI_FILE_CHANGE_TOOLS)});
@@ -253,23 +259,240 @@ function createMcpClient(endpoint: string, token: string) {
 }
 
 export default async function t3McpExtension(pi: ExtensionAPI) {
-  // RPC has no trust prompt, so Pi skips an untrusted folder's protected resources. Session
-  // replacement reruns this factory without project_trust, and T3 drops notices outside a turn,
-  // so check each session's first turn. An explicit --no-approve is deliberate and stays quiet.
-  let projectTrustChecked = false;
-  pi.on("before_agent_start", (_event, ctx) => {
-    if (projectTrustChecked) return;
-    projectTrustChecked = true;
-    if (ctx.isProjectTrusted() || process.argv.some((arg) => arg === "--no-approve" || arg === "-na")) return;
-    ctx.ui.notify(
-      \`Pi did not load project settings, extensions, skills, prompts, MCP servers or system prompt files for \${ctx.cwd} because the folder is not trusted. To load them, run the configured Pi binary there with the same PI_CODING_AGENT_DIR (if set), trust the folder or its parent with /trust, then start a new thread in that same worktree. To trust every project, add --approve to Pi's launch arguments in T3 Code settings; to keep them off without this notice, add --no-approve.\`,
-      "warning",
+  // Ignore --approve / --no-approve injected by T3 itself for a session-only choice.
+  const hasUserCliTrustFlag = (flag: "approve" | "no-approve") => {
+    if (env(TRUST_OVERRIDE_ENV) === flag) return false;
+    return process.argv.some((arg) =>
+      flag === "approve"
+        ? arg === "--approve" || arg === "-a"
+        : arg === "--no-approve" || arg === "-na",
     );
+  };
+
+  const openTrustStore = () => {
+    if (typeof ProjectTrustStore !== "function" || typeof getAgentDir !== "function") {
+      return undefined;
+    }
+    try {
+      return new ProjectTrustStore(getAgentDir());
+    } catch {
+      return undefined;
+    }
+  };
+
+  type TrustChoiceAction =
+    | { readonly kind: "save"; readonly trusted: boolean; readonly updates: ReadonlyArray<{ readonly path: string; readonly decision: boolean | null }>; readonly savedPath: string; readonly label: string }
+    | { readonly kind: "clear"; readonly path: string; readonly label: string }
+    | { readonly kind: "session"; readonly trusted: boolean; readonly label: string };
+
+  const buildTrustChoices = (
+    cwd: string,
+    options: { readonly includeSessionOnly: boolean; readonly savedEntry: { readonly path: string; readonly decision: boolean } | null },
+  ): ReadonlyArray<TrustChoiceAction> => {
+    const parentPath = NodePath.dirname(cwd);
+    const hasParent = parentPath !== cwd;
+    const choices: TrustChoiceAction[] = [
+      {
+        kind: "save",
+        trusted: true,
+        updates: [{ path: cwd, decision: true }],
+        savedPath: cwd,
+        label: "Trust this folder",
+      },
+    ];
+    if (hasParent) {
+      choices.push({
+        kind: "save",
+        trusted: true,
+        updates: [
+          { path: parentPath, decision: true },
+          { path: cwd, decision: null },
+        ],
+        savedPath: parentPath,
+        label: \`Trust parent folder (\${parentPath})\`,
+      });
+    }
+    if (options.includeSessionOnly) {
+      choices.push({
+        kind: "session",
+        trusted: true,
+        label: "Trust (this session only)",
+      });
+    }
+    choices.push({
+      kind: "save",
+      trusted: false,
+      updates: [{ path: cwd, decision: false }],
+      savedPath: cwd,
+      label: "Do not trust",
+    });
+    if (options.includeSessionOnly) {
+      choices.push({
+        kind: "session",
+        trusted: false,
+        label: "Continue without trusting (this session only)",
+      });
+    }
+    if (options.savedEntry !== null) {
+      choices.push({
+        kind: "clear",
+        path: options.savedEntry.path,
+        label: \`Clear saved decision (\${options.savedEntry.path})\`,
+      });
+    }
+    return choices;
+  };
+
+  const requestTrustRestart = (
+    ctx: ExtensionContext,
+    payload: { readonly mode: "saved" | "approve" | "no-approve"; readonly replayPrompt: boolean },
+  ) => {
+    ctx.ui.setStatus(TRUST_RESTART_STATUS_KEY, JSON.stringify(payload));
+  };
+
+  const applyTrustSelection = (
+    ctx: ExtensionContext,
+    choice: TrustChoiceAction,
+    replayPrompt: boolean,
+  ): "restarting" | "continue" => {
+    const currentlyTrusted = typeof ctx.isProjectTrusted === "function" ? ctx.isProjectTrusted() : true;
+    if (choice.kind === "session") {
+      if (choice.trusted && !currentlyTrusted) {
+        requestTrustRestart(ctx, { mode: "approve", replayPrompt });
+        return "restarting";
+      }
+      if (!choice.trusted && currentlyTrusted) {
+        requestTrustRestart(ctx, { mode: "no-approve", replayPrompt });
+        return "restarting";
+      }
+      return "continue";
+    }
+    const store = openTrustStore();
+    if (store === undefined) {
+      ctx.ui.notify(
+        \`Pi could not update trust.json for \${ctx.cwd}. Run Pi in a terminal there and use /trust.\`,
+        "warning",
+      );
+      return "continue";
+    }
+    try {
+      if (choice.kind === "clear") {
+        store.setMany([{ path: choice.path, decision: null }]);
+        if (currentlyTrusted || env(TRUST_OVERRIDE_ENV) !== undefined) {
+          requestTrustRestart(ctx, { mode: "saved", replayPrompt });
+          return "restarting";
+        }
+        ctx.ui.notify(\`Cleared saved project trust decision for \${choice.path}.\`, "info");
+        return "continue";
+      }
+      store.setMany([...choice.updates]);
+      const needsRestart = choice.trusted !== currentlyTrusted || env(TRUST_OVERRIDE_ENV) !== undefined;
+      if (needsRestart) {
+        if (choice.trusted && hasUserCliTrustFlag("no-approve")) {
+          ctx.ui.notify(
+            \`Saved trust for \${choice.savedPath}, but --no-approve in Pi launch arguments overrides saved trust.\`,
+            "warning",
+          );
+          return "continue";
+        }
+        if (!choice.trusted && hasUserCliTrustFlag("approve")) {
+          ctx.ui.notify(
+            \`Saved untrusted decision for \${choice.savedPath}, but --approve in Pi launch arguments overrides saved trust.\`,
+            "warning",
+          );
+          return "continue";
+        }
+        requestTrustRestart(ctx, { mode: "saved", replayPrompt });
+        return "restarting";
+      }
+      ctx.ui.notify(
+        choice.trusted
+          ? \`Saved project trust for \${choice.savedPath}.\`
+          : \`Saved do-not-trust decision for \${choice.savedPath}.\`,
+        "info",
+      );
+      return "continue";
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
+      ctx.ui.notify(\`Failed to save Pi project trust: \${message}\`, "error");
+      return "continue";
+    }
+  };
+
+  // RPC has no startup trust prompt, so Pi skips an untrusted folder's protected resources.
+  // Prompt once on the first user turn when trust is still undecided, then let T3 restart Pi
+  // and replay the prompt if trust was granted. Explicit --no-approve or saved false stays quiet.
+  let projectTrustPrompted = false;
+  const maybePromptProjectTrust = async (ctx: ExtensionContext): Promise<"restarting" | "continue"> => {
+    if (projectTrustPrompted) return "continue";
+    projectTrustPrompted = true;
+    if (typeof ctx.isProjectTrusted !== "function" || ctx.isProjectTrusted()) return "continue";
+    if (hasUserCliTrustFlag("no-approve") || env(TRUST_OVERRIDE_ENV) === "no-approve") return "continue";
+    const store = openTrustStore();
+    if (store === undefined) {
+      ctx.ui.notify(
+        \`Pi did not load project settings, extensions, skills, prompts, MCP servers or system prompt files for \${ctx.cwd} because the folder is not trusted. To load them, run the configured Pi binary there with the same PI_CODING_AGENT_DIR (if set), trust the folder or its parent with /trust, then start a new thread in that same worktree. To trust every project, add --approve to Pi's launch arguments in T3 Code settings; to keep them off without this notice, add --no-approve.\`,
+        "warning",
+      );
+      return "continue";
+    }
+    let savedEntry: { readonly path: string; readonly decision: boolean } | null = null;
+    try {
+      savedEntry = store.getEntry(ctx.cwd);
+    } catch {
+      savedEntry = null;
+    }
+    if (savedEntry?.decision === false) return "continue";
+    if (typeof ctx.ui?.select !== "function") return "continue";
+    const choices = buildTrustChoices(ctx.cwd, { includeSessionOnly: true, savedEntry: null });
+    const selectedLabel = await ctx.ui.select(
+      \`Trust project folder?\\n\${ctx.cwd}\\n\\nThis allows Pi to load project settings, extensions, skills, prompts, MCP servers, and system prompt files.\`,
+      choices.map((choice) => choice.label),
+    );
+    if (selectedLabel === undefined) return "continue";
+    const selected = choices.find((choice) => choice.label === selectedLabel);
+    if (selected === undefined) return "continue";
+    return applyTrustSelection(ctx, selected, true);
+  };
+
+  pi.registerCommand(TRUST_COMMAND, {
+    description: "Manage Pi project trust for this folder and reload project resources",
+    handler: async (_args, ctx) => {
+      const store = openTrustStore();
+      let savedEntry: { readonly path: string; readonly decision: boolean } | null = null;
+      if (store !== undefined) {
+        try {
+          savedEntry = store.getEntry(ctx.cwd);
+        } catch {
+          savedEntry = null;
+        }
+      }
+      const currentlyTrusted = typeof ctx.isProjectTrusted === "function" ? ctx.isProjectTrusted() : true;
+      const savedSummary =
+        savedEntry === null
+          ? "none"
+          : \`\${savedEntry.decision ? "trusted" : "untrusted"} (\${savedEntry.path})\`;
+      const choices = buildTrustChoices(ctx.cwd, { includeSessionOnly: true, savedEntry });
+      const selectedLabel = await ctx.ui.select(
+        \`Pi project trust for \${ctx.cwd}\\nCurrent session: \${currentlyTrusted ? "trusted" : "untrusted"} · Saved: \${savedSummary}\`,
+        choices.map((choice) => choice.label),
+      );
+      if (selectedLabel === undefined) return;
+      const selected = choices.find((choice) => choice.label === selectedLabel);
+      if (selected === undefined) return;
+      applyTrustSelection(ctx, selected, false);
+    },
   });
 
   // Keep skill chips in the request. Pi expands only one leading /skill:
   // command, so use its own frontmatter loader for every selected chip here.
   pi.on("input", async (event, ctx) => {
+    if (event.source !== "extension") {
+      const outcome = await maybePromptProjectTrust(ctx);
+      if (outcome === "restarting") {
+        return { action: "handled" };
+      }
+    }
     if (!event.text.includes("$")) return;
     const commands = pi.getCommands().filter((command) => command.source === "skill");
     const nativeSkill = /^\\/skill:([^ ]+)(?: |$)/.exec(event.text)?.[1];

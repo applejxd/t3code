@@ -57,7 +57,10 @@ import {
 } from "./adapter.ts";
 import { makePiRpcConnection, type PiRpcRecord } from "./rpc.ts";
 import { loadMcpBridge } from "./mcpBridge.testkit.ts";
-import { PI_T3_SERVICE_TIER_COMMAND } from "./mcpExtensionSource.ts";
+import {
+  PI_T3_SERVICE_TIER_COMMAND,
+  PI_T3_TRUST_RESTART_STATUS_KEY,
+} from "./mcpExtensionSource.ts";
 import { turnItemOutputText } from "../../../client-runtime/src/work-log/itemDetail.ts";
 
 const layerTest = Layer.mergeAll(
@@ -7935,6 +7938,338 @@ describe("PiAdapterV2", () => {
       const terminal = yield* takeEvent((event) => event.type === "turn.terminal");
       assert.isTrue(terminal.type === "turn.terminal" && terminal.status === "completed");
     }).pipe(Effect.scoped, Effect.provide(layerTest)),
+  );
+
+  it.effect(
+    "restarts Pi in place with --approve and replays the prompt after session-only project trust",
+    () =>
+      Effect.gen(function* () {
+        const firstFake = yield* makeFakePi;
+        const secondFake = yield* makeFakePi;
+        let spawns = 0;
+        const spawner = ChildProcessSpawner.make((command) => {
+          spawns += 1;
+          return (spawns === 1 ? firstFake : secondFake).spawner.spawn(command);
+        });
+        const adapter = yield* makePiAdapterV2({
+          instanceId: PI_INSTANCE_ID,
+          settings: { enabled: true, binaryPath: "pi", launchArgs: "", customModels: [] },
+          environment: {},
+        }).pipe(Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, spawner));
+        const runtime = yield* adapter.openSession({
+          threadId: THREAD_ID,
+          providerSessionId: SESSION_ID,
+          modelSelection: modelSelection("default"),
+          runtimePolicy,
+        });
+        const emitted = yield* Queue.unbounded<ProviderAdapter.ProviderAdapterV2Event>();
+        yield* runtime.events.pipe(
+          Stream.runForEach((event) => Queue.offer(emitted, event)),
+          Effect.forkScoped,
+        );
+        const takeEvent = (predicate: (event: ProviderAdapter.ProviderAdapterV2Event) => boolean) =>
+          Effect.gen(function* () {
+            while (true) {
+              const event = yield* Queue.take(emitted);
+              if (predicate(event)) return event;
+            }
+          });
+        const providerThread = yield* runtime.ensureThread({
+          threadId: THREAD_ID,
+          modelSelection: modelSelection("default"),
+          runtimePolicy,
+        });
+        firstFake.deferNextLifecycle("prompt");
+        yield* startTurn(runtime, providerThread, "default", [], "Run project checks");
+        const firstPrompt = yield* firstFake.takeRequest("prompt");
+        assert.equal(firstPrompt["message"], "Run project checks");
+
+        yield* firstFake.emit({
+          type: "extension_ui_request",
+          id: "trust-restart-signal",
+          method: "setStatus",
+          statusKey: PI_T3_TRUST_RESTART_STATUS_KEY,
+          statusText: JSON.stringify({ mode: "approve", replayPrompt: true }),
+        });
+        yield* firstFake.emit({
+          type: "response",
+          id: firstPrompt["id"],
+          command: "prompt",
+          success: true,
+          data: { disposition: "handled" },
+        });
+
+        const replayedPrompt = yield* secondFake.takeRequest("prompt");
+        assert.equal(replayedPrompt["message"], "Run project checks");
+        assert.include(secondFake.lastSpawn()?.args ?? [], "--approve");
+        assert.isFalse(
+          (runtime.providerSession.extensionStatuses ?? []).some(
+            (status) => status.key === PI_T3_TRUST_RESTART_STATUS_KEY,
+          ),
+        );
+
+        const notice = yield* takeEvent(
+          (event) =>
+            event.type === "turn_item.updated" &&
+            event.turnItem.type === "system_notice" &&
+            event.turnItem.message.includes("project trust enabled for this session"),
+        );
+        assert.equal(notice.type, "turn_item.updated");
+
+        yield* secondFake.emit({ type: "agent_start" });
+        yield* secondFake.emit({ type: "agent_settled" });
+        yield* secondFake.takeRequest("get_state");
+        const terminal = yield* takeEvent((event) => event.type === "turn.terminal");
+        assert.isTrue(terminal.type === "turn.terminal" && terminal.status === "completed");
+      }).pipe(Effect.scoped, Effect.provide(layerTest)),
+  );
+
+  it.effect("restarts Pi in place and settles the turn after /trust without prompt replay", () =>
+    Effect.gen(function* () {
+      const firstFake = yield* makeFakePi;
+      const secondFake = yield* makeFakePi;
+      let spawns = 0;
+      const spawner = ChildProcessSpawner.make((command) => {
+        spawns += 1;
+        return (spawns === 1 ? firstFake : secondFake).spawner.spawn(command);
+      });
+      const adapter = yield* makePiAdapterV2({
+        instanceId: PI_INSTANCE_ID,
+        settings: { enabled: true, binaryPath: "pi", launchArgs: "", customModels: [] },
+        environment: {},
+      }).pipe(Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, spawner));
+      const runtime = yield* adapter.openSession({
+        threadId: THREAD_ID,
+        providerSessionId: SESSION_ID,
+        modelSelection: modelSelection("default"),
+        runtimePolicy,
+      });
+      const emitted = yield* Queue.unbounded<ProviderAdapter.ProviderAdapterV2Event>();
+      yield* runtime.events.pipe(
+        Stream.runForEach((event) => Queue.offer(emitted, event)),
+        Effect.forkScoped,
+      );
+      const takeEvent = (predicate: (event: ProviderAdapter.ProviderAdapterV2Event) => boolean) =>
+        Effect.gen(function* () {
+          while (true) {
+            const event = yield* Queue.take(emitted);
+            if (predicate(event)) return event;
+          }
+        });
+      const providerThread = yield* runtime.ensureThread({
+        threadId: THREAD_ID,
+        modelSelection: modelSelection("default"),
+        runtimePolicy,
+      });
+      firstFake.deferNextLifecycle("prompt");
+      yield* startTurn(runtime, providerThread, "default", [], "/trust");
+      const trustPrompt = yield* firstFake.takeRequest("prompt");
+      assert.equal(trustPrompt["message"], "/trust");
+
+      yield* firstFake.emit({
+        type: "extension_ui_request",
+        id: "trust-cmd-signal",
+        method: "setStatus",
+        statusKey: PI_T3_TRUST_RESTART_STATUS_KEY,
+        statusText: JSON.stringify({ mode: "saved", replayPrompt: false }),
+      });
+      yield* firstFake.emit({
+        type: "response",
+        id: trustPrompt["id"],
+        command: "prompt",
+        success: true,
+        data: { disposition: "handled" },
+      });
+
+      const notice = yield* takeEvent(
+        (event) =>
+          event.type === "turn_item.updated" &&
+          event.turnItem.type === "system_notice" &&
+          event.turnItem.message.includes("updated project trust settings"),
+      );
+      assert.equal(notice.type, "turn_item.updated");
+      const terminal = yield* takeEvent((event) => event.type === "turn.terminal");
+      assert.isTrue(terminal.type === "turn.terminal" && terminal.status === "completed");
+      assert.equal(spawns, 2);
+      assert.notInclude(secondFake.lastSpawn()?.args ?? [], "--approve");
+      assert.isFalse(secondFake.allRequests().some((req) => req["type"] === "prompt"));
+    }).pipe(Effect.scoped, Effect.provide(layerTest)),
+  );
+
+  it.effect(
+    "finalizes the turn as interrupted and rejects steers when interrupted mid-trust-restart",
+    () =>
+      Effect.gen(function* () {
+        const firstFake = yield* makeFakePi;
+        const secondFake = yield* makeFakePi;
+        const secondStateStarted = yield* Deferred.make<void>();
+        secondFake.deferNextState(secondStateStarted);
+        let spawns = 0;
+        const spawner = ChildProcessSpawner.make((command) => {
+          spawns += 1;
+          return (spawns === 1 ? firstFake : secondFake).spawner.spawn(command);
+        });
+        const adapter = yield* makePiAdapterV2({
+          instanceId: PI_INSTANCE_ID,
+          settings: { enabled: true, binaryPath: "pi", launchArgs: "", customModels: [] },
+          environment: {},
+        }).pipe(Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, spawner));
+        const runtime = yield* adapter.openSession({
+          threadId: THREAD_ID,
+          providerSessionId: SESSION_ID,
+          modelSelection: modelSelection("default"),
+          runtimePolicy,
+        });
+        const emitted = yield* Queue.unbounded<ProviderAdapter.ProviderAdapterV2Event>();
+        yield* runtime.events.pipe(
+          Stream.runForEach((event) => Queue.offer(emitted, event)),
+          Effect.forkScoped,
+        );
+        const takeEvent = (predicate: (event: ProviderAdapter.ProviderAdapterV2Event) => boolean) =>
+          Effect.gen(function* () {
+            while (true) {
+              const event = yield* Queue.take(emitted);
+              if (predicate(event)) return event;
+            }
+          });
+        const providerThread = yield* runtime.ensureThread({
+          threadId: THREAD_ID,
+          modelSelection: modelSelection("default"),
+          runtimePolicy,
+        });
+        firstFake.deferNextLifecycle("prompt");
+        yield* startTurn(runtime, providerThread, "default", [], "Run project checks");
+        const running = yield* takeEvent(
+          (event) =>
+            event.type === "provider_turn.updated" && event.providerTurn.status === "running",
+        );
+        const providerTurnId =
+          running.type === "provider_turn.updated" ? running.providerTurn.id : undefined;
+        assert.isDefined(providerTurnId);
+        const firstPrompt = yield* firstFake.takeRequest("prompt");
+
+        yield* firstFake.emit({
+          type: "extension_ui_request",
+          id: "trust-restart-signal",
+          method: "setStatus",
+          statusKey: PI_T3_TRUST_RESTART_STATUS_KEY,
+          statusText: JSON.stringify({ mode: "approve", replayPrompt: true }),
+        });
+        yield* firstFake.emit({
+          type: "response",
+          id: firstPrompt["id"],
+          command: "prompt",
+          success: true,
+          data: { disposition: "handled" },
+        });
+        yield* Deferred.await(secondStateStarted);
+
+        const steerExit = yield* runtime
+          .steerTurn({
+            threadId: THREAD_ID,
+            runId: RunId.make("run:thread-pi-test:1"),
+            providerThread,
+            providerTurnId: providerTurnId!,
+            message: {
+              messageId: "msg-steer" as never,
+              text: "steer during restart",
+              attachments: [],
+              createdBy: "user",
+              creationSource: "web",
+            },
+          })
+          .pipe(Effect.exit);
+        assert.isTrue(Exit.isFailure(steerExit));
+
+        yield* runtime.interruptTurn({ providerThread, providerTurnId: providerTurnId! });
+        yield* secondFake.resolveDeferredState({
+          sessionFile: FAKE_SESSION_FILE,
+          thinkingLevel: "high",
+          isStreaming: false,
+        });
+        const terminal = yield* takeEvent((event) => event.type === "turn.terminal");
+        assert.isTrue(terminal.type === "turn.terminal" && terminal.status === "interrupted");
+      }).pipe(Effect.scoped, Effect.provide(layerTest)),
+  );
+
+  it.effect(
+    "cleans up the spawned replacement process and fails the turn when trust restart fails",
+    () =>
+      Effect.gen(function* () {
+        const firstFake = yield* makeFakePi;
+        const secondFake = yield* makeFakePi;
+        secondFake.failNextState();
+        let activeTrackedAgents = 0;
+        let spawns = 0;
+        const spawner = ChildProcessSpawner.make((command) => {
+          spawns += 1;
+          return (spawns === 1 ? firstFake : secondFake).spawner.spawn(command);
+        });
+        const baseHost = yield* ProviderHost.ProviderHost;
+        const trackedHost = ProviderHost.ProviderHost.of({
+          ...baseHost,
+          trackAgent: () => {
+            activeTrackedAgents += 1;
+            return () => {
+              activeTrackedAgents -= 1;
+            };
+          },
+        });
+        const adapter = yield* makePiAdapterV2({
+          instanceId: PI_INSTANCE_ID,
+          settings: { enabled: true, binaryPath: "pi", launchArgs: "", customModels: [] },
+          environment: {},
+        }).pipe(
+          Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, spawner),
+          Effect.provideService(ProviderHost.ProviderHost, trackedHost),
+        );
+        const runtime = yield* adapter.openSession({
+          threadId: THREAD_ID,
+          providerSessionId: SESSION_ID,
+          modelSelection: modelSelection("default"),
+          runtimePolicy,
+        });
+        const emitted = yield* Queue.unbounded<ProviderAdapter.ProviderAdapterV2Event>();
+        yield* runtime.events.pipe(
+          Stream.runForEach((event) => Queue.offer(emitted, event)),
+          Effect.forkScoped,
+        );
+        const takeEvent = (predicate: (event: ProviderAdapter.ProviderAdapterV2Event) => boolean) =>
+          Effect.gen(function* () {
+            while (true) {
+              const event = yield* Queue.take(emitted);
+              if (predicate(event)) return event;
+            }
+          });
+        const providerThread = yield* runtime.ensureThread({
+          threadId: THREAD_ID,
+          modelSelection: modelSelection("default"),
+          runtimePolicy,
+        });
+        firstFake.deferNextLifecycle("prompt");
+        yield* startTurn(runtime, providerThread, "default", [], "Run project checks");
+        const firstPrompt = yield* firstFake.takeRequest("prompt");
+
+        yield* firstFake.emit({
+          type: "extension_ui_request",
+          id: "trust-restart-signal",
+          method: "setStatus",
+          statusKey: PI_T3_TRUST_RESTART_STATUS_KEY,
+          statusText: JSON.stringify({ mode: "approve", replayPrompt: true }),
+        });
+        yield* firstFake.emit({
+          type: "response",
+          id: firstPrompt["id"],
+          command: "prompt",
+          success: true,
+          data: { disposition: "handled" },
+        });
+
+        const terminal = yield* takeEvent((event) => event.type === "turn.terminal");
+        assert.isTrue(terminal.type === "turn.terminal" && terminal.status === "failed");
+        assert.equal(spawns, 2);
+        assert.equal(activeTrackedAgents, 1);
+      }).pipe(Effect.scoped, Effect.provide(layerTest)),
   );
 });
 

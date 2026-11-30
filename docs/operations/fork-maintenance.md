@@ -170,6 +170,22 @@ fork の重複を消します。意図が反映されていなければ、新し
 - 取り込み時: `ProviderSessionManager` の `idleThreadUnloads` や `releaseForLinkedEnvironments` の安全条件が変わったら、
   `recycleIdleSessions` も同じ流儀へ追従する。`agentContextBudget.json` の `mcpToolListJsonBytes` は上流の基準値に新ツール分（+400 bytes）を足す。
 
+### 11. Pi の project trust をチャット内から選択・保存・自動再起動できるようにする
+
+- 意図: Pi の `--mode rpc` は起動時の trust プロンプトを出せず `/trust` も TUI 専用のため、未信頼フォルダ（特に毎回別ディレクトリになる
+  worktree）ではターミナルで別途 `pi` を開いて `/trust` してから新規スレッドを作り直す必要があった。未信頼フォルダの初回ユーザー入力時に
+  T3 Code の既存 `user_input_request` カード（`ctx.ui.select`）で信頼範囲（このフォルダ / 親フォルダ / セッション限定 / 信頼しない / 今回のみスキップ）を
+  選べるようにし、信頼状態が変わる選択時は `PiAdapterV2` が同一スレッドのまま Pi プロセスを透過的に再起動して初回プロンプトを再送・続行する。
+  チャットから `/trust` を実行すれば、いつでも状態確認・変更・保存決定のクリア（再起動含む）を行える。
+- 場所: `packages/provider-pi/src/server/mcpExtensionSource.ts`（`input` フックでの初回プロンプト・`ProjectTrustStore` 読み書き・`/trust` コマンド・`t3-project-trust-restart` シグナル）、
+  `packages/provider-pi/src/server/mcpInjection.ts`（`trustOverride` と `T3_PI_TRUST_OVERRIDE` 環境変数）、
+  `packages/provider-pi/src/server/adapter.ts`（`restartSessionForTrust` による透過再起動・interrupt/steer 競合制御）、
+  `packages/provider-pi/src/server/commands.ts`（`/trust` 組み込みコマンド広告）、
+  `docs/user/providers-pi.md`（トラブルシューティング更新）。テストは各ファイルの隣。
+- 取り込み時: upstream が Pi の project trust UI や RPC reload 対応を入れたら upstream を優先し、重複する fork 変更を削る。
+  `mcpExtensionSource.ts` の `input` フックや `adapter.ts` の `extension_ui_request` / `prompt` 応答処理が変わった場合は、
+  `t3-project-trust-restart` の消費と `restartSessionForTrust` の接続入れ替え・`restartingForTrust` ガードを維持する。
+
 ## upstream の取り込み手順
 
 定期実行（T3 の scheduled task）は、この手順に従います。束縛したスレッドへ、実行ごとに新しいセッションで投稿されます。

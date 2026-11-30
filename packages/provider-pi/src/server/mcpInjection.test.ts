@@ -6,6 +6,7 @@ import {
   T3_MCP_URL_ENV,
   T3_PI_RUNTIME_MODE_ENV,
   T3_PI_MCP_EXTENSION_PATH_ENV,
+  T3_PI_TRUST_OVERRIDE_ENV,
 } from "./mcpExtensionSource.ts";
 import * as Effect from "effect/Effect";
 import * as Fiber from "effect/Fiber";
@@ -154,6 +155,36 @@ describe("pi T3 MCP injection", () => {
     assert.deepInclude(resolvePiLaunchArgs("--provider=openrouter --models gpt-6"), rejection);
     assert.isTrue(resolvePiLaunchArgs("--provider openrouter --model=deepseek/v4").ok);
     assert.isTrue(resolvePiLaunchArgs("--model deepseek/v4").ok);
+  });
+
+  it("replaces user trust flags when trustOverride is set", () => {
+    const approved = buildPiRpcLaunch({
+      launchArgs: ["--no-approve", "-na", "--model", "anthropic/claude"],
+      environment: { [T3_PI_TRUST_OVERRIDE_ENV]: "stale" },
+      mcpSession: undefined,
+      extensionPath: "/tmp/cache/pi-t3-mcp-extension.ts",
+      trustOverride: "approve",
+    });
+    assert.deepEqual(approved.args, [
+      "--mode",
+      "rpc",
+      "--model",
+      "anthropic/claude",
+      "--approve",
+      "--extension",
+      "/tmp/cache/pi-t3-mcp-extension.ts",
+    ]);
+    assert.equal(approved.env[T3_PI_TRUST_OVERRIDE_ENV], "approve");
+
+    const declined = buildPiRpcLaunch({
+      launchArgs: ["--approve", "-a"],
+      environment: { [T3_PI_TRUST_OVERRIDE_ENV]: "approve" },
+      mcpSession: undefined,
+      extensionPath: undefined,
+      trustOverride: "no-approve",
+    });
+    assert.deepEqual(declined.args, ["--mode", "rpc", "--no-approve"]);
+    assert.isUndefined(declined.env[T3_PI_TRUST_OVERRIDE_ENV]);
   });
 });
 

@@ -7,7 +7,13 @@ import * as NodeVM from "node:vm";
 import { assert, describe, it } from "@effect/vitest";
 import { PULL_REQUEST_LINKING_INSTRUCTIONS } from "@t3tools/provider-core/server/runtimeInstructions";
 
-import { PI_T3_MCP_EXTENSION_SOURCE, PI_T3_SERVICE_TIER_COMMAND } from "./mcpExtensionSource.ts";
+import {
+  PI_T3_MCP_EXTENSION_SOURCE,
+  PI_T3_SERVICE_TIER_COMMAND,
+  PI_T3_TRUST_COMMAND,
+  PI_T3_TRUST_RESTART_STATUS_KEY,
+  T3_PI_TRUST_OVERRIDE_ENV,
+} from "./mcpExtensionSource.ts";
 import { loadMcpBridge } from "./mcpBridge.testkit.ts";
 
 type RequestHook = (
@@ -24,13 +30,34 @@ interface SkillCommand {
 }
 
 type InputHook = (
-  event: { text: string; images?: ReadonlyArray<unknown> },
-  ctx: { ui: { notify: (message: string, level: string) => void } },
-) => Promise<{ action: string; text: string; images?: ReadonlyArray<unknown> } | undefined>;
+  event: { text: string; images?: ReadonlyArray<unknown>; source?: string },
+  ctx: {
+    cwd?: string;
+    isProjectTrusted?: () => boolean;
+    ui: {
+      notify: (message: string, level: string) => void;
+      select?: (title: string, options: ReadonlyArray<string>) => Promise<string | undefined>;
+      setStatus?: (key: string, text: string | undefined) => void;
+    };
+  },
+) => Promise<{ action: string; text?: string; images?: ReadonlyArray<unknown> } | undefined>;
+
+interface FakeTrustStore {
+  getEntry: (cwd: string) => { path: string; decision: boolean } | null;
+  setMany: (decisions: ReadonlyArray<{ path: string; decision: boolean | null }>) => void;
+}
 
 async function loadHooks(
   commands: ReadonlyArray<SkillCommand> = [],
   argv: ReadonlyArray<string> = [],
+  options: {
+    readonly env?: Record<string, string | undefined>;
+    readonly trustStore?: FakeTrustStore;
+    readonly registeredCommands?: Map<
+      string,
+      { description?: string; handler: (args: string, ctx: unknown) => Promise<void> }
+    >;
+  } = {},
 ) {
   const handlers = new Map<string, unknown>();
   const source = NodeModule.stripTypeScriptTypes(
@@ -39,14 +66,30 @@ async function loadHooks(
       "async function",
     ),
   );
+  const FakeProjectTrustStore =
+    options.trustStore === undefined
+      ? undefined
+      : class {
+          getEntry(cwd: string) {
+            return options.trustStore!.getEntry(cwd);
+          }
+          setMany(decisions: ReadonlyArray<{ path: string; decision: boolean | null }>) {
+            options.trustStore!.setMany(decisions);
+          }
+        };
   await NodeVM.runInNewContext(`${source}\nt3McpExtension(pi)`, {
-    process: { env: {}, argv },
+    process: { env: options.env ?? {}, argv },
     NodeFSP,
     NodePath,
     stripFrontmatter: (content: string) => content,
+    getAgentDir: options.trustStore === undefined ? undefined : () => "/fake/.pi/agent",
+    ProjectTrustStore: FakeProjectTrustStore,
     pi: {
       on: (name: string, handler: unknown) => handlers.set(name, handler),
-      registerCommand: () => {},
+      registerCommand: (
+        name: string,
+        command: { description?: string; handler: (args: string, ctx: unknown) => Promise<void> },
+      ) => options.registeredCommands?.set(name, command),
       getCommands: () => commands,
     },
   });
@@ -100,26 +143,230 @@ describe("Pi orchestration prompt section", () => {
 describe("Pi project trust", () => {
   it.each([
     { name: "a trusted folder", trusted: true, argv: [], notices: 0 },
-    { name: "an untrusted folder", trusted: false, argv: [], notices: 1 },
+    { name: "an untrusted folder without ProjectTrustStore", trusted: false, argv: [], notices: 1 },
     { name: "--no-approve", trusted: false, argv: ["--approve", "-na"], notices: 0 },
-  ])("sends $notices trust notice per session for $name", async ({ trusted, argv, notices }) => {
-    const sent: string[] = [];
-    const ctx = {
-      cwd: "/repo",
-      isProjectTrusted: () => trusted,
-      ui: { notify: (message: string) => sent.push(message) },
-    };
-    // Pi reruns extension factories on session replacement without asking about trust again.
-    for (const _session of [1, 2]) {
-      const handlers = (await loadHooks([], ["node", "pi", ...argv])) as Map<
-        string,
-        (event: unknown, ctx: unknown) => unknown
-      >;
-      for (const _turn of [1, 2]) await handlers.get("before_agent_start")!({}, ctx);
-    }
-    assert.equal(sent.length, notices * 2);
-    for (const message of sent)
-      assert.include(message, "for /repo because the folder is not trusted");
+  ])(
+    "falls back to $notices warning notice per session for $name",
+    async ({ trusted, argv, notices }) => {
+      const sent: string[] = [];
+      const ctx = {
+        cwd: "/repo",
+        isProjectTrusted: () => trusted,
+        ui: { notify: (message: string) => sent.push(message) },
+      };
+      for (const _session of [1, 2]) {
+        const handlers = await loadHooks([], ["node", "pi", ...argv]);
+        const input = handlers.get("input") as InputHook;
+        for (const _turn of [1, 2]) await input({ text: "hello" }, ctx);
+      }
+      assert.equal(sent.length, notices * 2);
+      for (const message of sent)
+        assert.include(message, "for /repo because the folder is not trusted");
+    },
+  );
+
+  it("prompts on first untrusted user input, saves folder trust, and requests a restart with prompt replay", async () => {
+    const updates: Array<ReadonlyArray<{ path: string; decision: boolean | null }>> = [];
+    const statuses: Array<{ key: string; text: string | undefined }> = [];
+    const selects: Array<{ title: string; options: ReadonlyArray<string> }> = [];
+    const handlers = await loadHooks([], ["node", "pi"], {
+      trustStore: {
+        getEntry: () => null,
+        setMany: (decisions) => updates.push(decisions),
+      },
+    });
+    const input = handlers.get("input") as InputHook;
+    const result = await input(
+      { text: "run checks" },
+      {
+        cwd: "/work/repo",
+        isProjectTrusted: () => false,
+        ui: {
+          notify: () => assert.fail("unexpected notify"),
+          select: async (title, options) => {
+            selects.push({ title, options });
+            return "Trust this folder";
+          },
+          setStatus: (key, text) => statuses.push({ key, text }),
+        },
+      },
+    );
+    assert.deepEqual(result, { action: "handled" });
+    assert.equal(selects.length, 1);
+    assert.include(selects[0]!.title, "/work/repo");
+    assert.include(selects[0]!.options, "Trust parent folder (/work)");
+    assert.deepEqual(updates, [[{ path: "/work/repo", decision: true }]]);
+    assert.deepEqual(statuses, [
+      {
+        key: PI_T3_TRUST_RESTART_STATUS_KEY,
+        text: JSON.stringify({ mode: "saved", replayPrompt: true }),
+      },
+    ]);
+  });
+
+  it("trusts the parent folder and clears the child entry when Trust parent folder is selected", async () => {
+    const updates: Array<ReadonlyArray<{ path: string; decision: boolean | null }>> = [];
+    const statuses: Array<{ key: string; text: string | undefined }> = [];
+    const handlers = await loadHooks([], ["node", "pi"], {
+      trustStore: {
+        getEntry: () => null,
+        setMany: (decisions) => updates.push(decisions),
+      },
+    });
+    const input = handlers.get("input") as InputHook;
+    const result = await input(
+      { text: "hello" },
+      {
+        cwd: "/work/worktrees/my-repo/feat-a",
+        isProjectTrusted: () => false,
+        ui: {
+          notify: () => {},
+          select: async () => "Trust parent folder (/work/worktrees/my-repo)",
+          setStatus: (key, text) => statuses.push({ key, text }),
+        },
+      },
+    );
+    assert.deepEqual(result, { action: "handled" });
+    assert.deepEqual(updates, [
+      [
+        { path: "/work/worktrees/my-repo", decision: true },
+        { path: "/work/worktrees/my-repo/feat-a", decision: null },
+      ],
+    ]);
+    assert.deepEqual(statuses, [
+      {
+        key: PI_T3_TRUST_RESTART_STATUS_KEY,
+        text: JSON.stringify({ mode: "saved", replayPrompt: true }),
+      },
+    ]);
+  });
+
+  it("supports session-only trust without touching trust.json", async () => {
+    const updates: Array<ReadonlyArray<{ path: string; decision: boolean | null }>> = [];
+    const statuses: Array<{ key: string; text: string | undefined }> = [];
+    const handlers = await loadHooks([], ["node", "pi"], {
+      trustStore: {
+        getEntry: () => null,
+        setMany: (decisions) => updates.push(decisions),
+      },
+    });
+    const input = handlers.get("input") as InputHook;
+    const result = await input(
+      { text: "hello" },
+      {
+        cwd: "/work/repo",
+        isProjectTrusted: () => false,
+        ui: {
+          notify: () => {},
+          select: async () => "Trust (this session only)",
+          setStatus: (key, text) => statuses.push({ key, text }),
+        },
+      },
+    );
+    assert.deepEqual(result, { action: "handled" });
+    assert.deepEqual(updates, []);
+    assert.deepEqual(statuses, [
+      {
+        key: PI_T3_TRUST_RESTART_STATUS_KEY,
+        text: JSON.stringify({ mode: "approve", replayPrompt: true }),
+      },
+    ]);
+  });
+
+  it("stays quiet when the folder already has a saved Do not trust decision", async () => {
+    const handlers = await loadHooks([], ["node", "pi"], {
+      trustStore: {
+        getEntry: () => ({ path: "/work/repo", decision: false }),
+        setMany: () => assert.fail("unexpected write"),
+      },
+    });
+    const input = handlers.get("input") as InputHook;
+    const result = await input(
+      { text: "hello" },
+      {
+        cwd: "/work/repo",
+        isProjectTrusted: () => false,
+        ui: {
+          notify: () => assert.fail("unexpected notify"),
+          select: async () => assert.fail("unexpected select"),
+        },
+      },
+    );
+    assert.isUndefined(result);
+  });
+
+  it("exposes /trust to inspect, revoke, or clear trust and trigger reload without prompt replay", async () => {
+    const updates: Array<ReadonlyArray<{ path: string; decision: boolean | null }>> = [];
+    const statuses: Array<{ key: string; text: string | undefined }> = [];
+    const commands = new Map<
+      string,
+      { description?: string; handler: (args: string, ctx: unknown) => Promise<void> }
+    >();
+    await loadHooks([], ["node", "pi"], {
+      trustStore: {
+        getEntry: () => ({ path: "/work/repo", decision: true }),
+        setMany: (decisions) => updates.push(decisions),
+      },
+      registeredCommands: commands,
+    });
+    const trustCmd = commands.get(PI_T3_TRUST_COMMAND);
+    assert.isDefined(trustCmd);
+    let capturedOptions: ReadonlyArray<string> = [];
+    await trustCmd!.handler("", {
+      cwd: "/work/repo",
+      isProjectTrusted: () => true,
+      ui: {
+        notify: () => {},
+        select: async (_title: string, options: ReadonlyArray<string>) => {
+          capturedOptions = options;
+          return "Clear saved decision (/work/repo)";
+        },
+        setStatus: (key: string, text: string | undefined) => statuses.push({ key, text }),
+      },
+    });
+    assert.include(capturedOptions, "Clear saved decision (/work/repo)");
+    assert.deepEqual(updates, [[{ path: "/work/repo", decision: null }]]);
+    assert.deepEqual(statuses, [
+      {
+        key: PI_T3_TRUST_RESTART_STATUS_KEY,
+        text: JSON.stringify({ mode: "saved", replayPrompt: false }),
+      },
+    ]);
+  });
+
+  it("allows /trust to save and reload after a session-only override without misreading the injected flag", async () => {
+    const updates: Array<ReadonlyArray<{ path: string; decision: boolean | null }>> = [];
+    const statuses: Array<{ key: string; text: string | undefined }> = [];
+    const commands = new Map<
+      string,
+      { description?: string; handler: (args: string, ctx: unknown) => Promise<void> }
+    >();
+    await loadHooks([], ["node", "pi", "--no-approve"], {
+      env: { [T3_PI_TRUST_OVERRIDE_ENV]: "no-approve" },
+      trustStore: {
+        getEntry: () => null,
+        setMany: (decisions) => updates.push(decisions),
+      },
+      registeredCommands: commands,
+    });
+    const trustCmd = commands.get(PI_T3_TRUST_COMMAND);
+    assert.isDefined(trustCmd);
+    await trustCmd!.handler("", {
+      cwd: "/work/repo",
+      isProjectTrusted: () => false,
+      ui: {
+        notify: () => assert.fail("unexpected warning"),
+        select: async () => "Trust this folder",
+        setStatus: (key: string, text: string | undefined) => statuses.push({ key, text }),
+      },
+    });
+    assert.deepEqual(updates, [[{ path: "/work/repo", decision: true }]]);
+    assert.deepEqual(statuses, [
+      {
+        key: PI_T3_TRUST_RESTART_STATUS_KEY,
+        text: JSON.stringify({ mode: "saved", replayPrompt: false }),
+      },
+    ]);
   });
 });
 
@@ -672,9 +919,9 @@ describe("Pi skill references", () => {
       const images = [{ type: "image", data: "fixture" }];
       const result = await hook({ text, images }, { ui: { notify: assert.fail } });
       assert.equal(result?.action, "transform");
-      assert.isTrue(result?.text.startsWith(text + "\n\n"));
-      assert.equal(result?.text.split("ALPHA_INSTRUCTIONS").length, 2);
-      assert.equal(result?.text.split("BETA_INSTRUCTIONS").length, 2);
+      assert.isTrue(result?.text?.startsWith(text + "\n\n"));
+      assert.equal(result?.text?.split("ALPHA_INSTRUCTIONS").length, 2);
+      assert.equal(result?.text?.split("BETA_INSTRUCTIONS").length, 2);
       assert.include(result?.text ?? "", `References are relative to ${directory}.`);
       assert.strictEqual(result?.images, images);
     } finally {
@@ -709,7 +956,7 @@ describe("Pi skill references", () => {
       ]);
       const text = "/skill:alpha use $alpha and $beta";
       const result = await hook({ text }, { ui: { notify: assert.fail } });
-      assert.isTrue(result?.text.startsWith(text + "\n\n"));
+      assert.isTrue(result?.text?.startsWith(text + "\n\n"));
       assert.notInclude(result?.text ?? "", '<skill name="alpha"');
       assert.include(result?.text ?? "", "BETA_INSTRUCTIONS");
     } finally {
@@ -742,7 +989,7 @@ describe("Pi skill references", () => {
           },
         },
       );
-      assert.isTrue(result?.text.startsWith(text + "\n\n"));
+      assert.isTrue(result?.text?.startsWith(text + "\n\n"));
       assert.include(result?.text ?? "", "READABLE_INSTRUCTIONS");
       assert.equal(notices.length, 1);
       assert.include(notices[0] ?? "", "Could not load skill missing");

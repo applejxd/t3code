@@ -10,6 +10,7 @@ import {
   T3_MCP_URL_ENV,
   T3_PI_RUNTIME_MODE_ENV,
   T3_PI_MCP_EXTENSION_PATH_ENV,
+  T3_PI_TRUST_OVERRIDE_ENV,
 } from "./mcpExtensionSource.ts";
 
 const RESERVED_PI_LAUNCH_ARGUMENTS = new Set([
@@ -246,6 +247,12 @@ export const materializePiT3McpExtension = Effect.fn("materializePiT3McpExtensio
   return dest;
 });
 
+function withoutTrustOverrideArgs(args: ReadonlyArray<string>): ReadonlyArray<string> {
+  return args.filter(
+    (arg) => arg !== "--approve" && arg !== "-a" && arg !== "--no-approve" && arg !== "-na",
+  );
+}
+
 export function buildPiRpcLaunch(input: {
   readonly launchArgs: ReadonlyArray<string>;
   readonly environment: NodeJS.ProcessEnv;
@@ -258,6 +265,7 @@ export function buildPiRpcLaunch(input: {
   readonly shortLived?: boolean;
   readonly disableExtensions?: boolean;
   readonly disableTools?: boolean;
+  readonly trustOverride?: "approve" | "no-approve" | undefined;
   readonly runtimeMode?: "approval-required" | "auto-accept-edits" | "auto" | "full-access";
 }): {
   readonly args: ReadonlyArray<string>;
@@ -269,8 +277,10 @@ export function buildPiRpcLaunch(input: {
     input.disableExtensions === true
       ? withoutExplicitExtensions(input.launchArgs)
       : input.launchArgs;
-  const launchArgs =
+  const toolSafeArgs =
     input.disableTools === true ? withoutToolSelectionArgs(extensionSafeArgs) : extensionSafeArgs;
+  const launchArgs =
+    input.trustOverride === undefined ? toolSafeArgs : withoutTrustOverrideArgs(toolSafeArgs);
   const args = [
     "--mode",
     "rpc",
@@ -280,6 +290,11 @@ export function buildPiRpcLaunch(input: {
         ? ["--session", input.sessionPath]
         : []),
     ...launchArgs,
+    ...(input.trustOverride === "approve"
+      ? ["--approve"]
+      : input.trustOverride === "no-approve"
+        ? ["--no-approve"]
+        : []),
     ...(input.shortLived === true && !launchArgs.includes("--offline") ? ["--offline"] : []),
     // Restrictions must follow launch args so user flags cannot re-enable unattended tools/extensions.
     ...(input.disableExtensions === true ? ["--no-extensions"] : []),
@@ -297,6 +312,7 @@ export function buildPiRpcLaunch(input: {
   delete environment[T3_MCP_URL_ENV];
   delete environment[T3_MCP_BEARER_ENV];
   delete environment[T3_PI_MCP_EXTENSION_PATH_ENV];
+  delete environment[T3_PI_TRUST_OVERRIDE_ENV];
 
   return {
     args,
@@ -304,6 +320,9 @@ export function buildPiRpcLaunch(input: {
       ...environment,
       ...(hasT3Extension && input.extensionPath !== undefined
         ? { [T3_PI_MCP_EXTENSION_PATH_ENV]: input.extensionPath }
+        : {}),
+      ...(hasT3Extension && input.trustOverride !== undefined
+        ? { [T3_PI_TRUST_OVERRIDE_ENV]: input.trustOverride }
         : {}),
       ...(hasT3Extension && input.runtimeMode !== undefined
         ? {

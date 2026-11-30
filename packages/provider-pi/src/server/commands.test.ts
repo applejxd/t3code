@@ -1,6 +1,15 @@
 import { expect, it } from "@effect/vitest";
 
-import { parsePiDiscoveredCommands } from "./commands.ts";
+import { parsePiDiscoveredCommands, withPiBuiltinSlashCommands } from "./commands.ts";
+
+it("advertises /compact and /trust without duplicating discovered commands", () => {
+  expect(
+    withPiBuiltinSlashCommands([
+      { name: "trust", description: "extension trust" },
+      { name: "hello", description: "Say hello." },
+    ]).map((command) => command.name),
+  ).toEqual(["compact", "trust", "hello"]);
+});
 
 it("maps current Pi skill metadata to T3's user and project skill scopes", () => {
   expect(
