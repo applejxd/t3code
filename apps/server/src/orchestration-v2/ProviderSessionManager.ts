@@ -53,6 +53,7 @@ import {
 } from "../observability/Metrics.ts";
 import { ProviderWorkspaceMissingError } from "../provider/Errors.ts";
 import * as ProviderInstallationGate from "../provider/ProviderInstallationGate.ts";
+import * as ProviderRegistry from "../provider/ProviderRegistry.ts";
 import * as ProjectService from "../project/ProjectService.ts";
 import * as McpProviderSessions from "@t3tools/provider-core/server/McpProviderSessions";
 import * as ServerSettings from "../serverSettings.ts";
@@ -242,6 +243,20 @@ export const ProviderSessionManagerV2Error = Schema.Union([
 ]);
 export type ProviderSessionManagerV2Error = typeof ProviderSessionManagerV2Error.Type;
 
+export interface RecycleIdleSessionsOptions {
+  readonly refreshProviders?: boolean;
+}
+
+export interface RecycleIdleSessionsResult {
+  readonly recycledSessionCount: number;
+  readonly unloadedThreadCount: number;
+  readonly skippedBusyCount: number;
+  readonly skippedPendingRequestCount: number;
+  readonly skippedBackgroundWorkCount: number;
+  readonly skippedNonResumableCount: number;
+  readonly refreshedProviders: boolean;
+}
+
 export interface ProviderSessionManagerV2Shape {
   readonly shutdown: Effect.Effect<void>;
   readonly open: (input: {
@@ -294,6 +309,14 @@ export interface ProviderSessionManagerV2Shape {
     readonly reason: ProviderSessionReleaseReason;
     readonly detail?: string;
   }) => Effect.Effect<boolean, ProviderSessionManagerV2Error>;
+  /**
+   * Closes idle provider sessions (and unloads idle threads on shared sessions) without
+   * interrupting active turns, pending live approval/input requests, background work, or
+   * non-resumable sessions.
+   */
+  readonly recycleIdleSessions: (
+    options?: RecycleIdleSessionsOptions,
+  ) => Effect.Effect<RecycleIdleSessionsResult>;
   /**
    * Other threads with a run or background work on this session's shared process; empty when
    * it serves one thread.
@@ -478,6 +501,7 @@ export const layerWithOptions = (
       /** Unreadable settings must preserve explicit browser-access opt-outs. */
       const serverSettings = yield* Effect.serviceOption(ServerSettings.ServerSettingsService);
       const projectService = yield* Effect.serviceOption(ProjectService.ProjectService);
+      const providerRegistry = yield* Effect.serviceOption(ProviderRegistry.ProviderRegistry);
       const eventSink = yield* EventSink.EventSinkV2;
       const commandOutput = yield* CommandOutputHub.CommandOutputHub;
       const promptSuggestionStore = yield* SubscriptionRef.make<
@@ -2455,6 +2479,486 @@ export const layerWithOptions = (
         }).pipe(logReleaseFailure(providerSessionId));
       });
 
+      const hasPendingLiveRuntimeRequest = (
+        providerSessionId: ProviderSessionId,
+        runtimeRequests: ReadonlyArray<OrchestrationV2RuntimeRequest>,
+      ) =>
+        runtimeRequests.some(
+          (request) =>
+            request.status === "pending" &&
+            request.responseCapability.type === "live" &&
+            request.responseCapability.providerSessionId === providerSessionId,
+        );
+
+      const hasPendingBackgroundTasksForSession = (
+        providerSessionId: ProviderSessionId,
+        providerThreads: ReadonlyArray<OrchestrationV2ProviderThread>,
+      ) =>
+        providerThreads.some(
+          (providerThread) =>
+            providerThread.providerSessionId === providerSessionId &&
+            (providerThread.pendingBackgroundTasks ?? []).length > 0,
+        );
+
+      type ThreadRecycleBlocker = "none" | "pending_request" | "background_work";
+
+      const classifyThreadRecycleBlocker = (
+        providerSessionId: ProviderSessionId,
+        threadId: ThreadId,
+      ): Effect.Effect<ThreadRecycleBlocker> =>
+        projectionStore
+          .getThreadRecords(threadId, ["runtimeRequests", "providerThreads"], {
+            runtimeRequestStatuses: ["pending"],
+          })
+          .pipe(
+            Effect.map((projection): ThreadRecycleBlocker => {
+              if (hasPendingLiveRuntimeRequest(providerSessionId, projection.runtimeRequests)) {
+                return "pending_request";
+              }
+              if (
+                hasPendingBackgroundTasksForSession(providerSessionId, projection.providerThreads)
+              ) {
+                return "background_work";
+              }
+              return "none";
+            }),
+            // Fail closed when projection state cannot be read so live work is never dropped.
+            Effect.orElseSucceed((): ThreadRecycleBlocker => "background_work"),
+          );
+
+      const classifySessionRecycleBlocker = (
+        providerSessionId: ProviderSessionId,
+        attachedThreadIds: Iterable<ThreadId>,
+      ): Effect.Effect<ThreadRecycleBlocker> =>
+        Effect.forEach(attachedThreadIds, (threadId) =>
+          classifyThreadRecycleBlocker(providerSessionId, threadId),
+        ).pipe(
+          Effect.map((blockers): ThreadRecycleBlocker => {
+            if (blockers.includes("pending_request")) return "pending_request";
+            if (blockers.includes("background_work")) return "background_work";
+            return "none";
+          }),
+        );
+
+      const recycleIdleSessionsImpl = Effect.fn("ProviderSessionManager.recycleIdleSessions")(
+        function* (recycleOptions?: RecycleIdleSessionsOptions) {
+          let recycledSessionCount = 0;
+          let unloadedThreadCount = 0;
+          let skippedBusyCount = 0;
+          let skippedPendingRequestCount = 0;
+          let skippedBackgroundWorkCount = 0;
+          let skippedNonResumableCount = 0;
+
+          const snapshot = [...(yield* Ref.get(sessions)).values()];
+          for (const entry of snapshot) {
+            const providerSessionId = entry.runtime.providerSessionId;
+            const key = sessionKey(providerSessionId);
+            const current = (yield* Ref.get(sessions)).get(key);
+            if (current === undefined || current.scope !== entry.scope) continue;
+
+            if (current.runtime.canResumeAfterRestart === false) {
+              skippedNonResumableCount += 1;
+              continue;
+            }
+
+            if (!current.supportsMultipleProviderThreads) {
+              if (current.busyTurns.size > 0) {
+                skippedBusyCount += 1;
+                continue;
+              }
+              const generation = current.idleGeneration;
+              const hasRuntimeBackgroundWork =
+                current.runtime.hasPendingBackgroundWork === undefined
+                  ? false
+                  : yield* current.runtime.hasPendingBackgroundWork.pipe(
+                      Effect.catchCause(() => Effect.succeed(true)),
+                    );
+              if (hasRuntimeBackgroundWork) {
+                skippedBackgroundWorkCount += 1;
+                continue;
+              }
+              const preBlocker = yield* classifySessionRecycleBlocker(
+                providerSessionId,
+                current.attachedThreadIds,
+              );
+              if (preBlocker === "pending_request") {
+                skippedPendingRequestCount += 1;
+                continue;
+              }
+              if (preBlocker === "background_work") {
+                skippedBackgroundWorkCount += 1;
+                continue;
+              }
+              const atomicBlockerRef = yield* Ref.make<ThreadRecycleBlocker>("none");
+              const keepIf = Effect.gen(function* () {
+                const latest = (yield* Ref.get(sessions)).get(key);
+                if (latest === undefined || latest.scope !== current.scope) return false;
+                const runtimePending =
+                  latest.runtime.hasPendingBackgroundWork === undefined
+                    ? false
+                    : yield* latest.runtime.hasPendingBackgroundWork.pipe(
+                        Effect.catchCause(() => Effect.succeed(true)),
+                      );
+                if (runtimePending) {
+                  yield* Ref.set(atomicBlockerRef, "background_work");
+                  return true;
+                }
+                const blocker = yield* classifySessionRecycleBlocker(
+                  providerSessionId,
+                  latest.attachedThreadIds,
+                );
+                yield* Ref.set(atomicBlockerRef, blocker);
+                return blocker !== "none";
+              });
+              yield* releaseEntry({
+                providerSessionId,
+                reason: "idle_timeout",
+                detail: "Idle provider session recycled.",
+                onlyIfIdleGeneration: generation,
+                keepIf,
+              }).pipe(logReleaseFailure(providerSessionId));
+
+              const after = (yield* Ref.get(sessions)).get(key);
+              const atomicBlocker = yield* Ref.get(atomicBlockerRef);
+              if (after === undefined || after.scope !== current.scope) {
+                recycledSessionCount += 1;
+              } else if (atomicBlocker === "pending_request") {
+                skippedPendingRequestCount += 1;
+              } else if (atomicBlocker === "background_work") {
+                skippedBackgroundWorkCount += 1;
+              } else {
+                skippedBusyCount += 1;
+              }
+              continue;
+            }
+
+            // Shared session: unload each safe idle thread, then release the session if completely idle.
+            const unloadThread = current.runtime.unloadThread;
+            const attachedThreadIds = [...current.attachedThreadIds];
+            let sessionHasKeptThread = false;
+
+            if (unloadThread !== undefined) {
+              for (const threadId of attachedThreadIds) {
+                const threadOutcome = yield* threadAttachment.withLock(
+                  threadAttachmentKey({ providerSessionId, threadId }),
+                  Effect.gen(function* () {
+                    const latest = (yield* Ref.get(sessions)).get(key);
+                    if (
+                      latest === undefined ||
+                      latest.scope !== current.scope ||
+                      !latest.attachedThreadIds.has(threadId)
+                    ) {
+                      return "gone" as const;
+                    }
+                    const projection = yield* projectionStore
+                      .getThreadRecords(threadId, ["runtimeRequests", "providerThreads"], {
+                        runtimeRequestStatuses: ["pending"],
+                      })
+                      .pipe(Effect.option);
+                    if (Option.isNone(projection)) {
+                      return "skipped_background" as const;
+                    }
+                    const sessionThreads = projection.value.providerThreads.filter(
+                      (thread) => thread.providerSessionId === providerSessionId,
+                    );
+                    if (sessionThreads.some((thread) => hasBusyTurn(latest, thread.id))) {
+                      return "skipped_busy" as const;
+                    }
+                    if (
+                      hasPendingLiveRuntimeRequest(
+                        providerSessionId,
+                        projection.value.runtimeRequests,
+                      )
+                    ) {
+                      return "skipped_pending_request" as const;
+                    }
+                    if (hasPendingBackgroundTasksForSession(providerSessionId, sessionThreads)) {
+                      return "skipped_background" as const;
+                    }
+                    const trackedUnloads = [...latest.idleThreadUnloads.values()].filter(
+                      (pending) => pending.threadId === threadId,
+                    );
+                    const candidateThreadsById = new Map<
+                      ProviderThreadId,
+                      OrchestrationV2ProviderThread
+                    >();
+                    for (const thread of sessionThreads) {
+                      candidateThreadsById.set(thread.id, thread);
+                    }
+                    for (const pending of trackedUnloads) {
+                      if (!candidateThreadsById.has(pending.providerThread.id)) {
+                        candidateThreadsById.set(pending.providerThread.id, pending.providerThread);
+                      }
+                    }
+                    const candidateThreads = [...candidateThreadsById.values()];
+                    if (candidateThreads.some((thread) => hasBusyTurn(latest, thread.id))) {
+                      return "skipped_busy" as const;
+                    }
+                    const runtimeBackgroundWork =
+                      latest.runtime.hasPendingBackgroundWorkForThread === undefined
+                        ? false
+                        : Option.isSome(
+                            yield* Effect.findFirst(candidateThreads, (providerThread) =>
+                              latest.runtime.hasPendingBackgroundWorkForThread!(providerThread, {
+                                includeSubagents: true,
+                              }).pipe(Effect.catchCause(() => Effect.succeed(true))),
+                            ),
+                          );
+                    if (runtimeBackgroundWork) {
+                      return "skipped_background" as const;
+                    }
+                    const childArchive = yield* delegatedChildArchive(threadId);
+                    if (childArchive === "awaiting_delivery") {
+                      return "skipped_background" as const;
+                    }
+                    const archive = childArchive === "ready";
+
+                    const resumableThreads = candidateThreads.filter(
+                      (thread) => thread.nativeThreadRef !== null,
+                    );
+                    if (resumableThreads.length === 0) {
+                      return candidateThreads.length === 0
+                        ? ("idle_not_loaded" as const)
+                        : ("skipped_non_resumable" as const);
+                    }
+
+                    // Atomically check under requestEventPermit and drop loaded/unload state before unloading.
+                    const permitOutcome = yield* Effect.gen(function* () {
+                      const rechecked = (yield* Ref.get(sessions)).get(key);
+                      if (rechecked === undefined || rechecked.scope !== current.scope) {
+                        return "gone" as const;
+                      }
+                      if (candidateThreads.some((thread) => hasBusyTurn(rechecked, thread.id))) {
+                        return "skipped_busy" as const;
+                      }
+                      const recheckedBlocker = yield* classifyThreadRecycleBlocker(
+                        providerSessionId,
+                        threadId,
+                      );
+                      if (recheckedBlocker === "pending_request") {
+                        return "skipped_pending_request" as const;
+                      }
+                      if (recheckedBlocker === "background_work") {
+                        return "skipped_background" as const;
+                      }
+                      const [didProceed, previousUnloadFibers] = yield* Ref.modify(
+                        sessions,
+                        (
+                          map,
+                        ): readonly [
+                          readonly [boolean, ReadonlyArray<Fiber.Fiber<void, never>>],
+                          Map<string, LiveSessionEntry>,
+                        ] => {
+                          const entryNow = map.get(key);
+                          if (
+                            entryNow === undefined ||
+                            entryNow.scope !== current.scope ||
+                            candidateThreads.some((thread) => hasBusyTurn(entryNow, thread.id))
+                          ) {
+                            return [[false, []], map];
+                          }
+                          const loadedProviderThreadKeyByThread = new Map(
+                            entryNow.loadedProviderThreadKeyByThread,
+                          );
+                          const idleThreadUnloads = new Map(entryNow.idleThreadUnloads);
+                          const previousFibers: Array<Fiber.Fiber<void, never>> = [];
+                          let hadTrackedUnload = false;
+                          for (const [providerThreadId, pending] of entryNow.idleThreadUnloads) {
+                            if (
+                              pending.threadId === threadId ||
+                              candidateThreadsById.has(providerThreadId)
+                            ) {
+                              hadTrackedUnload = true;
+                              if (pending.fiber !== null) previousFibers.push(pending.fiber);
+                              idleThreadUnloads.delete(providerThreadId);
+                            }
+                          }
+                          const wasLoaded =
+                            loadedProviderThreadKeyByThread.delete(threadId) || hadTrackedUnload;
+                          const linkedEnvironmentsByThread = new Map(
+                            entryNow.linkedEnvironmentsByThread,
+                          );
+                          linkedEnvironmentsByThread.delete(threadId);
+                          if (!wasLoaded) {
+                            return [[false, previousFibers], map];
+                          }
+                          return [
+                            [true, previousFibers],
+                            new Map(map).set(key, {
+                              ...entryNow,
+                              loadedProviderThreadKeyByThread,
+                              idleThreadUnloads,
+                              linkedEnvironmentsByThread,
+                            }),
+                          ];
+                        },
+                      );
+                      yield* Effect.forEach(previousUnloadFibers, cancelIdleFiber, {
+                        discard: true,
+                      });
+                      return didProceed ? ("proceed" as const) : ("idle_not_loaded" as const);
+                    }).pipe(latest.requestEventPermit.withPermits(1));
+                    if (permitOutcome !== "proceed") {
+                      return permitOutcome;
+                    }
+
+                    let unloadedAny = false;
+                    for (const providerThread of resumableThreads) {
+                      const unloaded = yield* unloadThread({
+                        providerThread,
+                        ...(archive ? { archive: true } : {}),
+                      }).pipe(
+                        Effect.timeout(UNLOAD_THREAD_TIMEOUT_MS),
+                        Effect.as(true),
+                        Effect.catchCause((cause) =>
+                          Effect.logWarning(
+                            "orchestration-v2.driver-session.recycle-unload-failed",
+                            {
+                              providerSessionId,
+                              threadId,
+                              providerThreadId: providerThread.id,
+                              cause,
+                            },
+                          ).pipe(Effect.as(false)),
+                        ),
+                      );
+                      if (unloaded) unloadedAny = true;
+                    }
+                    return unloadedAny ? ("unloaded" as const) : ("idle_not_loaded" as const);
+                  }),
+                );
+
+                switch (threadOutcome) {
+                  case "unloaded":
+                    unloadedThreadCount += 1;
+                    break;
+                  case "skipped_busy":
+                    skippedBusyCount += 1;
+                    sessionHasKeptThread = true;
+                    break;
+                  case "skipped_pending_request":
+                    skippedPendingRequestCount += 1;
+                    sessionHasKeptThread = true;
+                    break;
+                  case "skipped_background":
+                    skippedBackgroundWorkCount += 1;
+                    sessionHasKeptThread = true;
+                    break;
+                  case "skipped_non_resumable":
+                    skippedNonResumableCount += 1;
+                    sessionHasKeptThread = true;
+                    break;
+                  case "gone":
+                  case "idle_not_loaded":
+                    break;
+                }
+              }
+            }
+
+            if (sessionHasKeptThread) continue;
+
+            const latestShared = (yield* Ref.get(sessions)).get(key);
+            if (latestShared === undefined || latestShared.scope !== current.scope) continue;
+            if (latestShared.busyTurns.size > 0) {
+              if (unloadThread === undefined) skippedBusyCount += 1;
+              continue;
+            }
+            const sharedGeneration = latestShared.idleGeneration;
+            const sharedRuntimeBg =
+              latestShared.runtime.hasPendingBackgroundWork === undefined
+                ? false
+                : yield* latestShared.runtime.hasPendingBackgroundWork.pipe(
+                    Effect.catchCause(() => Effect.succeed(true)),
+                  );
+            if (sharedRuntimeBg) {
+              skippedBackgroundWorkCount += 1;
+              continue;
+            }
+            const sharedPreBlocker = yield* classifySessionRecycleBlocker(
+              providerSessionId,
+              latestShared.attachedThreadIds,
+            );
+            if (sharedPreBlocker === "pending_request") {
+              skippedPendingRequestCount += 1;
+              continue;
+            }
+            if (sharedPreBlocker === "background_work") {
+              skippedBackgroundWorkCount += 1;
+              continue;
+            }
+            const sharedAtomicBlockerRef = yield* Ref.make<ThreadRecycleBlocker>("none");
+            const keepSharedIf = Effect.gen(function* () {
+              const entryNow = (yield* Ref.get(sessions)).get(key);
+              if (entryNow === undefined || entryNow.scope !== current.scope) return false;
+              if (entryNow.loadedProviderThreadKeyByThread.size > 0 && unloadThread !== undefined) {
+                return true;
+              }
+              const runtimePending =
+                entryNow.runtime.hasPendingBackgroundWork === undefined
+                  ? false
+                  : yield* entryNow.runtime.hasPendingBackgroundWork.pipe(
+                      Effect.catchCause(() => Effect.succeed(true)),
+                    );
+              if (runtimePending) {
+                yield* Ref.set(sharedAtomicBlockerRef, "background_work");
+                return true;
+              }
+              const blocker = yield* classifySessionRecycleBlocker(
+                providerSessionId,
+                entryNow.attachedThreadIds,
+              );
+              yield* Ref.set(sharedAtomicBlockerRef, blocker);
+              return blocker !== "none";
+            });
+            yield* releaseEntry({
+              providerSessionId,
+              reason: "idle_timeout",
+              detail: "Idle provider session recycled.",
+              onlyIfIdleGeneration: sharedGeneration,
+              keepIf: keepSharedIf,
+            }).pipe(logReleaseFailure(providerSessionId));
+
+            const afterShared = (yield* Ref.get(sessions)).get(key);
+            const sharedAtomicBlocker = yield* Ref.get(sharedAtomicBlockerRef);
+            if (afterShared === undefined || afterShared.scope !== current.scope) {
+              recycledSessionCount += 1;
+            } else if (sharedAtomicBlocker === "pending_request") {
+              skippedPendingRequestCount += 1;
+            } else if (sharedAtomicBlocker === "background_work") {
+              skippedBackgroundWorkCount += 1;
+            } else if (unloadThread === undefined) {
+              skippedBusyCount += 1;
+            }
+          }
+
+          let refreshedProviders = false;
+          if (recycleOptions?.refreshProviders !== false && Option.isSome(providerRegistry)) {
+            yield* providerRegistry.value.refresh().pipe(
+              Effect.tap(() =>
+                Effect.sync(() => {
+                  refreshedProviders = true;
+                }),
+              ),
+              Effect.catchCause((cause) =>
+                Effect.logWarning("orchestration-v2.driver-session.recycle-refresh-failed", {
+                  cause,
+                }),
+              ),
+            );
+          }
+
+          return {
+            recycledSessionCount,
+            unloadedThreadCount,
+            skippedBusyCount,
+            skippedPendingRequestCount,
+            skippedBackgroundWorkCount,
+            skippedNonResumableCount,
+            refreshedProviders,
+          } satisfies RecycleIdleSessionsResult;
+        },
+      );
+
       const observeActivity = (
         providerSessionId: ProviderSessionId,
         activity: Effect.Effect<void, ProviderSessionActivityError>,
@@ -3513,6 +4017,7 @@ export const layerWithOptions = (
           if (!released) yield* scheduleIdleReleaseInternal(input.providerSessionId);
           return released;
         }),
+        recycleIdleSessions: recycleIdleSessionsImpl,
         otherWorkingThreads: Effect.fn("ProviderSessionManager.otherWorkingThreads")(
           function* (input) {
             const entry = (yield* Ref.get(sessions)).get(sessionKey(input.providerSessionId));

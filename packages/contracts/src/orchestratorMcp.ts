@@ -970,6 +970,31 @@ export const OrchestratorMcpEnvironmentUnlinkResult = Schema.Struct({
 export type OrchestratorMcpEnvironmentUnlinkResult =
   typeof OrchestratorMcpEnvironmentUnlinkResult.Type;
 
+export const OrchestratorMcpEnvironmentRecycleIdleSessionsInput = Schema.Struct({
+  environmentId: OrchestratorMcpEnvironmentTarget,
+  refreshProviders: Schema.optional(
+    Schema.Boolean.annotate({
+      description: "Refresh providers after recycling idle sessions. Default true.",
+    }),
+  ),
+});
+export type OrchestratorMcpEnvironmentRecycleIdleSessionsInput =
+  typeof OrchestratorMcpEnvironmentRecycleIdleSessionsInput.Type;
+
+export const OrchestratorMcpEnvironmentRecycleIdleSessionsResult = Schema.Struct({
+  environmentId: EnvironmentId,
+  label: Schema.String,
+  recycledSessionCount: NonNegativeInt,
+  unloadedThreadCount: NonNegativeInt,
+  skippedBusyCount: NonNegativeInt,
+  skippedPendingRequestCount: NonNegativeInt,
+  skippedBackgroundWorkCount: NonNegativeInt,
+  skippedNonResumableCount: NonNegativeInt,
+  refreshedProviders: Schema.Boolean,
+});
+export type OrchestratorMcpEnvironmentRecycleIdleSessionsResult =
+  typeof OrchestratorMcpEnvironmentRecycleIdleSessionsResult.Type;
+
 export const OrchestratorMcpDeleteScheduledTaskInput = Schema.Struct({
   environmentId: OrchestratorMcpEnvironmentTarget,
   scheduledTaskId: ScheduledTaskId,

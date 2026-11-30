@@ -32,6 +32,7 @@ import * as ManagedProjectFolders from "../project/ManagedProjectFolders.ts";
 import * as SourceControlRepositoryService from "../sourceControl/SourceControlRepositoryService.ts";
 import * as GitVcsDriver from "../vcs/GitVcsDriver.ts";
 import * as ProviderAdapterRegistry from "../orchestration-v2/ProviderAdapterRegistry.ts";
+import * as ProviderSessionManager from "../orchestration-v2/ProviderSessionManager.ts";
 import * as ProjectCloneTracker from "../project/ProjectCloneTracker.ts";
 import * as ProjectService from "../project/ProjectService.ts";
 import * as ProviderRegistry from "../provider/ProviderRegistry.ts";
@@ -63,6 +64,7 @@ interface Seen {
   readonly clones: ReadonlyArray<SourceControlCloneRepositoryInput>;
   /** Commands dispatched and delegated-task stops, as `<type> <threadId>`. */
   readonly stops: ReadonlyArray<string>;
+  readonly recycles: ReadonlyArray<ProviderSessionManager.RecycleIdleSessionsOptions>;
 }
 const nothingSeen: Seen = {
   sends: [],
@@ -72,6 +74,7 @@ const nothingSeen: Seen = {
   projects: [],
   clones: [],
   stops: [],
+  recycles: [],
 };
 
 /** The box user's own thread, which no link started. */
@@ -242,6 +245,7 @@ const serveBox = (seen: Ref.Ref<Seen>, linkSession: Ref.Ref<string>) =>
       McpHttpServer.layerOrchestratorToolkit,
       McpHttpServer.layerProjectRegistration,
       McpHttpServer.layerThreadToolkit,
+      McpHttpServer.layerEnvironmentToolkit,
     ).pipe(
       Layer.provide(DocumentText.layer.pipe(Layer.provideMerge(NodeServices.layer))),
       Layer.provide(NodeCrypto.layer),
@@ -262,8 +266,29 @@ const serveBox = (seen: Ref.Ref<Seen>, linkSession: Ref.Ref<string>) =>
       Layer.provide(
         Layer.mock(ProviderRegistry.ProviderRegistry)({ getProviders: Effect.succeed([]) }),
       ),
-      Layer.provide(Layer.mock(ProviderAdapterRegistry.ProviderAdapterRegistryV2)({})),
-      Layer.provide(Layer.mock(ScheduledTaskService.ScheduledTaskService)({})),
+      Layer.provide(
+        Layer.mergeAll(
+          Layer.mock(ProviderAdapterRegistry.ProviderAdapterRegistryV2)({}),
+          Layer.mock(ProviderSessionManager.ProviderSessionManagerV2)({
+            recycleIdleSessions: (options) =>
+              Ref.update(seen, (current) => ({
+                ...current,
+                recycles: [...current.recycles, options ?? {}],
+              })).pipe(
+                Effect.as({
+                  recycledSessionCount: 1,
+                  unloadedThreadCount: 0,
+                  skippedBusyCount: 0,
+                  skippedPendingRequestCount: 0,
+                  skippedBackgroundWorkCount: 0,
+                  skippedNonResumableCount: 0,
+                  refreshedProviders: options?.refreshProviders !== false,
+                }),
+              ),
+          }),
+          Layer.mock(ScheduledTaskService.ScheduledTaskService)({}),
+        ),
+      ),
       Layer.provide(Layer.mock(ProjectCloneTracker.ProjectCloneTracker)({})),
       Layer.provide(Layer.mock(SecretRequests.SecretRequests)({})),
       Layer.provide(ServerSettings.layerTest()),
@@ -297,6 +322,7 @@ const makeLaptop = Effect.gen(function* () {
     McpHttpServer.layerOrchestratorToolkit,
     McpHttpServer.layerProjectRegistration,
     McpHttpServer.layerThreadToolkit,
+    McpHttpServer.layerEnvironmentToolkit,
   ).pipe(
     Layer.provide(DocumentText.layer.pipe(Layer.provideMerge(NodeServices.layer))),
     Layer.provideMerge(McpHttpServer.layerInProcessMcpServer),
@@ -343,6 +369,7 @@ const makeLaptop = Effect.gen(function* () {
       Layer.mergeAll(
         Layer.mock(ProviderRegistry.ProviderRegistry)({}),
         Layer.mock(ProviderAdapterRegistry.ProviderAdapterRegistryV2)({}),
+        Layer.mock(ProviderSessionManager.ProviderSessionManagerV2)({}),
         Layer.mock(ScheduledTaskService.ScheduledTaskService)({}),
         Layer.mock(ProjectService.ProjectService)({}),
         Layer.mock(ProjectCloneTracker.ProjectCloneTracker)({}),
@@ -837,4 +864,40 @@ it.effect("retries a newest-page read without its cursor when the peer refuses t
     expect(page).toBe("forward page");
     expect(sent).toEqual([newest, params]);
   }),
+);
+
+it.effect("forwards t3_environment_recycle_idle_sessions only over a full-access link", () =>
+  Effect.scoped(
+    Effect.gen(function* () {
+      const seen = yield* Ref.make<Seen>(nothingSeen);
+      const b = yield* serveBox(seen, yield* Ref.make(""));
+      const a = yield* makeLaptop;
+
+      yield* linkTo(a.links, b, "full-access");
+      const recycled = yield* a.call("thread:laptop-full", "t3_environment_recycle_idle_sessions", {
+        environmentId: box.environmentId,
+        refreshProviders: false,
+      });
+      expect(recycled.isError).toBe(false);
+      expect(recycled.structuredContent).toEqual({
+        environmentId: box.environmentId,
+        label: "Box",
+        recycledSessionCount: 1,
+        unloadedThreadCount: 0,
+        skippedBusyCount: 0,
+        skippedPendingRequestCount: 0,
+        skippedBackgroundWorkCount: 0,
+        skippedNonResumableCount: 0,
+        refreshedProviders: false,
+      });
+      expect((yield* Ref.get(seen)).recycles).toEqual([{ refreshProviders: false }]);
+
+      yield* linkTo(a.links, b, "auto");
+      const refused = yield* a.call("thread:laptop-full", "t3_environment_recycle_idle_sessions", {
+        environmentId: box.environmentId,
+      });
+      expect(failureOf(refused)).toMatchObject({ code: "capability_denied" });
+      expect((yield* Ref.get(seen)).recycles).toHaveLength(1);
+    }),
+  ).pipe(Effect.provide(NodeHttpServer.layerTest)),
 );

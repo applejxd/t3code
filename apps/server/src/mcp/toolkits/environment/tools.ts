@@ -2,6 +2,8 @@ import {
   BackgroundActivityProfile,
   BackgroundActivityProfileSelection,
   ExecutionEnvironmentDescriptor,
+  OrchestratorMcpEnvironmentRecycleIdleSessionsInput,
+  OrchestratorMcpEnvironmentRecycleIdleSessionsResult,
   OrchestratorMcpEnvironmentTarget,
   OrchestratorMcpFailure,
   ServerSettings,
@@ -10,6 +12,7 @@ import {
 import * as Schema from "effect/Schema";
 import { Tool, Toolkit } from "effect/ai";
 import * as ServerEnvironment from "../../../environment/ServerEnvironment.ts";
+import * as ProviderSessionManager from "../../../orchestration-v2/ProviderSessionManager.ts";
 import * as ThreadCommandExecutor from "../../../orchestration-v2/ThreadCommandExecutor.ts";
 import * as ThreadManagementService from "../../../orchestration-v2/ThreadManagementService.ts";
 import * as Settings from "../../../serverSettings.ts";
@@ -67,4 +70,16 @@ const EnvironmentPreferencesTool = Tool.make("t3_environment_preferences_update"
   }),
   success: Schema.Struct(PreferenceFields),
 }).annotate(Tool.Destructive, true);
-export const EnvironmentToolkit = Toolkit.make(EnvironmentReadTool, EnvironmentPreferencesTool);
+const EnvironmentRecycleIdleSessionsTool = Tool.make("t3_environment_recycle_idle_sessions", {
+  ...shared,
+  dependencies: [...shared.dependencies, ProviderSessionManager.ProviderSessionManagerV2],
+  description:
+    "Close purely idle agent sessions while keeping busy, waiting, background-work, and non-resumable sessions alive. Full-access caller only.",
+  parameters: OrchestratorMcpEnvironmentRecycleIdleSessionsInput,
+  success: OrchestratorMcpEnvironmentRecycleIdleSessionsResult,
+}).annotate(Tool.Destructive, true);
+export const EnvironmentToolkit = Toolkit.make(
+  EnvironmentReadTool,
+  EnvironmentPreferencesTool,
+  EnvironmentRecycleIdleSessionsTool,
+);

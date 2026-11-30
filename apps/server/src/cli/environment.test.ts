@@ -4,19 +4,27 @@ import * as NodePath from "node:path";
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import { NodeHttpServer } from "@effect/platform-node";
 import * as NodeServices from "@effect/platform-node/NodeServices";
-import type { ExecutionEnvironmentDescriptor } from "@t3tools/contracts";
+import { AuthSessionId, type ExecutionEnvironmentDescriptor } from "@t3tools/contracts";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as NetService from "@t3tools/shared/Net";
 import { expect, it } from "@effect/vitest";
+import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as TestConsole from "effect/testing/TestConsole";
 import { Command } from "effect/cli";
+import { vi } from "vite-plus/test";
 
+import * as EnvironmentAuth from "../auth/EnvironmentAuth.ts";
 import { cli } from "../binCli.ts";
 import * as ServerConfig from "../config.ts";
+import * as McpBridge from "../mcp/AcpMcpStdioBridge.ts";
 import { descriptorOf, servePeer } from "../peer/PeerLinks.testkit.ts";
+import {
+  makePersistedServerRuntimeState,
+  persistServerRuntimeState,
+} from "../serverRuntimeState.ts";
 
 const layerCliRuntime = Layer.mergeAll(NodeServices.layer, NodeCrypto.layer, NetService.layer);
 
@@ -140,4 +148,203 @@ it.effect("links a file of environments, reports each line, and fails when one d
       expect(redacted).not.toMatch(/alice|hunter2|s3cret/);
     }),
   ).pipe(Effect.provide(Layer.mergeAll(layerCliRuntime, TestConsole.layer))),
+);
+
+it.effect("recycle-idle fails clearly when no local server is running", () =>
+  Effect.scoped(
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const baseDir = yield* fs.makeTempDirectoryScoped({ prefix: "t3-recycle-no-server-" });
+      const error = yield* runCli([
+        "environment",
+        "recycle-idle",
+        "--json",
+        "--base-dir",
+        baseDir,
+      ]).pipe(Effect.flip);
+      expect(error).toMatchObject({ _tag: "EnvironmentServerNotRunningError" });
+    }),
+  ).pipe(Effect.provide(Layer.mergeAll(layerCliRuntime, TestConsole.layer))),
+);
+
+it.effect(
+  "recycle-idle --json runs locally, supports --no-refresh-providers, and --all-linked continues past partial failures",
+  () =>
+    Effect.scoped(
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const baseDir = yield* fs.makeTempDirectoryScoped({ prefix: "t3-recycle-cli-" });
+        const { settingsPath, serverRuntimeStatePath } = yield* ServerConfig.deriveServerPaths(
+          baseDir,
+          undefined,
+        );
+        yield* fs.makeDirectory(NodePath.dirname(settingsPath), { recursive: true });
+        yield* fs.writeFileString(
+          settingsPath,
+          JSON.stringify({ linkedEnvironmentsEnabled: true }),
+        );
+
+        const peerOk = yield* serveMachine(descriptorOf("environment-peer-ok", "Peer OK"));
+        const peerFail = yield* serveMachine(descriptorOf("environment-peer-fail", "Peer Fail"));
+        const codeFor = (machine: typeof peerOk) =>
+          machine.auth
+            .issuePairingCredential({ access: "full-access", purpose: "peer-link" })
+            .pipe(Effect.map((pairing) => pairing.credential));
+
+        yield* runCli([
+          "environment",
+          "link",
+          peerOk.url,
+          "--pairing-code",
+          yield* codeFor(peerOk),
+          "--access",
+          "full-access",
+          "--base-dir",
+          baseDir,
+        ]);
+        yield* runCli([
+          "environment",
+          "link",
+          peerFail.url,
+          "--pairing-code",
+          yield* codeFor(peerFail),
+          "--access",
+          "full-access",
+          "--base-dir",
+          baseDir,
+        ]);
+
+        yield* persistServerRuntimeState({
+          path: serverRuntimeStatePath,
+          state: yield* makePersistedServerRuntimeState({
+            config: { host: "127.0.0.1", devUrl: undefined },
+            port: 3_773,
+          }),
+        });
+
+        const calls: Array<Record<string, unknown>> = [];
+        using _authLayer = vi.spyOn(EnvironmentAuth, "layerRuntime", "get").mockReturnValue(
+          Layer.mock(EnvironmentAuth.EnvironmentAuth)({
+            issueMcpClientSession: () =>
+              Effect.map(DateTime.now, (expiresAt) => ({
+                sessionId: AuthSessionId.make("recycle-test-session"),
+                token: "synthetic-token",
+                expiresAt,
+              })),
+            revokeSession: () => Effect.succeed(true),
+          }) as typeof EnvironmentAuth.layerRuntime,
+        );
+        using _mcp = vi.spyOn(McpBridge, "mcpToolSession").mockReturnValue(
+          Effect.succeed({
+            call: (tool, args) => {
+              expect(tool).toBe("t3_environment_recycle_idle_sessions");
+              calls.push(args);
+              const envId = args.environmentId as string | undefined;
+              const refreshProviders = args.refreshProviders !== false;
+              if (envId === "environment-peer-fail") {
+                return Effect.succeed({
+                  isError: true,
+                  content: [
+                    {
+                      type: "text",
+                      text: JSON.stringify({
+                        _tag: "OrchestratorMcpFailure",
+                        code: "capability_denied",
+                        message: "Link is not authorized for full-access.",
+                      }),
+                    },
+                  ],
+                });
+              }
+              return Effect.succeed({
+                structuredContent: {
+                  environmentId: envId ?? "environment-local",
+                  label: envId === "environment-peer-ok" ? "Peer OK" : "Local",
+                  recycledSessionCount: envId === undefined ? 2 : 1,
+                  unloadedThreadCount: 0,
+                  skippedBusyCount: envId === undefined ? 1 : 0,
+                  skippedPendingRequestCount: 0,
+                  skippedBackgroundWorkCount: 0,
+                  skippedNonResumableCount: 0,
+                  refreshedProviders: refreshProviders,
+                },
+              });
+            },
+          }),
+        );
+
+        // 1) Local only with --no-refresh-providers --json
+        yield* runCli([
+          "environment",
+          "recycle-idle",
+          "--no-refresh-providers",
+          "--json",
+          "--base-dir",
+          baseDir,
+        ]);
+        const localLines = yield* TestConsole.logLines;
+        const localJson = JSON.parse(String(localLines.at(-1)));
+        expect(localJson).toEqual({
+          results: [
+            {
+              environmentId: "environment-local",
+              label: "Local",
+              ok: true,
+              recycledSessionCount: 2,
+              unloadedThreadCount: 0,
+              skippedBusyCount: 1,
+              skippedPendingRequestCount: 0,
+              skippedBackgroundWorkCount: 0,
+              skippedNonResumableCount: 0,
+              refreshedProviders: false,
+              error: null,
+            },
+          ],
+        });
+
+        // 2) --all-linked --json completes all reachable targets even when one fails, and exits non-zero
+        const batchError = yield* runCli([
+          "environment",
+          "recycle-idle",
+          "--all-linked",
+          "--json",
+          "--base-dir",
+          baseDir,
+        ]).pipe(Effect.flip);
+        expect(batchError).toMatchObject({
+          _tag: "EnvironmentRecycleIdleError",
+          failed: 1,
+          total: 3,
+        });
+        const allLines = yield* TestConsole.logLines;
+        const allJson = JSON.parse(String(allLines.at(-1))) as {
+          readonly results: ReadonlyArray<Record<string, unknown>>;
+        };
+        expect(allJson.results).toHaveLength(3);
+        expect(allJson.results.find((r) => r.environmentId === "environment-local")).toMatchObject({
+          ok: true,
+          recycledSessionCount: 2,
+          refreshedProviders: true,
+          error: null,
+        });
+        expect(
+          allJson.results.find((r) => r.environmentId === "environment-peer-ok"),
+        ).toMatchObject({
+          label: "Peer OK",
+          ok: true,
+          recycledSessionCount: 1,
+          refreshedProviders: true,
+          error: null,
+        });
+        expect(
+          allJson.results.find((r) => r.environmentId === "environment-peer-fail"),
+        ).toMatchObject({
+          label: "Peer Fail",
+          ok: false,
+          recycledSessionCount: 0,
+          refreshedProviders: false,
+          error: "Link is not authorized for full-access.",
+        });
+      }),
+    ).pipe(Effect.provide(Layer.mergeAll(layerCliRuntime, TestConsole.layer))),
 );

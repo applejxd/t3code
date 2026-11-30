@@ -1,6 +1,8 @@
 import {
   AuthMcpClientAccess,
   EnvironmentId,
+  OrchestratorMcpEnvironmentRecycleIdleSessionsResult,
+  OrchestratorMcpFailure,
   PeerLinkError,
   peerLinkFailureKind,
   type PeerLinkSummary,
@@ -12,6 +14,7 @@ import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as References from "effect/References";
 import * as Option from "effect/Option";
+import * as Runtime from "effect/Runtime";
 import * as Schema from "effect/Schema";
 import * as Stdio from "effect/Stdio";
 import * as Stream from "effect/Stream";
@@ -22,14 +25,17 @@ import * as Flag from "effect/cli/Flag";
 import * as GlobalFlag from "effect/cli/GlobalFlag";
 import * as FetchHttpClient from "effect/http/FetchHttpClient";
 
+import * as EnvironmentAuth from "../auth/EnvironmentAuth.ts";
 import * as ServerSecretStore from "../auth/ServerSecretStore.ts";
 import * as ServerConfig from "../config.ts";
 import * as ServerEnvironment from "../environment/ServerEnvironment.ts";
+import { mcpToolSession, type McpToolSession } from "../mcp/AcpMcpStdioBridge.ts";
 import * as PeerLinks from "../peer/PeerLinks.ts";
 import * as ServerSettings from "../serverSettings.ts";
 import * as ManagedPolicy from "../policy/ManagedPolicy.ts";
 import * as SqlitePersistence from "../persistence/Sqlite.ts";
 import { expandHomePath } from "../os-jank.ts";
+import { readLiveServerRuntimeState } from "../serverRuntimeState.ts";
 import { authLocationFlags, type CliAuthLocationFlags, resolveCliAuthConfig } from "./config.ts";
 
 /**
@@ -115,6 +121,183 @@ export class EnvironmentLinkBatchError extends Schema.TaggedError<EnvironmentLin
     return `${this.failed} of ${this.total} environments were not linked.`;
   }
 }
+
+export class EnvironmentServerNotRunningError extends Schema.TaggedError<EnvironmentServerNotRunningError>()(
+  "EnvironmentServerNotRunningError",
+  { baseDir: Schema.String },
+) {
+  override readonly [Runtime.errorReported] = false;
+  override get message(): string {
+    return `No running T3 Code server uses ${this.baseDir}. Start T3 Code, then retry.`;
+  }
+}
+
+export class EnvironmentServerUnreachableError extends Schema.TaggedError<EnvironmentServerUnreachableError>()(
+  "EnvironmentServerUnreachableError",
+  { origin: Schema.String, cause: Schema.Defect() },
+) {
+  override readonly [Runtime.errorReported] = false;
+  override get message(): string {
+    const reason = this.cause instanceof Error ? ` ${this.cause.message}` : "";
+    return `Could not reach the T3 Code server at ${this.origin}.${reason}`;
+  }
+}
+
+export class EnvironmentToolFailedError extends Schema.TaggedError<EnvironmentToolFailedError>()(
+  "EnvironmentToolFailedError",
+  { tool: Schema.String, detail: Schema.String },
+) {
+  override readonly [Runtime.errorReported] = false;
+  override get message(): string {
+    return this.detail;
+  }
+}
+
+export class EnvironmentRecycleIdleError extends Schema.TaggedError<EnvironmentRecycleIdleError>()(
+  "EnvironmentRecycleIdleError",
+  { failed: Schema.Number, total: Schema.Number },
+) {
+  override readonly [Runtime.errorReported] = false;
+  override get message(): string {
+    return `${this.failed} of ${this.total} environments failed to recycle idle sessions.`;
+  }
+}
+
+const RecycleIdleCliError = Schema.Union([
+  EnvironmentLinkUsageError,
+  EnvironmentServerNotRunningError,
+  EnvironmentServerUnreachableError,
+  EnvironmentToolFailedError,
+  EnvironmentRecycleIdleError,
+]);
+const isRecycleIdleCliError = Schema.is(RecycleIdleCliError);
+
+const reportRecycleErrors = <A, E, R>(effect: Effect.Effect<A, E, R>, quietStderr: boolean) =>
+  effect.pipe(
+    Effect.tapError((error) =>
+      isRecycleIdleCliError(error) && !(quietStderr && error._tag === "EnvironmentRecycleIdleError")
+        ? Console.error(error.message)
+        : Effect.void,
+    ),
+  );
+
+const McpToolResult = Schema.Struct({
+  isError: Schema.optional(Schema.Boolean),
+  structuredContent: Schema.optional(Schema.Unknown),
+  content: Schema.optional(
+    Schema.Array(Schema.Struct({ type: Schema.String, text: Schema.optional(Schema.String) })),
+  ),
+});
+const decodeMcpToolResult = Schema.decodeUnknownEffect(McpToolResult);
+const decodeMcpFailureText = Schema.decodeUnknownOption(
+  Schema.fromJsonString(OrchestratorMcpFailure),
+);
+const encodeJson = Schema.encodeSync(Schema.fromJsonString(Schema.Unknown));
+
+const mcpToolFailureDetail = (result: typeof McpToolResult.Type) => {
+  const text = result.content?.find((part) => part.text !== undefined)?.text ?? "";
+  return Option.match(decodeMcpFailureText(text), {
+    onNone: () => text || "The tool call failed.",
+    onSome: (failure) => failure.message,
+  });
+};
+
+const makeEnvironmentTools = (session: McpToolSession, origin: string) => {
+  const unexpected = (tool: string) =>
+    new EnvironmentToolFailedError({
+      tool,
+      detail: `The server sent an unexpected ${tool} result. Update the t3 CLI to match the server.`,
+    });
+  return {
+    call: Effect.fn("cli.environment.callTool")(function* <S extends Schema.Decoder<unknown>>(
+      tool: string,
+      args: Readonly<Record<string, unknown>>,
+      schema: S,
+    ): Effect.fn.Return<S["Type"], EnvironmentServerUnreachableError | EnvironmentToolFailedError> {
+      const raw = yield* session
+        .call(tool, args)
+        .pipe(Effect.mapError((cause) => new EnvironmentServerUnreachableError({ origin, cause })));
+      const result = yield* decodeMcpToolResult(raw).pipe(Effect.mapError(() => unexpected(tool)));
+      if (result.isError === true) {
+        return yield* new EnvironmentToolFailedError({
+          tool,
+          detail: mcpToolFailureDetail(result),
+        });
+      }
+      return yield* Schema.decodeUnknownEffect(schema)(result.structuredContent).pipe(
+        Effect.mapError(() => unexpected(tool)),
+      );
+    }),
+  };
+};
+type EnvironmentTools = ReturnType<typeof makeEnvironmentTools>;
+
+const withEnvironmentTools = Effect.fn("environment.withEnvironmentTools")(function* <A, E, R>(
+  flags: CliAuthLocationFlags & { readonly json: boolean },
+  run: (tools: EnvironmentTools) => Effect.Effect<A, E, R>,
+) {
+  const logLevel = yield* GlobalFlag.LogLevel;
+  const config = yield* resolveCliAuthConfig(flags, logLevel, { quietLogs: flags.json });
+  const minimumLogLevel = flags.json ? "Error" : config.logLevel;
+  return yield* Effect.gen(function* () {
+    const runtimeState = yield* readLiveServerRuntimeState(config.serverRuntimeStatePath);
+    if (Option.isNone(runtimeState)) {
+      return yield* new EnvironmentServerNotRunningError({ baseDir: config.baseDir });
+    }
+    const origin = runtimeState.value.origin;
+    const environmentAuth = yield* EnvironmentAuth.EnvironmentAuth;
+    const issued = yield* Effect.acquireRelease(
+      environmentAuth.issueMcpClientSession({
+        label: "t3 environment cli",
+        access: "full-access",
+        peerLink: false,
+        client: { deviceType: "bot" },
+      }),
+      (session) =>
+        environmentAuth.revokeSession(session.sessionId).pipe(Effect.ignore({ log: true })),
+    );
+    const session = yield* mcpToolSession({
+      endpoint: new URL("/mcp", origin).href,
+      authorization: `Bearer ${issued.token}`,
+      clientName: "t3-environment-cli",
+    }).pipe(Effect.mapError((cause) => new EnvironmentServerUnreachableError({ origin, cause })));
+    return yield* run(makeEnvironmentTools(session, origin));
+  }).pipe(
+    Effect.scoped,
+    Effect.provideService(References.MinimumLogLevel, minimumLogLevel),
+    Effect.provide(
+      EnvironmentAuth.layerRuntime.pipe(
+        Layer.provide(ServerConfig.layer(config)),
+        Layer.provide(Layer.succeed(References.MinimumLogLevel, minimumLogLevel)),
+      ),
+    ),
+  );
+});
+
+interface RecycleIdleTargetOutcome {
+  readonly environmentId: string;
+  readonly label: string;
+  readonly ok: boolean;
+  readonly recycledSessionCount: number;
+  readonly unloadedThreadCount: number;
+  readonly skippedBusyCount: number;
+  readonly skippedPendingRequestCount: number;
+  readonly skippedBackgroundWorkCount: number;
+  readonly skippedNonResumableCount: number;
+  readonly refreshedProviders: boolean;
+  readonly error: string | null;
+}
+
+const formatRecycleOutcomes = (outcomes: ReadonlyArray<RecycleIdleTargetOutcome>) =>
+  `${outcomes
+    .map((item) =>
+      item.ok
+        ? `${item.label} (${item.environmentId}): recycled=${item.recycledSessionCount}, unloaded=${item.unloadedThreadCount}, skipped(busy=${item.skippedBusyCount}, pending=${item.skippedPendingRequestCount}, bg=${item.skippedBackgroundWorkCount}, nonResumable=${item.skippedNonResumableCount}), refreshedProviders=${item.refreshedProviders}`
+        : `${item.label} (${item.environmentId}): failed: ${item.error ?? "unknown error"}`,
+    )
+    .join("\n")}\n`;
+
+const RECYCLE_IDLE_CONCURRENCY = 4;
 
 /** Pairings a batch opens at once, so a fleet is not signed in to all at the same moment. */
 const LINK_BATCH_CONCURRENCY = 4;
@@ -318,11 +501,135 @@ const environmentUnlinkCommand = Command.make("unlink", {
   ),
 );
 
+const environmentRecycleIdleCommand = Command.make("recycle-idle", {
+  ...authLocationFlags,
+  allLinked: Flag.Boolean("all-linked").pipe(
+    Flag.withDescription(
+      "Recycle idle sessions on this environment and every reachable linked environment.",
+    ),
+    Flag.withDefault(false),
+  ),
+  environmentId: Flag.String("environment-id").pipe(
+    Flag.withDescription("Linked environment id to recycle idle sessions on."),
+    Flag.optional,
+  ),
+  noRefreshProviders: Flag.Boolean("no-refresh-providers").pipe(
+    Flag.withDescription("Skip refreshing providers after recycling idle sessions."),
+    Flag.withDefault(false),
+  ),
+  json: jsonFlag,
+}).pipe(
+  Command.withDescription(
+    "Close purely idle agent sessions while keeping busy, waiting, background-work, and non-resumable sessions running.",
+  ),
+  Command.withHandler((flags) =>
+    Effect.gen(function* () {
+      if (flags.allLinked && Option.isSome(flags.environmentId)) {
+        return yield* new EnvironmentLinkUsageError({
+          detail: "Pass either --all-linked or --environment-id, not both.",
+        });
+      }
+      const refreshProviders = !flags.noRefreshProviders;
+      const callTarget = (
+        tools: EnvironmentTools,
+        target: { readonly environmentId?: string; readonly label: string },
+      ): Effect.Effect<RecycleIdleTargetOutcome> =>
+        tools
+          .call(
+            "t3_environment_recycle_idle_sessions",
+            {
+              ...(target.environmentId === undefined
+                ? {}
+                : { environmentId: target.environmentId }),
+              refreshProviders,
+            },
+            OrchestratorMcpEnvironmentRecycleIdleSessionsResult,
+          )
+          .pipe(
+            Effect.map((result): RecycleIdleTargetOutcome => ({
+              environmentId: result.environmentId,
+              label: result.label,
+              ok: true,
+              recycledSessionCount: result.recycledSessionCount,
+              unloadedThreadCount: result.unloadedThreadCount,
+              skippedBusyCount: result.skippedBusyCount,
+              skippedPendingRequestCount: result.skippedPendingRequestCount,
+              skippedBackgroundWorkCount: result.skippedBackgroundWorkCount,
+              skippedNonResumableCount: result.skippedNonResumableCount,
+              refreshedProviders: result.refreshedProviders,
+              error: null,
+            })),
+            Effect.catch((error) =>
+              Effect.succeed<RecycleIdleTargetOutcome>({
+                environmentId: target.environmentId ?? "local",
+                label: target.label,
+                ok: false,
+                recycledSessionCount: 0,
+                unloadedThreadCount: 0,
+                skippedBusyCount: 0,
+                skippedPendingRequestCount: 0,
+                skippedBackgroundWorkCount: 0,
+                skippedNonResumableCount: 0,
+                refreshedProviders: false,
+                error: error.message,
+              }),
+            ),
+          );
+
+      const results = yield* withEnvironmentTools(flags, (tools) =>
+        Effect.gen(function* () {
+          if (Option.isSome(flags.environmentId)) {
+            const targetId = flags.environmentId.value.trim();
+            if (targetId.length === 0) {
+              return yield* new EnvironmentLinkUsageError({
+                detail: "--environment-id must not be empty.",
+              });
+            }
+            return [
+              yield* callTarget(tools, {
+                environmentId: targetId,
+                label: targetId,
+              }),
+            ];
+          }
+          if (!flags.allLinked) {
+            return [yield* callTarget(tools, { label: "local" })];
+          }
+          const linked = yield* runWithPeerLinks(flags, (links) => links.list, {
+            quietLogs: flags.json,
+          });
+          const reachableLinked = linked.filter((link) => link.status === "reachable");
+          const targets: ReadonlyArray<{
+            readonly environmentId?: string;
+            readonly label: string;
+          }> = [
+            { label: "local" },
+            ...reachableLinked.map((link) => ({
+              environmentId: link.environmentId,
+              label: link.label,
+            })),
+          ];
+          return yield* Effect.forEach(targets, (target) => callTarget(tools, target), {
+            concurrency: RECYCLE_IDLE_CONCURRENCY,
+          });
+        }),
+      );
+
+      yield* Console.log(flags.json ? encodeJson({ results }) : formatRecycleOutcomes(results));
+      const failed = results.filter((item) => !item.ok).length;
+      if (failed > 0) {
+        return yield* new EnvironmentRecycleIdleError({ failed, total: results.length });
+      }
+    }).pipe((effect) => reportRecycleErrors(effect, flags.json)),
+  ),
+);
+
 export const environmentCommand = Command.make("environment").pipe(
   Command.withDescription("Link other T3 Code environments, so agents here can work there."),
   Command.withSubcommands([
     environmentLinkCommand,
     environmentListCommand,
     environmentUnlinkCommand,
+    environmentRecycleIdleCommand,
   ]),
 );

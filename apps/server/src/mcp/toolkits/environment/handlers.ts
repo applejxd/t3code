@@ -1,6 +1,7 @@
 import { OrchestratorMcpFailure, type ServerSettings } from "@t3tools/contracts";
 import * as Effect from "effect/Effect";
 import * as Environment from "../../../environment/ServerEnvironment.ts";
+import * as ProviderSessionManager from "../../../orchestration-v2/ProviderSessionManager.ts";
 import * as ThreadCommandExecutor from "../../../orchestration-v2/ThreadCommandExecutor.ts";
 import * as Settings from "../../../serverSettings.ts";
 import * as McpInvocationContext from "../../McpInvocationContext.ts";
@@ -69,6 +70,28 @@ export const layer = McpToolAccess.toLayer(EnvironmentToolkit, {
       return yield* scope.thread === undefined
         ? update
         : executor.withLock(scope.thread.threadId, update);
+    }),
+  ),
+  t3_environment_recycle_idle_sessions: McpToolAccess.writesEnvironment((input, check) =>
+    Effect.gen(function* () {
+      const scope = yield* McpInvocationContext.McpInvocationContext;
+      const executor = yield* ThreadCommandExecutor.ThreadCommandExecutor;
+      const sessions = yield* ProviderSessionManager.ProviderSessionManagerV2;
+      // Only guard caller liveness/modes under the thread lock; recycling can take seconds and
+      // must not block stopping or interrupting the calling thread.
+      const { descriptor } = yield* scope.thread === undefined
+        ? Effect.andThen(check, access)
+        : executor.withLock(scope.thread.threadId, Effect.andThen(check, access));
+      const summary = yield* sessions.recycleIdleSessions(
+        input.refreshProviders === undefined
+          ? undefined
+          : { refreshProviders: input.refreshProviders },
+      );
+      return {
+        environmentId: descriptor.environmentId,
+        label: descriptor.label,
+        ...summary,
+      };
     }),
   ),
 });

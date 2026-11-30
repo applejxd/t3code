@@ -60,6 +60,7 @@ import * as ProviderAdapterRegistry from "./ProviderAdapterRegistry.ts";
 import * as ProviderEventIngestor from "./ProviderEventIngestor.ts";
 import * as ProviderInstallationGate from "../provider/ProviderInstallationGate.ts";
 import * as ProviderInstanceRegistry from "../provider/ProviderInstanceRegistry.ts";
+import * as ProviderRegistry from "../provider/ProviderRegistry.ts";
 import * as GitVcsDriver from "../vcs/GitVcsDriver.ts";
 import * as ThreadCommandExecutor from "./ThreadCommandExecutor.ts";
 import * as ProviderSessionManager from "./ProviderSessionManager.ts";
@@ -484,7 +485,10 @@ const makeProviderAdapter = Effect.fnUntraced(function* (
       readonly initialProviderItemIdentityVersion?: 2;
     }) => Effect.Effect<void>;
     readonly hasPendingBackgroundWork?: Effect.Effect<boolean>;
-    readonly hasPendingBackgroundWorkForThread?: Effect.Effect<boolean>;
+    readonly hasPendingBackgroundWorkForThread?:
+      | Effect.Effect<boolean>
+      | ((providerThread: OrchestrationV2ProviderThread) => Effect.Effect<boolean>);
+    readonly canResumeAfterRestart?: boolean;
     readonly backgroundTasksEndWithProcess?: boolean;
     readonly maxIdlePinMs?: number;
     readonly hangSessionScopeClose?: boolean;
@@ -594,6 +598,9 @@ const makeProviderAdapter = Effect.fnUntraced(function* (
                     : Queue.offer(options.eventStreamsEnded, input.providerSessionId),
                 ),
               ),
+          ...(options.canResumeAfterRestart === undefined
+            ? {}
+            : { canResumeAfterRestart: options.canResumeAfterRestart }),
           ...(options.backgroundTasksEndWithProcess === false
             ? {}
             : { backgroundTasksEndWithProcess: true as const }),
@@ -604,7 +611,10 @@ const makeProviderAdapter = Effect.fnUntraced(function* (
           ...(options.hasPendingBackgroundWorkForThread === undefined
             ? {}
             : {
-                hasPendingBackgroundWorkForThread: () => options.hasPendingBackgroundWorkForThread!,
+                hasPendingBackgroundWorkForThread: (providerThread) =>
+                  typeof options.hasPendingBackgroundWorkForThread === "function"
+                    ? options.hasPendingBackgroundWorkForThread(providerThread)
+                    : options.hasPendingBackgroundWorkForThread!,
               }),
           ensureThread: () => unimplemented("ensureThread unused in test"),
           resumeThread: (threadInput) =>
@@ -676,7 +686,10 @@ function layerTest(input: {
     readonly paused: Deferred.Deferred<void>;
   };
   readonly hasPendingBackgroundWork?: Effect.Effect<boolean>;
-  readonly hasPendingBackgroundWorkForThread?: Effect.Effect<boolean>;
+  readonly hasPendingBackgroundWorkForThread?:
+    | Effect.Effect<boolean>
+    | ((providerThread: OrchestrationV2ProviderThread) => Effect.Effect<boolean>);
+  readonly canResumeAfterRestart?: boolean;
   readonly backgroundTasksEndWithProcess?: boolean;
   /** The runtime's own pin cap; `maxIdlePinMs` above is the manager's default. */
   readonly runtimeMaxIdlePinMs?: number;
@@ -693,6 +706,7 @@ function layerTest(input: {
   readonly serverSettingsLayer?: ReturnType<typeof ServerSettings.layerTest>;
   readonly projectServiceLayer?: Layer.Layer<ProjectService.ProjectService>;
   readonly installationGateLayer?: Layer.Layer<ProviderInstallationGate.ProviderInstallationGate>;
+  readonly providerRegistryLayer?: Layer.Layer<ProviderRegistry.ProviderRegistry>;
 }) {
   const layerConfiguredEventSink =
     input.flakyReleaseWrites !== undefined
@@ -727,6 +741,9 @@ function layerTest(input: {
       ...(input.hasPendingBackgroundWorkForThread === undefined
         ? {}
         : { hasPendingBackgroundWorkForThread: input.hasPendingBackgroundWorkForThread }),
+      ...(input.canResumeAfterRestart === undefined
+        ? {}
+        : { canResumeAfterRestart: input.canResumeAfterRestart }),
       ...(input.backgroundTasksEndWithProcess === undefined
         ? {}
         : { backgroundTasksEndWithProcess: input.backgroundTasksEndWithProcess }),
@@ -795,6 +812,7 @@ function layerTest(input: {
           input.installationGateLayer ?? ProviderInstallationGate.layer,
           ...(input.serverSettingsLayer === undefined ? [] : [input.serverSettingsLayer]),
           ...(input.projectServiceLayer === undefined ? [] : [input.projectServiceLayer]),
+          ...(input.providerRegistryLayer === undefined ? [] : [input.providerRegistryLayer]),
         ),
       ),
     ),
@@ -6188,4 +6206,696 @@ it.effect("ProviderSessionManagerV2 gives a delegated child its project's device
     });
     assert.isTrue(child?.capabilities?.has("device"));
   }),
+);
+
+it.effect(
+  "ProviderSessionManagerV2.recycleIdleSessions closes an idle exclusive session while preserving thread history and refreshing providers",
+  () =>
+    Effect.gen(function* () {
+      const state = yield* Ref.make(emptyState);
+      const refreshCount = yield* Ref.make(0);
+      const providerRegistryLayer = Layer.mock(ProviderRegistry.ProviderRegistry)({
+        refresh: () => Ref.update(refreshCount, (count) => count + 1).pipe(Effect.as([] as const)),
+      });
+      yield* Effect.gen(function* () {
+        const eventSink = yield* EventSink.EventSinkV2;
+        const projectionStore = yield* ProjectionStore.ProjectionStoreV2;
+        const idAllocator = yield* IdAllocator.IdAllocatorV2;
+        const manager = yield* ProviderSessionManager.ProviderSessionManagerV2;
+        const now = yield* DateTime.now;
+        const projectId = yield* idAllocator.allocate.project({
+          fixtureName: "recycle-idle-exclusive",
+        });
+        const threadId = yield* idAllocator.allocate.thread({
+          fixtureName: "recycle-idle-exclusive-thread",
+          projectId,
+        });
+        const providerSessionId = yield* idAllocator.allocate.providerSession({
+          providerInstanceId: modelSelection.instanceId,
+          threadId,
+        });
+        const providerThread = makeProviderThread({
+          idAllocator,
+          threadId,
+          providerSessionId,
+          now,
+          nativeThreadId: "pi-session-path.jsonl",
+        });
+        yield* eventSink.write({
+          events: [
+            yield* makeThreadCreatedEvent({ idAllocator, threadId, projectId, now }),
+            {
+              id: yield* idAllocator.allocate.event({ threadId }),
+              type: "provider-thread.updated",
+              threadId,
+              driver: CODEX_DRIVER,
+              occurredAt: now,
+              payload: providerThread,
+            },
+          ],
+        });
+        yield* manager.open({ threadId, providerSessionId, modelSelection, runtimePolicy });
+        assert.isTrue(yield* manager.isLive(providerSessionId));
+
+        const summary = yield* manager.recycleIdleSessions();
+        assert.deepEqual(summary, {
+          recycledSessionCount: 1,
+          unloadedThreadCount: 0,
+          skippedBusyCount: 0,
+          skippedPendingRequestCount: 0,
+          skippedBackgroundWorkCount: 0,
+          skippedNonResumableCount: 0,
+          refreshedProviders: true,
+        });
+        assert.isFalse(yield* manager.isLive(providerSessionId));
+        assert.equal((yield* Ref.get(state)).closeCount, 1);
+        assert.equal(yield* Ref.get(refreshCount), 1);
+
+        // Native thread reference survives so the next turn resumes history.
+        const projection = yield* projectionStore.getThreadProjection(threadId);
+        assert.equal(
+          projection.providerThreads.find((t) => t.id === providerThread.id)?.nativeThreadRef
+            ?.nativeId,
+          "pi-session-path.jsonl",
+        );
+
+        // refreshProviders: false skips registry refresh.
+        const second = yield* manager.recycleIdleSessions({ refreshProviders: false });
+        assert.equal(second.refreshedProviders, false);
+        assert.equal(yield* Ref.get(refreshCount), 1);
+      }).pipe(
+        Effect.provide(
+          layerTest({
+            state,
+            idleTimeoutMs: 60_000,
+            capabilities: ExclusiveCapabilities,
+            providerRegistryLayer,
+          }),
+        ),
+      );
+    }),
+);
+
+it.effect(
+  "ProviderSessionManagerV2.recycleIdleSessions skips busy, pending-request, background-work, and non-resumable exclusive sessions",
+  () =>
+    Effect.gen(function* () {
+      // 1) Busy turn
+      {
+        const state = yield* Ref.make(emptyState);
+        yield* Effect.gen(function* () {
+          const eventSink = yield* EventSink.EventSinkV2;
+          const idAllocator = yield* IdAllocator.IdAllocatorV2;
+          const manager = yield* ProviderSessionManager.ProviderSessionManagerV2;
+          const now = yield* DateTime.now;
+          const projectId = yield* idAllocator.allocate.project({ fixtureName: "recycle-busy" });
+          const threadId = yield* idAllocator.allocate.thread({
+            fixtureName: "recycle-busy-thread",
+            projectId,
+          });
+          const providerSessionId = yield* idAllocator.allocate.providerSession({
+            providerInstanceId: modelSelection.instanceId,
+            threadId,
+          });
+          const providerThread = makeProviderThread({
+            idAllocator,
+            threadId,
+            providerSessionId,
+            now,
+          });
+          yield* eventSink.write({
+            events: [yield* makeThreadCreatedEvent({ idAllocator, threadId, projectId, now })],
+          });
+          const runtime = yield* manager.open({
+            threadId,
+            providerSessionId,
+            modelSelection,
+            runtimePolicy,
+          });
+          const projectionStore = yield* ProjectionStore.ProjectionStoreV2;
+          const runId = idAllocator.derive.run({ threadId, ordinal: 1 });
+          const messageId = yield* idAllocator.allocate.message({ threadId, ordinal: 1 });
+          yield* runtime.startTurn({
+            appThread: (yield* projectionStore.getThreadProjection(threadId)).thread,
+            threadId,
+            runId,
+            runOrdinal: 1,
+            providerTurnOrdinal: 1,
+            attemptId: idAllocator.derive.runAttempt({ runId, attemptOrdinal: 1 }),
+            rootNodeId: idAllocator.derive.rootNode({ runId }),
+            providerThread,
+            message: {
+              messageId,
+              text: "working",
+              attachments: [],
+              createdBy: "user",
+              creationSource: "web",
+            },
+            modelSelection,
+            runtimePolicy,
+          });
+          const summary = yield* manager.recycleIdleSessions({ refreshProviders: false });
+          assert.equal(summary.recycledSessionCount, 0);
+          assert.equal(summary.skippedBusyCount, 1);
+          assert.isTrue(yield* manager.isLive(providerSessionId));
+          assert.equal((yield* Ref.get(state)).closeCount, 0);
+        }).pipe(
+          Effect.provide(
+            layerTest({
+              state,
+              idleTimeoutMs: 60_000,
+              capabilities: ExclusiveCapabilities,
+            }),
+          ),
+        );
+      }
+
+      // 2) Pending live runtime request (approval / user input waiting)
+      {
+        const state = yield* Ref.make(emptyState);
+        yield* Effect.gen(function* () {
+          const eventSink = yield* EventSink.EventSinkV2;
+          const idAllocator = yield* IdAllocator.IdAllocatorV2;
+          const manager = yield* ProviderSessionManager.ProviderSessionManagerV2;
+          const now = yield* DateTime.now;
+          const projectId = yield* idAllocator.allocate.project({
+            fixtureName: "recycle-pending-request",
+          });
+          const threadId = yield* idAllocator.allocate.thread({
+            fixtureName: "recycle-pending-request-thread",
+            projectId,
+          });
+          const providerSessionId = yield* idAllocator.allocate.providerSession({
+            providerInstanceId: modelSelection.instanceId,
+            threadId,
+          });
+          const requestId = yield* idAllocator.allocate.runtimeRequest({
+            driver: CODEX_DRIVER,
+            nativeRequestId: "recycle-pending-approval",
+          });
+          const nodeId = idAllocator.derive.approvalNode({ requestId });
+          yield* eventSink.write({
+            events: [
+              yield* makeThreadCreatedEvent({ idAllocator, threadId, projectId, now }),
+              {
+                id: yield* idAllocator.allocate.event({ threadId }),
+                type: "runtime-request.updated",
+                threadId,
+                nodeId,
+                driver: CODEX_DRIVER,
+                occurredAt: now,
+                payload: {
+                  id: requestId,
+                  nodeId,
+                  providerTurnId: null,
+                  nativeRequestRef: {
+                    driver: CODEX_DRIVER,
+                    nativeId: "recycle-pending-approval",
+                    strength: "strong",
+                  },
+                  kind: "command",
+                  status: "pending",
+                  responseCapability: { type: "live", providerSessionId },
+                  createdAt: now,
+                  resolvedAt: null,
+                },
+              },
+            ],
+          });
+          yield* manager.open({ threadId, providerSessionId, modelSelection, runtimePolicy });
+          const summary = yield* manager.recycleIdleSessions({ refreshProviders: false });
+          assert.equal(summary.recycledSessionCount, 0);
+          assert.equal(summary.skippedPendingRequestCount, 1);
+          assert.isTrue(yield* manager.isLive(providerSessionId));
+          assert.equal((yield* Ref.get(state)).closeCount, 0);
+        }).pipe(
+          Effect.provide(
+            layerTest({
+              state,
+              idleTimeoutMs: 60_000,
+              capabilities: ExclusiveCapabilities,
+            }),
+          ),
+        );
+      }
+
+      // 3) Pending background work (runtime probe + persisted pendingBackgroundTasks)
+      {
+        const state = yield* Ref.make(emptyState);
+        yield* Effect.gen(function* () {
+          const eventSink = yield* EventSink.EventSinkV2;
+          const idAllocator = yield* IdAllocator.IdAllocatorV2;
+          const manager = yield* ProviderSessionManager.ProviderSessionManagerV2;
+          const now = yield* DateTime.now;
+          const projectId = yield* idAllocator.allocate.project({
+            fixtureName: "recycle-bg-work",
+          });
+          const threadId = yield* idAllocator.allocate.thread({
+            fixtureName: "recycle-bg-work-thread",
+            projectId,
+          });
+          const providerSessionId = yield* idAllocator.allocate.providerSession({
+            providerInstanceId: modelSelection.instanceId,
+            threadId,
+          });
+          yield* eventSink.write({
+            events: [yield* makeThreadCreatedEvent({ idAllocator, threadId, projectId, now })],
+          });
+          yield* manager.open({ threadId, providerSessionId, modelSelection, runtimePolicy });
+          const summary = yield* manager.recycleIdleSessions({ refreshProviders: false });
+          assert.equal(summary.recycledSessionCount, 0);
+          assert.equal(summary.skippedBackgroundWorkCount, 1);
+          assert.isTrue(yield* manager.isLive(providerSessionId));
+          assert.equal((yield* Ref.get(state)).closeCount, 0);
+        }).pipe(
+          Effect.provide(
+            layerTest({
+              state,
+              idleTimeoutMs: 60_000,
+              capabilities: ExclusiveCapabilities,
+              hasPendingBackgroundWork: Effect.succeed(true),
+            }),
+          ),
+        );
+      }
+
+      // 3b) Persisted pendingBackgroundTasks on providerThread
+      {
+        const state = yield* Ref.make(emptyState);
+        yield* Effect.gen(function* () {
+          const eventSink = yield* EventSink.EventSinkV2;
+          const idAllocator = yield* IdAllocator.IdAllocatorV2;
+          const manager = yield* ProviderSessionManager.ProviderSessionManagerV2;
+          const now = yield* DateTime.now;
+          const projectId = yield* idAllocator.allocate.project({
+            fixtureName: "recycle-bg-tasks",
+          });
+          const threadId = yield* idAllocator.allocate.thread({
+            fixtureName: "recycle-bg-tasks-thread",
+            projectId,
+          });
+          const providerSessionId = yield* idAllocator.allocate.providerSession({
+            providerInstanceId: modelSelection.instanceId,
+            threadId,
+          });
+          const providerThread: OrchestrationV2ProviderThread = {
+            ...makeProviderThread({ idAllocator, threadId, providerSessionId, now }),
+            pendingBackgroundTasks: [{ taskId: "bg-1", kind: "command", description: "build" }],
+          };
+          yield* eventSink.write({
+            events: [
+              yield* makeThreadCreatedEvent({ idAllocator, threadId, projectId, now }),
+              {
+                id: yield* idAllocator.allocate.event({ threadId }),
+                type: "provider-thread.updated",
+                threadId,
+                driver: CODEX_DRIVER,
+                occurredAt: now,
+                payload: providerThread,
+              },
+            ],
+          });
+          yield* manager.open({ threadId, providerSessionId, modelSelection, runtimePolicy });
+          const summary = yield* manager.recycleIdleSessions({ refreshProviders: false });
+          assert.equal(summary.recycledSessionCount, 0);
+          assert.equal(summary.skippedBackgroundWorkCount, 1);
+          assert.isTrue(yield* manager.isLive(providerSessionId));
+          assert.equal((yield* Ref.get(state)).closeCount, 0);
+        }).pipe(
+          Effect.provide(
+            layerTest({
+              state,
+              idleTimeoutMs: 60_000,
+              capabilities: ExclusiveCapabilities,
+            }),
+          ),
+        );
+      }
+
+      // 4) Non-resumable session (canResumeAfterRestart === false)
+      {
+        const state = yield* Ref.make(emptyState);
+        yield* Effect.gen(function* () {
+          const eventSink = yield* EventSink.EventSinkV2;
+          const idAllocator = yield* IdAllocator.IdAllocatorV2;
+          const manager = yield* ProviderSessionManager.ProviderSessionManagerV2;
+          const now = yield* DateTime.now;
+          const projectId = yield* idAllocator.allocate.project({
+            fixtureName: "recycle-non-resumable",
+          });
+          const threadId = yield* idAllocator.allocate.thread({
+            fixtureName: "recycle-non-resumable-thread",
+            projectId,
+          });
+          const providerSessionId = yield* idAllocator.allocate.providerSession({
+            providerInstanceId: modelSelection.instanceId,
+            threadId,
+          });
+          yield* eventSink.write({
+            events: [yield* makeThreadCreatedEvent({ idAllocator, threadId, projectId, now })],
+          });
+          yield* manager.open({ threadId, providerSessionId, modelSelection, runtimePolicy });
+          const summary = yield* manager.recycleIdleSessions({ refreshProviders: false });
+          assert.equal(summary.recycledSessionCount, 0);
+          assert.equal(summary.skippedNonResumableCount, 1);
+          assert.isTrue(yield* manager.isLive(providerSessionId));
+          assert.equal((yield* Ref.get(state)).closeCount, 0);
+        }).pipe(
+          Effect.provide(
+            layerTest({
+              state,
+              idleTimeoutMs: 60_000,
+              capabilities: ExclusiveCapabilities,
+              canResumeAfterRestart: false,
+            }),
+          ),
+        );
+      }
+    }),
+);
+
+it.effect(
+  "ProviderSessionManagerV2.recycleIdleSessions unloads only idle threads on a shared session while keeping busy threads and the process alive",
+  () =>
+    Effect.gen(function* () {
+      const state = yield* Ref.make(emptyState);
+      yield* Effect.gen(function* () {
+        const eventSink = yield* EventSink.EventSinkV2;
+        const idAllocator = yield* IdAllocator.IdAllocatorV2;
+        const manager = yield* ProviderSessionManager.ProviderSessionManagerV2;
+        const now = yield* DateTime.now;
+        const projectId = yield* idAllocator.allocate.project({
+          fixtureName: "recycle-shared-mixed",
+        });
+        const busyThreadId = yield* idAllocator.allocate.thread({
+          fixtureName: "recycle-shared-busy",
+          projectId,
+        });
+        const idleThreadId = yield* idAllocator.allocate.thread({
+          fixtureName: "recycle-shared-idle",
+          projectId,
+        });
+        const providerSessionId = idAllocator.derive.providerSession({
+          providerInstanceId: modelSelection.instanceId,
+        });
+        const busyProviderThread = makeProviderThread({
+          idAllocator,
+          threadId: busyThreadId,
+          providerSessionId,
+          now,
+          nativeThreadId: "native-busy",
+        });
+        const idleProviderThread = makeProviderThread({
+          idAllocator,
+          threadId: idleThreadId,
+          providerSessionId,
+          now,
+          nativeThreadId: "native-idle",
+        });
+        yield* eventSink.write({
+          events: [
+            yield* makeThreadCreatedEvent({ idAllocator, threadId: busyThreadId, projectId, now }),
+            yield* makeThreadCreatedEvent({ idAllocator, threadId: idleThreadId, projectId, now }),
+            {
+              id: yield* idAllocator.allocate.event({ threadId: busyThreadId }),
+              type: "provider-thread.updated",
+              threadId: busyThreadId,
+              driver: CODEX_DRIVER,
+              occurredAt: now,
+              payload: busyProviderThread,
+            },
+            {
+              id: yield* idAllocator.allocate.event({ threadId: idleThreadId }),
+              type: "provider-thread.updated",
+              threadId: idleThreadId,
+              driver: CODEX_DRIVER,
+              occurredAt: now,
+              payload: idleProviderThread,
+            },
+          ],
+        });
+
+        const runtime = yield* manager.open({
+          threadId: busyThreadId,
+          providerSessionId,
+          modelSelection,
+          runtimePolicy,
+        });
+        yield* manager.open({
+          threadId: idleThreadId,
+          providerSessionId,
+          modelSelection,
+          runtimePolicy,
+        });
+        yield* runtime.resumeThread({
+          providerThread: busyProviderThread,
+          threadId: busyThreadId,
+          modelSelection,
+          runtimePolicy,
+        });
+        yield* runtime.resumeThread({
+          providerThread: idleProviderThread,
+          threadId: idleThreadId,
+          modelSelection,
+          runtimePolicy,
+        });
+        const projectionStore = yield* ProjectionStore.ProjectionStoreV2;
+        const busyRunId = idAllocator.derive.run({ threadId: busyThreadId, ordinal: 1 });
+        const messageId = yield* idAllocator.allocate.message({
+          threadId: busyThreadId,
+          ordinal: 1,
+        });
+        yield* runtime.startTurn({
+          appThread: (yield* projectionStore.getThreadProjection(busyThreadId)).thread,
+          threadId: busyThreadId,
+          runId: busyRunId,
+          runOrdinal: 1,
+          providerTurnOrdinal: 1,
+          attemptId: idAllocator.derive.runAttempt({ runId: busyRunId, attemptOrdinal: 1 }),
+          rootNodeId: idAllocator.derive.rootNode({ runId: busyRunId }),
+          providerThread: busyProviderThread,
+          message: {
+            messageId,
+            text: "still running",
+            attachments: [],
+            createdBy: "user",
+            creationSource: "web",
+          },
+          modelSelection,
+          runtimePolicy,
+        });
+
+        const summary = yield* manager.recycleIdleSessions({ refreshProviders: false });
+        assert.deepEqual(summary, {
+          recycledSessionCount: 0,
+          unloadedThreadCount: 1,
+          skippedBusyCount: 1,
+          skippedPendingRequestCount: 0,
+          skippedBackgroundWorkCount: 0,
+          skippedNonResumableCount: 0,
+          refreshedProviders: false,
+        });
+        assert.deepEqual((yield* Ref.get(state)).unloadedNativeThreadIds, ["native-idle"]);
+        assert.isTrue(yield* manager.isLive(providerSessionId));
+        assert.equal((yield* Ref.get(state)).closeCount, 0);
+      }).pipe(Effect.provide(layerTest({ state, idleTimeoutMs: 60_000 })));
+    }),
+);
+
+it.effect(
+  "ProviderSessionManagerV2.recycleIdleSessions unloads all idle threads and closes an all-idle shared session",
+  () =>
+    Effect.gen(function* () {
+      const state = yield* Ref.make(emptyState);
+      yield* Effect.gen(function* () {
+        const eventSink = yield* EventSink.EventSinkV2;
+        const idAllocator = yield* IdAllocator.IdAllocatorV2;
+        const manager = yield* ProviderSessionManager.ProviderSessionManagerV2;
+        const now = yield* DateTime.now;
+        const projectId = yield* idAllocator.allocate.project({
+          fixtureName: "recycle-shared-all-idle",
+        });
+        const threadA = yield* idAllocator.allocate.thread({
+          fixtureName: "recycle-shared-all-idle-a",
+          projectId,
+        });
+        const threadB = yield* idAllocator.allocate.thread({
+          fixtureName: "recycle-shared-all-idle-b",
+          projectId,
+        });
+        const providerSessionId = idAllocator.derive.providerSession({
+          providerInstanceId: modelSelection.instanceId,
+        });
+        const providerThreadA = makeProviderThread({
+          idAllocator,
+          threadId: threadA,
+          providerSessionId,
+          now,
+          nativeThreadId: "native-a",
+        });
+        const providerThreadB = makeProviderThread({
+          idAllocator,
+          threadId: threadB,
+          providerSessionId,
+          now,
+          nativeThreadId: "native-b",
+        });
+        yield* eventSink.write({
+          events: [
+            yield* makeThreadCreatedEvent({ idAllocator, threadId: threadA, projectId, now }),
+            yield* makeThreadCreatedEvent({ idAllocator, threadId: threadB, projectId, now }),
+            {
+              id: yield* idAllocator.allocate.event({ threadId: threadA }),
+              type: "provider-thread.updated",
+              threadId: threadA,
+              driver: CODEX_DRIVER,
+              occurredAt: now,
+              payload: providerThreadA,
+            },
+            {
+              id: yield* idAllocator.allocate.event({ threadId: threadB }),
+              type: "provider-thread.updated",
+              threadId: threadB,
+              driver: CODEX_DRIVER,
+              occurredAt: now,
+              payload: providerThreadB,
+            },
+          ],
+        });
+        const runtime = yield* manager.open({
+          threadId: threadA,
+          providerSessionId,
+          modelSelection,
+          runtimePolicy,
+        });
+        yield* manager.open({
+          threadId: threadB,
+          providerSessionId,
+          modelSelection,
+          runtimePolicy,
+        });
+        yield* runtime.resumeThread({
+          providerThread: providerThreadA,
+          threadId: threadA,
+          modelSelection,
+          runtimePolicy,
+        });
+        yield* runtime.resumeThread({
+          providerThread: providerThreadB,
+          threadId: threadB,
+          modelSelection,
+          runtimePolicy,
+        });
+
+        const summary = yield* manager.recycleIdleSessions({ refreshProviders: false });
+        assert.deepEqual(summary, {
+          recycledSessionCount: 1,
+          unloadedThreadCount: 2,
+          skippedBusyCount: 0,
+          skippedPendingRequestCount: 0,
+          skippedBackgroundWorkCount: 0,
+          skippedNonResumableCount: 0,
+          refreshedProviders: false,
+        });
+        assert.deepEqual((yield* Ref.get(state)).unloadedNativeThreadIds, ["native-a", "native-b"]);
+        assert.isFalse(yield* manager.isLive(providerSessionId));
+        assert.equal((yield* Ref.get(state)).closeCount, 1);
+      }).pipe(Effect.provide(layerTest({ state, idleTimeoutMs: 60_000 })));
+    }),
+);
+
+it.effect(
+  "ProviderSessionManagerV2.recycleIdleSessions keeps an exclusive session when a turn starts during the background-work probe (TOCTOU)",
+  () =>
+    Effect.gen(function* () {
+      const state = yield* Ref.make(emptyState);
+      const probeStarted = yield* Deferred.make<void>();
+      const releaseProbe = yield* Deferred.make<void>();
+      const probeCalls = yield* Ref.make(0);
+      const hasPendingBackgroundWork = Effect.gen(function* () {
+        const count = yield* Ref.updateAndGet(probeCalls, (n) => n + 1);
+        if (count === 1) {
+          yield* Deferred.succeed(probeStarted, undefined);
+          yield* Deferred.await(releaseProbe);
+        }
+        return false;
+      });
+
+      yield* Effect.gen(function* () {
+        const eventSink = yield* EventSink.EventSinkV2;
+        const projectionStore = yield* ProjectionStore.ProjectionStoreV2;
+        const idAllocator = yield* IdAllocator.IdAllocatorV2;
+        const manager = yield* ProviderSessionManager.ProviderSessionManagerV2;
+        const now = yield* DateTime.now;
+        const projectId = yield* idAllocator.allocate.project({
+          fixtureName: "recycle-toctou",
+        });
+        const threadId = yield* idAllocator.allocate.thread({
+          fixtureName: "recycle-toctou-thread",
+          projectId,
+        });
+        const providerSessionId = yield* idAllocator.allocate.providerSession({
+          providerInstanceId: modelSelection.instanceId,
+          threadId,
+        });
+        const providerThread = makeProviderThread({
+          idAllocator,
+          threadId,
+          providerSessionId,
+          now,
+        });
+        yield* eventSink.write({
+          events: [yield* makeThreadCreatedEvent({ idAllocator, threadId, projectId, now })],
+        });
+        const runtime = yield* manager.open({
+          threadId,
+          providerSessionId,
+          modelSelection,
+          runtimePolicy,
+        });
+
+        const recycleFiber = yield* manager
+          .recycleIdleSessions({ refreshProviders: false })
+          .pipe(Effect.forkChild);
+        yield* Deferred.await(probeStarted);
+
+        // A turn starts after the pre-check read idleGeneration and before releaseEntry commits.
+        const runId = idAllocator.derive.run({ threadId, ordinal: 1 });
+        yield* runtime.startTurn({
+          appThread: (yield* projectionStore.getThreadProjection(threadId)).thread,
+          threadId,
+          runId,
+          runOrdinal: 1,
+          providerTurnOrdinal: 1,
+          attemptId: idAllocator.derive.runAttempt({ runId, attemptOrdinal: 1 }),
+          rootNodeId: idAllocator.derive.rootNode({ runId }),
+          providerThread,
+          message: {
+            messageId: yield* idAllocator.allocate.message({ threadId, ordinal: 1 }),
+            text: "raced turn",
+            attachments: [],
+            createdBy: "user",
+            creationSource: "web",
+          },
+          modelSelection,
+          runtimePolicy,
+        });
+
+        yield* Deferred.succeed(releaseProbe, undefined);
+        const summary = yield* Fiber.join(recycleFiber);
+        assert.equal(summary.recycledSessionCount, 0);
+        assert.equal(summary.skippedBusyCount, 1);
+        assert.isTrue(yield* manager.isLive(providerSessionId));
+        assert.equal((yield* Ref.get(state)).closeCount, 0);
+      }).pipe(
+        Effect.provide(
+          layerTest({
+            state,
+            idleTimeoutMs: 60_000,
+            capabilities: ExclusiveCapabilities,
+            hasPendingBackgroundWork,
+          }),
+        ),
+      );
+    }),
 );

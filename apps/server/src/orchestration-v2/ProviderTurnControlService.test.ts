@@ -220,6 +220,16 @@ function layerSessions(
       detach: () => Effect.void,
       otherWorkingThreads: () => Effect.succeed([]),
       releaseUnlessBusy: () => Effect.succeed(true),
+      recycleIdleSessions: () =>
+        Effect.succeed({
+          recycledSessionCount: 0,
+          unloadedThreadCount: 0,
+          skippedBusyCount: 0,
+          skippedPendingRequestCount: 0,
+          skippedBackgroundWorkCount: 0,
+          skippedNonResumableCount: 0,
+          refreshedProviders: false,
+        }),
       forgetLoadedProviderThread: () => Effect.void,
       subscribePromptSuggestion: () => Stream.empty,
     }),
