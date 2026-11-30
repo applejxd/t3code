@@ -156,6 +156,20 @@ fork の重複を消します。意図が反映されていなければ、新し
   v0.1.13 は送信先の設定名を `T3CODE_POSTHOG_KEY`・`T3CODE_POSTHOG_HOST` から `T3CODE_TELEMETRY_KEY`・`T3CODE_TELEMETRY_HOST` に変えました
   （`AnalyticsService.test.ts` の衝突は、fork の `startupConfig` と `env` を残し、新しい名前に揃えて解決しました）。
 
+### 10. 純粋な idle セッションの安全 recycle（`fcca41ae`）
+
+- 意図: dotfiles 更新後などに T3 Code サーバを再起動せず、実行中・承認待ち・バックグラウンド実行中・復帰不可のセッションを
+  一切止めずに、純粋に idle なエージェントセッションだけ会話履歴（`nativeThreadRef`）保持のまま閉じて、次回送信時に最新設定・
+  スキル・権限ポリシーで自動再起動させる。ローカルおよびリンク済み環境へ一括実行できる MCP ツールと CLI を提供する。
+- 場所: `apps/server/src/orchestration-v2/ProviderSessionManager.ts`（`recycleIdleSessions`）、
+  `packages/contracts/src/orchestratorMcp.ts`（`OrchestratorMcpEnvironmentRecycleIdleSessions{Input,Result}`）、
+  `apps/server/src/mcp/toolkits/environment/{tools,handlers}.ts`（`t3_environment_recycle_idle_sessions`）、
+  `apps/server/src/mcp/McpHttpServer.ts`（`layerEnvironmentToolkit` export）、
+  `packages/shared/src/t3McpToolPresentation.ts`、`apps/server/src/cli/environment.ts`（`t3 environment recycle-idle`）、
+  `apps/server/src/provider/agentContextBudget.json`。テストは各ファイルの隣と `PeerForwarding.test.ts`。
+- 取り込み時: `ProviderSessionManager` の `idleThreadUnloads` や `releaseForLinkedEnvironments` の安全条件が変わったら、
+  `recycleIdleSessions` も同じ流儀へ追従する。`agentContextBudget.json` の `mcpToolListJsonBytes` は上流の基準値に新ツール分（+400 bytes）を足す。
+
 ## upstream の取り込み手順
 
 定期実行（T3 の scheduled task）は、この手順に従います。束縛したスレッドへ、実行ごとに新しいセッションで投稿されます。
