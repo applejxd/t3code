@@ -24,6 +24,7 @@ import {
 
 import * as HostProcess from "@t3tools/shared/HostProcess";
 
+import { outboundHttpErrorDetail } from "../outboundHttp.ts";
 import * as ProcessRunner from "../processRunner.ts";
 import { windowsPowerShellPath } from "@t3tools/shared/windowsSystem";
 import { isExactServiceVersion, parseServiceState, SERVICE_STATE_FILE } from "./serviceProtocol.ts";
@@ -74,14 +75,24 @@ export class PinnedRuntimeInstallError extends Schema.TaggedError<PinnedRuntimeI
     stdoutLength: Schema.optional(Schema.Number),
     stderrLength: Schema.optional(Schema.Number),
     httpStatus: Schema.optional(Schema.Number),
+    errorDetail: Schema.optional(Schema.String),
     downloadHost: Schema.optional(Schema.String),
     cause: Schema.optional(Schema.Defect()),
   },
 ) {
   override get message(): string {
-    return this.exitCode === undefined
-      ? `Pinned runtime install failed while ${this.step}.`
-      : `Pinned runtime install failed while ${this.step} (exit code ${this.exitCode}).`;
+    if (this.exitCode !== undefined) {
+      return `Pinned runtime install failed while ${this.step} (exit code ${this.exitCode}).`;
+    }
+    const detail = [
+      this.httpStatus !== undefined ? `HTTP ${this.httpStatus}` : this.errorDetail,
+      this.downloadHost === undefined ? undefined : `from ${this.downloadHost}`,
+    ]
+      .filter((part) => part !== undefined)
+      .join(" ");
+    return detail.length > 0
+      ? `Pinned runtime install failed while ${this.step} (${detail}).`
+      : `Pinned runtime install failed while ${this.step}.`;
   }
 }
 
@@ -244,20 +255,23 @@ const fetchReleaseAsset = Effect.fn("cloud.pinned_runtime.fetch_release_asset")(
       }),
     ),
     Effect.retry({ ...DOWNLOAD_RETRY, while: isTransientDownloadFailure }),
-    Effect.mapError(
-      (cause) =>
-        new PinnedRuntimeInstallError({
-          step: cause._tag === "TimeoutError" ? `${step} (timed out)` : step,
-          httpStatus:
-            HttpClientError.isHttpClientError(cause) && cause.reason._tag === "StatusCodeError"
-              ? cause.reason.response.status
-              : undefined,
-          downloadHost: URL.parse(
-            HttpClientError.isHttpClientError(cause) ? cause.request.url : url,
-          )?.host,
-          cause,
-        }),
-    ),
+    Effect.mapError((cause) => {
+      const httpStatus =
+        HttpClientError.isHttpClientError(cause) && cause.reason._tag === "StatusCodeError"
+          ? cause.reason.response.status
+          : undefined;
+      return new PinnedRuntimeInstallError({
+        step: cause._tag === "TimeoutError" ? `${step} (timed out)` : step,
+        httpStatus,
+        errorDetail:
+          httpStatus === undefined && cause._tag !== "TimeoutError"
+            ? outboundHttpErrorDetail(cause)
+            : undefined,
+        downloadHost: URL.parse(HttpClientError.isHttpClientError(cause) ? cause.request.url : url)
+          ?.host,
+        cause,
+      });
+    }),
   );
 });
 

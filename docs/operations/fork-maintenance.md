@@ -186,6 +186,21 @@ fork の重複を消します。意図が反映されていなければ、新し
   `mcpExtensionSource.ts` の `input` フックや `adapter.ts` の `extension_ui_request` / `prompt` 応答処理が変わった場合は、
   `t3-project-trust-restart` の消費と `restartSessionForTrust` の接続入れ替え・`restartingForTrust` ガードを維持する。
 
+### 12. 環境変数プロキシ自動適用・システム CA 自動統合・`t3 update` エラー詳細表示
+
+- 意図: Node.js 組み込み `fetch`（undici）は既定で `HTTP_PROXY` / `HTTPS_PROXY` と OS のシステム証明書ストアを無視するため、
+  社内プロキシ環境（特に Windows GUI 版の内蔵サーバーや `t3 update`）では `NODE_USE_ENV_PROXY=1` や `NODE_EXTRA_CA_CERTS` を
+  手動指定しないと疎通できず、失敗時も `"Could not list t3 releases."` とだけ出て原因が分からなかった。`runCli` 起動時に
+  プロキシ環境変数（`NODE_USE_ENV_PROXY=0` でオプトアウト可、`127.0.0.1`/`localhost`/`::1` は既定バイパス）とシステム CA
+  （`--use-system-ca` / `--use-openssl-ca` / `--use-bundled-ca` や非列挙ストアは尊重）を自動適用し、`t3 update` と自己更新の
+  失敗時に URL・トークンを漏らさず HTTP ステータス・プロキシ 407・最深の TLS/ソケットエラーコードを表示する。
+- 場所: `apps/server/src/outboundHttp.ts`（`configureOutboundFetchDispatcher`、`installSystemCaCertificates`、`outboundHttpErrorDetail`）、
+  `apps/server/src/binCli.ts`、`apps/server/src/cli/update.ts`、`apps/server/src/cloud/pinnedRuntime.ts`（`errorDetail`）、
+  `apps/server/src/cloud/selfUpdate.ts`。テストは各ファイルの隣。
+- 取り込み時: upstream が `outboundHttp.ts` の dispatcher 初期化や `cli/update.ts` / `pinnedRuntime.ts` のエラー表示を改善したら、
+  同じ意図（`NODE_USE_ENV_PROXY=1` 不要化・loopback バイパス・システム CA 統合・URL 非漏洩のエラー詳細）が満たされているか確認し、
+  重複分は削る。
+
 ## upstream の取り込み手順
 
 定期実行（T3 の scheduled task）は、この手順に従います。束縛したスレッドへ、実行ごとに新しいセッションで投稿されます。

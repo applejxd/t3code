@@ -245,7 +245,7 @@ export const make = Effect.fn("cloud.server_self_update.make")(function* () {
             );
           }
           const downloadFailure = [
-            error.httpStatus === undefined ? undefined : `HTTP ${error.httpStatus}`,
+            error.httpStatus !== undefined ? `HTTP ${error.httpStatus}` : error.errorDetail,
             error.downloadHost === undefined ? undefined : `from ${error.downloadHost}`,
           ]
             .filter((part) => part !== undefined)

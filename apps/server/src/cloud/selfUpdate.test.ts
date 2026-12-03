@@ -11,7 +11,7 @@ import * as Layer from "effect/Layer";
 import * as Path from "effect/Path";
 import * as Stream from "effect/Stream";
 import * as TestClock from "effect/testing/TestClock";
-import { HttpClient, HttpClientRequest, HttpClientResponse } from "effect/http";
+import { HttpClient, HttpClientError, HttpClientRequest, HttpClientResponse } from "effect/http";
 import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
 
 import packageJson from "../../package.json" with { type: "json" };
@@ -217,6 +217,33 @@ it.layer(NodeServices.layer)("server self update", (it) => {
       failDownload = false;
       expect((yield* selfUpdate.update({ targetVersion: "1.1.0" })).updateId).toBe("launcher-id");
       expect(order).toEqual(["extract", "preflight", "accept"]);
+    }),
+  );
+
+  it.effect("reports a transport error code without leaking credentials", () =>
+    Effect.gen(function* () {
+      const { selfUpdate } = yield* makeHarness({
+        httpClient: HttpClient.make(() =>
+          Effect.fail(
+            new HttpClientError.HttpClientError({
+              reason: new HttpClientError.TransportError({
+                request: HttpClientRequest.get(
+                  "https://user:password@cdn.example/private?token=secret",
+                ),
+                cause: new TypeError("fetch failed", {
+                  cause: Object.assign(new Error("tls error"), {
+                    code: "UNABLE_TO_VERIFY_LEAF_SIGNATURE",
+                  }),
+                }),
+              }),
+            }),
+          ),
+        ),
+      });
+      const error = yield* selfUpdate.update({ targetVersion: "1.1.0" }).pipe(Effect.flip);
+      expect(error.reason).toBe(
+        "Could not prepare t3@1.1.0 while downloading the t3 release checksums (UNABLE_TO_VERIFY_LEAF_SIGNATURE from cdn.example).",
+      );
     }),
   );
 

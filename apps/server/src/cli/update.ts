@@ -47,6 +47,7 @@ import {
 import { runStagedServicePreflight } from "../cloud/servicePreflight.ts";
 import * as ManagedPolicy from "../policy/ManagedPolicy.ts";
 import { managedUpdateMirror, managedUpdateRefusal } from "../policy/managedUpdates.ts";
+import { outboundHttpErrorDetail } from "../outboundHttp.ts";
 import * as ProcessRunner from "../processRunner.ts";
 import { isProcessAlive, readPersistedServerRuntimeState } from "../serverRuntimeState.ts";
 import { projectLocationFlags, resolveCliAuthConfig } from "./config.ts";
@@ -91,7 +92,14 @@ export const resolveNewestVersion = Effect.fn("cli.update.resolve_newest")(funct
     const body = yield* httpClient.execute(authenticatedRequest).pipe(
       Effect.flatMap(HttpClientResponse.filterStatusOk),
       Effect.flatMap((response) => response.text),
-      Effect.mapError(() => new CliUpdateError({ reason: "Could not list t3 releases." })),
+      Effect.mapError((cause) => {
+        const detail = outboundHttpErrorDetail(cause);
+        return new CliUpdateError({
+          reason: detail
+            ? `Could not list t3 releases (${detail}).`
+            : "Could not list t3 releases.",
+        });
+      }),
       Effect.timeoutOrElse({
         duration: RELEASE_INDEX_TIMEOUT,
         orElse: () => Effect.fail(new CliUpdateError({ reason: "Timed out listing t3 releases." })),
@@ -129,17 +137,22 @@ export const resolveMirrorVersion = Effect.fn("cli.update.resolve_mirror")(funct
     yield* HostProcess.Architecture,
   );
   const url = releaseAssetUrl(mirror.feedUrl, fileName);
-  // Not the URL, whose query can hold the mirror's access token.
-  const unreadable = new CliUpdateError({
-    reason: `Could not read ${fileName} from ${mirror.organization}'s update mirror.`,
-  });
+  // Not the URL or raw HttpClientError cause, whose query can hold the mirror's access token.
+  const unreadable = (cause?: unknown) => {
+    const detail = outboundHttpErrorDetail(cause);
+    return new CliUpdateError({
+      reason: detail
+        ? `Could not read ${fileName} from ${mirror.organization}'s update mirror (${detail}).`
+        : `Could not read ${fileName} from ${mirror.organization}'s update mirror.`,
+    });
+  };
   const body = yield* httpClient.get(url).pipe(
     Effect.flatMap(HttpClientResponse.filterStatusOk),
     Effect.flatMap((response) => response.text),
-    Effect.mapError(() => unreadable),
+    Effect.mapError((cause) => unreadable(cause)),
     Effect.timeoutOrElse({
       duration: RELEASE_INDEX_TIMEOUT,
-      orElse: () => Effect.fail(unreadable),
+      orElse: () => Effect.fail(unreadable()),
     }),
   );
   const version = /^version:\s*["']?([^"'\s]+)/m.exec(body)?.[1];
@@ -148,7 +161,7 @@ export const resolveMirrorVersion = Effect.fn("cli.update.resolve_mirror")(funct
     !isExactServiceVersion(version) ||
     cliReleaseChannelOf(version) !== channel
   ) {
-    return yield* unreadable;
+    return yield* unreadable();
   }
   return version;
 });

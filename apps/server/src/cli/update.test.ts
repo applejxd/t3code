@@ -2,6 +2,7 @@ import * as NodeServices from "@effect/platform-node/NodeServices";
 import { assert, it } from "@effect/vitest";
 import type { ManagedUpdatesPolicy } from "@t3tools/contracts";
 import * as HostProcess from "@t3tools/shared/HostProcess";
+import * as Cause from "effect/Cause";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
@@ -11,7 +12,7 @@ import * as Option from "effect/Option";
 import * as Path from "effect/Path";
 import * as TestClock from "effect/testing/TestClock";
 import * as TestConsole from "effect/testing/TestConsole";
-import { HttpClient, HttpClientResponse } from "effect/http";
+import { HttpClient, HttpClientError, HttpClientResponse } from "effect/http";
 import * as ChildProcess from "effect/process/ChildProcess";
 import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
 import { afterEach, vi } from "vite-plus/test";
@@ -176,6 +177,59 @@ it.effect("reads the newest version from the update feed file a mirror publishes
       "Could not read latest.yml from Example Corp's update mirror.",
     );
     assert.include(yield* resolve("preview", "win32", "x64", ""), "has no preview builds");
+  }),
+);
+
+it.effect("includes safe network failure codes when listing releases or reading a mirror", () =>
+  Effect.gen(function* () {
+    const tlsFailure = Object.assign(new Error("certificate rejected"), {
+      code: "UNABLE_TO_VERIFY_LEAF_SIGNATURE",
+    });
+    const listTlsError = yield* resolveNewestVersion("stable").pipe(
+      Effect.flip,
+      Effect.provideService(HostProcess.Environment, {}),
+      Effect.provideService(
+        HttpClient.HttpClient,
+        HttpClient.make((request) =>
+          Effect.fail(
+            new HttpClientError.HttpClientError({
+              reason: new HttpClientError.TransportError({
+                request,
+                cause: new TypeError("fetch failed", { cause: tlsFailure }),
+              }),
+            }),
+          ),
+        ),
+      ),
+    );
+    assert.equal(
+      listTlsError.reason,
+      "Could not list t3 releases (UNABLE_TO_VERIFY_LEAF_SIGNATURE).",
+    );
+
+    const mirrorError = yield* resolveMirrorVersion(
+      {
+        organization: "Example Corp",
+        feedUrl: "https://updates.example.com/t3code/?token=secret-token",
+      },
+      "stable",
+    ).pipe(
+      Effect.flip,
+      Effect.provideService(HostProcess.Platform, "win32"),
+      Effect.provideService(HostProcess.Architecture, "x64"),
+      Effect.provideService(
+        HttpClient.HttpClient,
+        HttpClient.make((request) =>
+          Effect.succeed(HttpClientResponse.fromWeb(request, new Response("", { status: 407 }))),
+        ),
+      ),
+    );
+    assert.equal(
+      mirrorError.reason,
+      "Could not read latest.yml from Example Corp's update mirror (HTTP 407).",
+    );
+    assert.isUndefined(mirrorError.cause);
+    assert.notInclude(Cause.pretty(Cause.fail(mirrorError)), "secret-token");
   }),
 );
 
