@@ -6,15 +6,21 @@ import type {
   ContextMenuItem as TreeContextMenuItem,
   ContextMenuOpenContext as TreeContextMenuOpenContext,
 } from "@pierre/trees";
-import type { ContextMenuSource, EnvironmentId, ProjectEntry } from "@t3tools/contracts";
+import {
+  AuthFilesystemWriteScope,
+  type ContextMenuItem,
+  type ContextMenuSource,
+  type EnvironmentId,
+  type ProjectEntry,
+} from "@t3tools/contracts";
 import { FileTree, useFileTree, useFileTreeSearch, useFileTreeSelector } from "@pierre/trees/react";
-import { settlePromise } from "@t3tools/client-runtime/state/runtime";
+import { settlePromise, squashAtomCommandFailure } from "@t3tools/client-runtime/state/runtime";
 import { serializeComposerFileLink } from "@t3tools/shared/composerTrigger";
 import * as AsyncResult from "effect/reactivity/AsyncResult";
 import * as Cause from "effect/Cause";
 import { T, useGT, useMessages } from "gt-react";
-import { ChevronsDownUpIcon, ChevronsUpDownIcon } from "lucide-react";
-import { type Ref, useEffect, useEffectEvent, useRef, useState } from "react";
+import { ChevronsDownUpIcon, ChevronsUpDownIcon, UploadIcon } from "lucide-react";
+import { type DragEvent, type Ref, useEffect, useEffectEvent, useRef, useState } from "react";
 
 import { Button } from "~/components/ui/button";
 import { InputGroup, InputGroupInput } from "~/components/ui/input-group";
@@ -26,6 +32,10 @@ import { useTheme } from "~/hooks/useTheme";
 import { useWorkspaceMutationRefresh } from "~/hooks/useWorkspaceMutationRefresh";
 import { useFileContextMenu, type FileContextMenuAction } from "~/fileContextMenu";
 import { readLocalApi } from "~/localApi";
+import { useFilesystemReadAccess } from "~/state/filesystem";
+import { projectEnvironment } from "~/state/projects";
+import { useEnvironmentScope, usePreparedConnection } from "~/state/session";
+import { useAtomCommand } from "~/state/use-atom-command";
 import { T3_PIERRE_ICONS } from "~/pierre-icons";
 import {
   PIERRE_TREE_UNSAFE_CSS,
@@ -33,8 +43,16 @@ import {
   titleClippedPierreTreeRow,
 } from "~/pierre-tree-theme";
 
+import { downloadWorkspaceAsset, fileNameFromWorkspacePath } from "./downloadWorkspaceFile";
 import { joinHostPath } from "./filePath";
 import { createFileTreeDragMentionController } from "./fileTreeDragMention";
+import {
+  extractUploadFilesFromDataTransfer,
+  resolveDropTargetDirectory,
+  uploadFilesToWorkspace,
+  type UploadSourceFile,
+  type WorkspaceUploadProgress,
+} from "./workspaceUploadTransfer";
 import {
   areAllDirectoriesExpanded,
   coalesceReentrantCalls,
@@ -47,7 +65,7 @@ import { buildFileTreePathUpdates, shouldRebuildFileTree } from "./fileTreePathR
 import { loadFileAncestors } from "./loadFileAncestors";
 import { useDirectoryEntries } from "./useDirectoryEntries";
 import { useProjectPathSearch } from "~/state/queries";
-import { isMacPlatform } from "~/lib/utils";
+import { cn, isMacPlatform } from "~/lib/utils";
 import { type PreviewAction, subscribePreviewAction } from "../preview/previewActionBus";
 import { SharedTooltipTrigger } from "~/components/ui/shared-tooltip";
 
@@ -186,6 +204,20 @@ export default function FileBrowserPanel({
   const { resolvedTheme } = useTheme();
   const composerRef = useComposerHandleContext();
   const fileContextMenu = useFileContextMenu(environmentId);
+  const { canReadFiles } = useFilesystemReadAccess(environmentId, messages);
+  const canWriteFiles = useEnvironmentScope(environmentId, AuthFilesystemWriteScope);
+  const canUploadFiles = !hostFolder && canWriteFiles;
+  const preparedConnection = usePreparedConnection(environmentId);
+  const httpBaseUrl =
+    preparedConnection._tag === "Some" ? preparedConnection.value.httpBaseUrl : null;
+  const createUploadUrlCommand = useAtomCommand(projectEnvironment.createUploadUrl, {
+    reportFailure: false,
+  });
+  const uploadInputRef = useRef<HTMLInputElement>(null);
+  const uploadTargetDirectoryRef = useRef<string>("");
+  const [dropTargetDirectory, setDropTargetDirectory] = useState<string | null>(null);
+  const [uploadProgress, setUploadProgress] = useState<WorkspaceUploadProgress | null>(null);
+  const [downloadingLabel, setDownloadingLabel] = useState<string | null>(null);
   const {
     entries: directoryEntries,
     load,
@@ -223,6 +255,124 @@ export default function FileBrowserPanel({
     source: ContextMenuSource;
   } | null>(null);
 
+  const startDownload = useStableCallback(
+    async (relativePath: string, kind: "file" | "directory") => {
+      const targetName =
+        kind === "directory"
+          ? `${fileNameFromWorkspacePath(relativePath, projectName)}.zip`
+          : fileNameFromWorkspacePath(relativePath, "file");
+      setDownloadingLabel(targetName);
+      await downloadWorkspaceAsset({
+        environmentId,
+        httpBaseUrl,
+        resource:
+          kind === "directory"
+            ? {
+                _tag: "workspace-directory-archive",
+                cwd,
+                path: panelPath(relativePath),
+              }
+            : {
+                _tag: "draft-workspace-file",
+                cwd,
+                path: panelPath(relativePath),
+                disposition: "attachment",
+              },
+        fileName: targetName,
+      })
+        .catch((error: unknown) => {
+          toastManager.add({
+            type: "error",
+            title:
+              kind === "directory"
+                ? gt("Could not download folder")
+                : gt("Could not download file"),
+            description: thrownErrorMessage(error, m) ?? gt("Please try again."),
+          });
+        })
+        .finally(() => {
+          setDownloadingLabel((current) => (current === targetName ? null : current));
+        });
+    },
+  );
+
+  const runUploads = useStableCallback(
+    async (targetDirectory: string, files: ReadonlyArray<UploadSourceFile>) => {
+      if (!canUploadFiles || uploadProgress !== null || files.length === 0) return;
+      setUploadProgress({
+        completed: 0,
+        total: files.length,
+        currentName: files[0]?.file.name ?? "",
+      });
+      await uploadFilesToWorkspace({
+        targetDirectory,
+        files,
+        httpBaseUrl,
+        createUploadUrl: async ({ relativePath, sizeBytes }) => {
+          const result = await createUploadUrlCommand({
+            environmentId,
+            input: { cwd, relativePath, sizeBytes },
+          });
+          if (result._tag === "Failure") {
+            throw squashAtomCommandFailure(result);
+          }
+          return result.value;
+        },
+        onProgress: (progress) => setUploadProgress(progress),
+      })
+        .then((summary) => {
+          if (summary.uploaded.length > 0) {
+            refresh();
+            onRefreshSelectedFile?.();
+          }
+          if (summary.failed.length === 0) {
+            toastManager.add({
+              type: "success",
+              title: gt(
+                "{count, plural, one {Uploaded {count} file} other {Uploaded {count} files}}",
+                { count: summary.uploaded.length },
+              ),
+              description: targetDirectory.length > 0 ? targetDirectory : projectName,
+            });
+            return;
+          }
+          const firstFailure = summary.failed[0];
+          toastManager.add({
+            type: "error",
+            title:
+              summary.uploaded.length > 0
+                ? gt(
+                    "{uploaded, plural, one {Uploaded {uploaded} file; {failed} failed} other {Uploaded {uploaded} files; {failed} failed}}",
+                    { uploaded: summary.uploaded.length, failed: summary.failed.length },
+                  )
+                : gt("Upload failed"),
+            description:
+              (firstFailure ? thrownErrorMessage(firstFailure.error, m) : null) ??
+              gt("Please try again."),
+          });
+        })
+        .catch((error: unknown) => {
+          toastManager.add({
+            type: "error",
+            title: gt("Upload failed"),
+            description: thrownErrorMessage(error, m) ?? gt("Please try again."),
+          });
+        })
+        .finally(() => {
+          setUploadProgress(null);
+        });
+    },
+  );
+
+  const openUploadPicker = useStableCallback((targetDirectory: string) => {
+    if (!canUploadFiles) return;
+    uploadTargetDirectoryRef.current = targetDirectory;
+    if (uploadInputRef.current) {
+      uploadInputRef.current.value = "";
+      uploadInputRef.current.click();
+    }
+  });
+
   const showEntryContextMenu = useStableCallback(
     (item: TreeContextMenuItem, context: TreeContextMenuOpenContext) => {
       const api = readLocalApi();
@@ -245,6 +395,21 @@ export default function FileBrowserPanel({
         isDirectory: item.kind === "directory",
       };
       const fileMenuItems = fileContextMenu.buildItems(fileTarget);
+      const transferMenuItems: ContextMenuItem<string>[] = [];
+      if (canReadFiles) {
+        transferMenuItems.push(
+          item.kind === "directory"
+            ? { id: "download-zip", label: gt("Download as ZIP"), separatorBefore: true }
+            : { id: "download", label: gt("Download"), separatorBefore: true },
+        );
+      }
+      if (canUploadFiles && uploadProgress === null && item.kind === "directory") {
+        transferMenuItems.push({
+          id: "upload-here",
+          label: gt("Upload files here…"),
+          ...(transferMenuItems.length === 0 ? { separatorBefore: true } : {}),
+        });
+      }
       // The app menu owns focus; the tree's outside-click handler would dismiss it before click.
       context.close({ restoreFocus: !pointerIsFresh });
       void settlePromise(async () => {
@@ -254,6 +419,7 @@ export default function FileBrowserPanel({
             { id: "copy-path", label: gt("Copy path") },
             { id: "copy-mention", label: gt("Copy mention") },
             { id: "add-to-chat", label: gt("Add to chat") },
+            ...transferMenuItems,
           ],
           position,
           pointerIsFresh ? pointer.source : undefined,
@@ -264,6 +430,18 @@ export default function FileBrowserPanel({
           fileMenuItems.some((entry) => entry.id === clicked) || clicked.startsWith("editor:");
         if (isFileMenuAction) {
           await fileContextMenu.activate(clicked as FileContextMenuAction, fileTarget);
+          return;
+        }
+        if (clicked === "download") {
+          await startDownload(relativePath, "file");
+          return;
+        }
+        if (clicked === "download-zip") {
+          await startDownload(relativePath, "directory");
+          return;
+        }
+        if (clicked === "upload-here") {
+          openUploadPicker(relativePath);
           return;
         }
         if (clicked === "copy-path" || clicked === "copy-mention") {
@@ -614,10 +792,65 @@ export default function FileBrowserPanel({
     });
   }, [entryKinds, model, selectedPath, selectedPathRevealId]);
 
+  const isExternalFileDrag = (event: DragEvent<HTMLDivElement>) =>
+    canUploadFiles &&
+    uploadProgress === null &&
+    !dragMention.isDragInProgress() &&
+    event.dataTransfer.types.includes("Files");
+
   return (
     <div
-      className="flex min-h-0 flex-1 flex-col bg-background"
+      className={cn(
+        "relative flex min-h-0 flex-1 flex-col bg-background",
+        dropTargetDirectory !== null && "ring-2 ring-inset ring-primary/60",
+      )}
       data-file-browser-panel={`${environmentId}:${cwd}`}
+      onDragEnter={(event) => {
+        if (!isExternalFileDrag(event)) return;
+        event.preventDefault();
+        setDropTargetDirectory(
+          resolveDropTargetDirectory(event.nativeEvent.composedPath(), entryKindsRef.current),
+        );
+      }}
+      onDragOver={(event) => {
+        if (!isExternalFileDrag(event)) return;
+        event.preventDefault();
+        event.dataTransfer.dropEffect = "copy";
+        const nextTarget = resolveDropTargetDirectory(
+          event.nativeEvent.composedPath(),
+          entryKindsRef.current,
+        );
+        setDropTargetDirectory((current) => (current === nextTarget ? current : nextTarget));
+      }}
+      onDragLeave={(event) => {
+        if (!isExternalFileDrag(event)) return;
+        event.preventDefault();
+        if (
+          event.relatedTarget !== null &&
+          event.currentTarget.contains(event.relatedTarget as Node)
+        ) {
+          return;
+        }
+        setDropTargetDirectory(null);
+      }}
+      onDrop={(event) => {
+        if (!isExternalFileDrag(event)) return;
+        event.preventDefault();
+        const targetDir = resolveDropTargetDirectory(
+          event.nativeEvent.composedPath(),
+          entryKindsRef.current,
+        );
+        setDropTargetDirectory(null);
+        void extractUploadFilesFromDataTransfer(event.dataTransfer)
+          .then((files) => runUploads(targetDir, files))
+          .catch((error: unknown) => {
+            toastManager.add({
+              type: "error",
+              title: gt("Upload failed"),
+              description: thrownErrorMessage(error, m) ?? gt("Please try again."),
+            });
+          });
+      }}
       // Capture runs before the tree's shadow-internal row handler opens the menu.
       onContextMenuCapture={(event) => {
         contextMenuPointerRef.current = {
@@ -642,6 +875,25 @@ export default function FileBrowserPanel({
         focusSearch();
       }}
     >
+      {canUploadFiles ? (
+        <input
+          ref={uploadInputRef}
+          type="file"
+          multiple
+          className="hidden"
+          aria-hidden="true"
+          tabIndex={-1}
+          onChange={(event) => {
+            const selected = Array.from(event.currentTarget.files ?? []).map((file) => ({
+              file,
+              relativePath: file.webkitRelativePath || file.name,
+            }));
+            const targetDir = uploadTargetDirectoryRef.current;
+            event.currentTarget.value = "";
+            void runUploads(targetDir, selected);
+          }}
+        />
+      ) : null}
       <div
         className="flex h-10 min-h-10 shrink-0 items-center gap-1 border-b border-border/60 bg-background px-2 in-data-[preview-panel-mode=inline]:mb-1 in-data-[preview-panel-mode=inline]:h-9 in-data-[preview-panel-mode=inline]:min-h-9 in-data-[preview-panel-mode=inline]:border-b-transparent"
         data-surface-subheader
@@ -655,6 +907,23 @@ export default function FileBrowserPanel({
           onValueChange={handleSearchValueChange}
           onClose={closeSearch}
         />
+        {canUploadFiles ? (
+          <SharedTooltipTrigger
+            render={
+              <Button
+                type="button"
+                size="icon-xs"
+                variant="ghost"
+                aria-label={gt("Upload files")}
+                disabled={uploadProgress !== null}
+                onClick={() => openUploadPicker("")}
+              />
+            }
+            label={gt("Upload files")}
+          >
+            <UploadIcon className="size-3.5" />
+          </SharedTooltipTrigger>
+        ) : null}
         {directoryPaths.length > 0 && !hostFolder ? (
           <SharedTooltipTrigger
             render={
@@ -684,6 +953,36 @@ export default function FileBrowserPanel({
           </SharedTooltipTrigger>
         ) : null}
       </div>
+      {dropTargetDirectory !== null ? (
+        <div
+          role="status"
+          className="border-b border-primary/30 bg-primary/10 px-3 py-1.5 text-2xs font-medium text-foreground"
+        >
+          {dropTargetDirectory.length > 0
+            ? gt("Drop to upload to {directory}", { directory: dropTargetDirectory })
+            : gt("Drop to upload to {projectName}", { projectName })}
+        </div>
+      ) : null}
+      {uploadProgress !== null ? (
+        <div
+          role="status"
+          className="truncate border-b border-border/60 bg-muted/40 px-3 py-1 text-2xs text-muted-foreground"
+        >
+          {gt("Uploading {completed}/{total}: {fileName}", {
+            completed: uploadProgress.completed,
+            total: uploadProgress.total,
+            fileName: uploadProgress.currentName,
+          })}
+        </div>
+      ) : null}
+      {downloadingLabel !== null ? (
+        <div
+          role="status"
+          className="truncate border-b border-border/60 bg-muted/40 px-3 py-1 text-2xs text-muted-foreground"
+        >
+          {gt("Downloading {fileName}…", { fileName: downloadingLabel })}
+        </div>
+      ) : null}
       {error || pathSearch.error ? (
         <button
           type="button"

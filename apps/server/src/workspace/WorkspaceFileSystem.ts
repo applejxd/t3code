@@ -1,4 +1,5 @@
 // @effect-diagnostics nodeBuiltinImport:off
+import * as NodeCrypto from "node:crypto";
 import * as NodeFS from "node:fs";
 import * as NodeFSP from "node:fs/promises";
 
@@ -21,6 +22,8 @@ import * as Layer from "effect/Layer";
 import * as Path from "effect/Path";
 import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
 import * as Schema from "effect/Schema";
+import * as Stream from "effect/Stream";
+import type * as HttpServerRequest from "effect/http/HttpServerRequest";
 
 import { makeIsServerInternalPath } from "../auth/serverInternalPaths.ts";
 import * as KnownWorkspaces from "./KnownWorkspaces.ts";
@@ -128,6 +131,29 @@ export class WorkspaceFileSystem extends Context.Service<
       input: ProjectWriteFileInput,
     ) => Effect.Effect<
       ProjectWriteFileResult,
+      | WorkspaceFileSystemError
+      | WorkspacePaths.WorkspacePathOutsideRootError
+      | KnownWorkspaces.UnknownWorkspaceError
+    >;
+    /** Validates an upload target inside a known workspace before minting an upload URL. */
+    readonly prepareUploadTarget: (input: {
+      readonly cwd: string;
+      readonly relativePath: string;
+    }) => Effect.Effect<
+      { readonly relativePath: string; readonly realTargetPath: string },
+      | WorkspaceFileSystemError
+      | WorkspacePaths.WorkspacePathOutsideRootError
+      | KnownWorkspaces.UnknownWorkspaceError
+    >;
+    /** Streams uploaded bytes into a known workspace with atomic replacement. */
+    readonly writeUploadedStream: (input: {
+      readonly cwd: string;
+      readonly relativePath: string;
+      readonly sizeBytes: number;
+      readonly body: HttpServerRequest.HttpServerRequest["stream"];
+    }) => Effect.Effect<
+      | { readonly ok: true; readonly relativePath: string }
+      | { readonly ok: false; readonly status: number; readonly detail: string },
       | WorkspaceFileSystemError
       | WorkspacePaths.WorkspacePathOutsideRootError
       | KnownWorkspaces.UnknownWorkspaceError
@@ -642,7 +668,228 @@ export const make = Effect.gen(function* () {
     return { relativePath: target.relativePath };
   });
 
-  return WorkspaceFileSystem.of({ getMetadata, readFile, writeFile });
+  const prepareUploadTarget: WorkspaceFileSystem["Service"]["prepareUploadTarget"] = Effect.fn(
+    "WorkspaceFileSystem.prepareUploadTarget",
+  )(function* (input) {
+    yield* knownWorkspaces.assertContains(input.cwd);
+    const target = yield* resolveWriteTarget({
+      cwd: input.cwd,
+      relativePath: input.relativePath,
+      contents: "",
+    });
+    const existing = yield* Effect.tryPromise({
+      try: () => NodeFSP.lstat(target.realTargetPath),
+      catch: (cause) =>
+        new WorkspaceFileSystemOperationError({
+          workspaceRoot: input.cwd,
+          relativePath: input.relativePath,
+          resolvedPath: target.realTargetPath,
+          operationPath: target.realTargetPath,
+          operation: "stat",
+          cause,
+        }),
+    }).pipe(
+      Effect.catchIf(
+        (error) => (error.cause as NodeJS.ErrnoException)?.code === "ENOENT",
+        () => Effect.succeed(null),
+      ),
+    );
+    if (existing !== null && existing.isDirectory()) {
+      return yield* new WorkspacePathNotFileError({
+        workspaceRoot: input.cwd,
+        relativePath: input.relativePath,
+        resolvedPath: target.realTargetPath,
+      });
+    }
+    return target;
+  });
+
+  const writeUploadedStream: WorkspaceFileSystem["Service"]["writeUploadedStream"] = Effect.fn(
+    "WorkspaceFileSystem.writeUploadedStream",
+  )(function* (input) {
+    yield* knownWorkspaces.assertContains(input.cwd);
+    const target = yield* resolveWriteTarget({
+      cwd: input.cwd,
+      relativePath: input.relativePath,
+      contents: "",
+    });
+    const realTargetPath = target.realTargetPath;
+
+    const existingStat = yield* Effect.tryPromise({
+      try: () => NodeFSP.lstat(realTargetPath),
+      catch: (cause) =>
+        new WorkspaceFileSystemOperationError({
+          workspaceRoot: input.cwd,
+          relativePath: input.relativePath,
+          resolvedPath: realTargetPath,
+          operationPath: realTargetPath,
+          operation: "stat",
+          cause,
+        }),
+    }).pipe(
+      Effect.catchIf(
+        (error) => (error.cause as NodeJS.ErrnoException)?.code === "ENOENT",
+        () => Effect.succeed(null),
+      ),
+    );
+    if (existingStat !== null) {
+      if (existingStat.isSymbolicLink()) {
+        return yield* new WorkspaceFilePathEscapeError({
+          workspaceRoot: input.cwd,
+          relativePath: input.relativePath,
+          resolvedWorkspaceRoot: input.cwd,
+          resolvedPath: realTargetPath,
+        });
+      }
+      if (existingStat.isDirectory()) {
+        return yield* new WorkspacePathNotFileError({
+          workspaceRoot: input.cwd,
+          relativePath: input.relativePath,
+          resolvedPath: realTargetPath,
+        });
+      }
+    }
+
+    const parentDir = path.dirname(realTargetPath);
+    yield* fileSystem.makeDirectory(parentDir, { recursive: true }).pipe(
+      Effect.mapError(
+        (cause) =>
+          new WorkspaceFileSystemOperationError({
+            workspaceRoot: input.cwd,
+            relativePath: input.relativePath,
+            resolvedPath: realTargetPath,
+            operationPath: parentDir,
+            operation: "make-directory",
+            cause,
+          }),
+      ),
+    );
+
+    const partPath = path.join(parentDir, `.t3-upload-${NodeCrypto.randomUUID()}.part`);
+    let receivedBytes = 0;
+    let renamed = false;
+
+    return yield* Effect.gen(function* () {
+      yield* Stream.run(
+        input.body.pipe(
+          Stream.takeWhile((chunk) => {
+            receivedBytes += chunk.byteLength;
+            return receivedBytes <= input.sizeBytes;
+          }),
+        ),
+        fileSystem.sink(partPath),
+      ).pipe(
+        Effect.mapError(
+          (cause) =>
+            new WorkspaceFileSystemOperationError({
+              workspaceRoot: input.cwd,
+              relativePath: input.relativePath,
+              resolvedPath: realTargetPath,
+              operationPath: partPath,
+              operation: "write-file",
+              cause,
+            }),
+        ),
+      );
+
+      if (receivedBytes !== input.sizeBytes) {
+        return {
+          ok: false as const,
+          status: 400,
+          detail: `Body was ${receivedBytes} bytes, expected ${input.sizeBytes}.`,
+        };
+      }
+
+      // Re-resolve ancestors and target right before rename to defend against mid-stream symlink swaps.
+      const verifiedTarget = yield* resolveWriteTarget({
+        cwd: input.cwd,
+        relativePath: input.relativePath,
+        contents: "",
+      });
+      if (verifiedTarget.realTargetPath !== realTargetPath) {
+        return yield* new WorkspaceFilePathEscapeError({
+          workspaceRoot: input.cwd,
+          relativePath: input.relativePath,
+          resolvedWorkspaceRoot: input.cwd,
+          resolvedPath: verifiedTarget.realTargetPath,
+        });
+      }
+
+      const preRenameStat = yield* Effect.tryPromise({
+        try: () => NodeFSP.lstat(realTargetPath),
+        catch: (cause) =>
+          new WorkspaceFileSystemOperationError({
+            workspaceRoot: input.cwd,
+            relativePath: input.relativePath,
+            resolvedPath: realTargetPath,
+            operationPath: realTargetPath,
+            operation: "stat",
+            cause,
+          }),
+      }).pipe(
+        Effect.catchIf(
+          (error) => (error.cause as NodeJS.ErrnoException)?.code === "ENOENT",
+          () => Effect.succeed(null),
+        ),
+      );
+      if (preRenameStat?.isSymbolicLink()) {
+        return yield* new WorkspaceFilePathEscapeError({
+          workspaceRoot: input.cwd,
+          relativePath: input.relativePath,
+          resolvedWorkspaceRoot: input.cwd,
+          resolvedPath: realTargetPath,
+        });
+      }
+      if (preRenameStat?.isDirectory()) {
+        return yield* new WorkspacePathNotFileError({
+          workspaceRoot: input.cwd,
+          relativePath: input.relativePath,
+          resolvedPath: realTargetPath,
+        });
+      }
+
+      if (existingStat !== null) {
+        yield* Effect.tryPromise({
+          try: () => NodeFSP.chmod(partPath, existingStat.mode & 0o777),
+          catch: () => undefined,
+        }).pipe(Effect.ignore);
+      }
+
+      yield* fileSystem.rename(partPath, realTargetPath).pipe(
+        Effect.mapError(
+          (cause) =>
+            new WorkspaceFileSystemOperationError({
+              workspaceRoot: input.cwd,
+              relativePath: input.relativePath,
+              resolvedPath: realTargetPath,
+              operationPath: realTargetPath,
+              operation: "write-file",
+              cause,
+            }),
+        ),
+      );
+      renamed = true;
+
+      if (existingStat === null) {
+        yield* workspaceEntries.refresh(input.cwd);
+      }
+      return { ok: true as const, relativePath: target.relativePath };
+    }).pipe(
+      Effect.ensuring(
+        Effect.suspend(() =>
+          renamed ? Effect.void : fileSystem.remove(partPath, { force: true }).pipe(Effect.ignore),
+        ),
+      ),
+    );
+  });
+
+  return WorkspaceFileSystem.of({
+    getMetadata,
+    readFile,
+    writeFile,
+    prepareUploadTarget,
+    writeUploadedStream,
+  });
 });
 
 export const layer = Layer.effect(WorkspaceFileSystem, make);

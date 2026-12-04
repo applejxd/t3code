@@ -71,6 +71,7 @@ import {
   type OpenMediaFile,
 } from "./MediaFile.ts";
 import * as WorkspacePreviewRevisions from "./WorkspacePreviewRevisions.ts";
+import { isGitDirectoryPath } from "./WorkspaceDirectoryArchive.ts";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 
 export const ASSET_ROUTE_PREFIX = "/api/assets";
@@ -208,6 +209,13 @@ const AssetClaimsSchema = Schema.Union([
     repository: Schema.optionalKey(Schema.String),
     expiresAt: Schema.Number,
   }),
+  Schema.Struct({
+    version: Schema.Literal(1),
+    kind: Schema.Literal("workspace-directory-archive"),
+    directoryPath: Schema.String,
+    archiveName: Schema.String,
+    expiresAt: Schema.Number,
+  }),
 ]);
 type AssetClaims = typeof AssetClaimsSchema.Type;
 
@@ -236,6 +244,11 @@ export type ResolvedAsset =
       readonly cwd: string;
       readonly repository?: string;
       readonly expiresAt: number;
+    }
+  | {
+      readonly kind: "directory-archive";
+      readonly directoryPath: string;
+      readonly fileName: string;
     };
 
 function decodeClaims(encodedPayload: string): AssetClaims | null {
@@ -324,6 +337,25 @@ const resolveCanonicalFile = Effect.fn("AssetAccess.resolveCanonicalFile")(funct
   if (Option.isNone(info) || info.value.type !== "File") return null;
   const isServerInternalPath = yield* makeIsServerInternalPath;
   return (yield* isServerInternalPath(canonicalFile)) ? null : canonicalFile;
+});
+
+const resolveCanonicalDirectory = Effect.fn("AssetAccess.resolveCanonicalDirectory")(function* (
+  directoryPath: string,
+) {
+  const fileSystem = yield* FileSystem.FileSystem;
+  const nativeCanonicalDirectory = yield* ProjectFaviconResolver.optionOnNotFound(
+    fileSystem.realPath(directoryPath),
+  );
+  const canonicalDirectory = Option.isSome(nativeCanonicalDirectory)
+    ? nativeCanonicalDirectory.value
+    : yield* realPathWithoutNativeResolver(directoryPath);
+  if (canonicalDirectory === null) return null;
+
+  const info = yield* ProjectFaviconResolver.optionOnNotFound(fileSystem.stat(canonicalDirectory));
+  if (Option.isNone(info) || info.value.type !== "Directory") return null;
+  if (isGitDirectoryPath(canonicalDirectory)) return null;
+  const isServerInternalPath = yield* makeIsServerInternalPath;
+  return (yield* isServerInternalPath(canonicalDirectory)) ? null : canonicalDirectory;
 });
 
 const resolveCanonicalWorkspaceFile = Effect.fn("AssetAccess.resolveCanonicalWorkspaceFile")(
@@ -730,6 +762,109 @@ export const issueAssetUrl = Effect.fn("AssetAccess.issueAssetUrl")(function* (i
       fileRevision = finalized.fileRevision;
       break;
     }
+    case "workspace-directory-archive": {
+      const archiveWorkspaceRoot = input.workspaceRoot ?? input.resource.cwd;
+      const trimmedPath = input.resource.path.trim();
+      const workspaceRoot = yield* workspacePaths.normalizeWorkspaceRoot(archiveWorkspaceRoot).pipe(
+        Effect.mapError(
+          (cause) =>
+            new AssetWorkspaceRootNormalizationError({
+              resource: input.resource,
+              cause,
+            }),
+        ),
+      );
+      let canonicalDirectory: string | null;
+      if (trimmedPath === "" || trimmedPath === ".") {
+        canonicalDirectory = yield* resolveCanonicalDirectory(workspaceRoot).pipe(
+          Effect.mapError(
+            (cause) =>
+              new AssetWorkspaceAssetInspectionError({
+                resource: input.resource,
+                cause,
+              }),
+          ),
+        );
+      } else {
+        const hostPath =
+          trimmedPath.startsWith("~/") || trimmedPath.startsWith("~\\")
+            ? expandHomePath(trimmedPath, yield* HostProcess.HomeDirectory)
+            : yield* toHostDrivePath(trimmedPath);
+        if (path.isAbsolute(hostPath)) {
+          const resolvedAbsolute = path.resolve(hostPath);
+          if (
+            isNetworkPath(hostPath) &&
+            !isWithinRoot(path, resolvedAbsolute, path.resolve(workspaceRoot))
+          ) {
+            return yield* new AssetWorkspaceAssetNotFoundError({
+              resource: input.resource,
+              checkedPath: hostPath,
+            });
+          }
+          canonicalDirectory = yield* resolveCanonicalDirectory(resolvedAbsolute).pipe(
+            Effect.mapError(
+              (cause) =>
+                new AssetWorkspaceAssetInspectionError({
+                  resource: input.resource,
+                  cause,
+                }),
+            ),
+          );
+        } else {
+          const resolved = yield* workspacePaths
+            .resolveRelativePathWithinRoot({
+              workspaceRoot,
+              relativePath: trimmedPath,
+            })
+            .pipe(
+              Effect.mapError(
+                (cause) =>
+                  new AssetWorkspacePathValidationError({
+                    resource: input.resource,
+                    cause,
+                  }),
+              ),
+            );
+          const [canonicalRoot, resolvedDir] = yield* Effect.all([
+            resolveCanonicalDirectory(workspaceRoot),
+            resolveCanonicalDirectory(resolved.absolutePath),
+          ]).pipe(
+            Effect.mapError(
+              (cause) =>
+                new AssetWorkspaceAssetInspectionError({
+                  resource: input.resource,
+                  cause,
+                }),
+            ),
+          );
+          if (canonicalRoot === null || resolvedDir === null) {
+            canonicalDirectory = null;
+          } else {
+            const rel = path.relative(canonicalRoot, resolvedDir);
+            canonicalDirectory =
+              rel === ".." || rel.startsWith(`..${path.sep}`) || path.isAbsolute(rel)
+                ? null
+                : resolvedDir;
+          }
+        }
+      }
+      if (canonicalDirectory === null) {
+        return yield* new AssetWorkspaceAssetNotFoundError({
+          resource: input.resource,
+        });
+      }
+      const baseName = path.basename(canonicalDirectory) || "workspace";
+      const archiveName = `${baseName}.zip`;
+      claims = {
+        version: 1,
+        kind: "workspace-directory-archive",
+        directoryPath: canonicalDirectory,
+        archiveName,
+        expiresAt,
+      };
+      fileName = archiveName;
+      break;
+    }
     case "attachment": {
       const config = yield* ServerConfig.ServerConfig;
       const attachmentPath = resolveAttachmentPathById({
@@ -1095,6 +1230,24 @@ export const resolveAsset = Effect.fn("AssetAccess.resolveAsset")(function* (
 
   const decodedPath = decodeRelativePath(relativePath);
   if (decodedPath === null) return null;
+  if (claims.kind === "workspace-directory-archive") {
+    if (decodedPath !== claims.archiveName) return null;
+    const canonicalDirectory = yield* resolveCanonicalDirectory(claims.directoryPath).pipe(
+      Effect.tapError((cause) =>
+        Effect.logError("Failed to resolve canonical archive directory.", {
+          directoryPath: claims.directoryPath,
+          cause,
+        }),
+      ),
+      Effect.orElseSucceed(() => null),
+    );
+    if (canonicalDirectory !== claims.directoryPath) return null;
+    return {
+      kind: "directory-archive",
+      directoryPath: canonicalDirectory,
+      fileName: claims.archiveName,
+    } satisfies ResolvedAsset;
+  }
   const path = yield* Path.Path;
   if (claims.kind === "media-file-exact") {
     if (decodedPath !== path.basename(claims.filePath)) return null;

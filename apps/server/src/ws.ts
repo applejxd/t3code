@@ -223,6 +223,7 @@ import {
 } from "./attachmentStore.ts";
 import { parseBase64DataUrl } from "./imageMime.ts";
 import { deletePendingAttachment, issueAttachmentUploadUrl } from "./assets/AttachmentUpload.ts";
+import { issueWorkspaceFileUploadUrl } from "./workspace/WorkspaceFileUpload.ts";
 import * as PortScanner from "./preview/PortScanner.ts";
 import * as WorkspaceEntries from "./workspace/WorkspaceEntries.ts";
 import * as WorkspaceFolders from "./workspace/WorkspaceFolders.ts";
@@ -3179,6 +3180,21 @@ export const layerWsRpc = (
                 }),
             ),
           ),
+        [WS_METHODS.projectsCreateUploadUrl]: (input) =>
+          issueWorkspaceFileUploadUrl(input).pipe(
+            Effect.provideService(WorkspaceFileSystem.WorkspaceFileSystem, workspaceFileSystem),
+            Effect.mapError(
+              (cause) =>
+                new ProjectWriteFileError({
+                  cwd: input.cwd,
+                  relativePath: input.relativePath,
+                  ...(cause._tag === "WorkspaceFileUploadSigningKeyError"
+                    ? { failure: "operation_failed" as const }
+                    : projectFileFailureContext(cause)),
+                  cause,
+                }),
+            ),
+          ),
         [WS_METHODS.projectsMutate]: (mutation) =>
           startup.enqueueCommand(mutateProject(mutation)).pipe(
             Effect.mapError(
@@ -3243,7 +3259,10 @@ export const layerWsRpc = (
             ) {
               return yield* issueAssetUrl({ resource: input.resource });
             }
-            if (input.resource._tag === "draft-workspace-file") {
+            if (
+              input.resource._tag === "draft-workspace-file" ||
+              input.resource._tag === "workspace-directory-archive"
+            ) {
               return yield* issueAssetUrl({
                 resource: input.resource,
                 workspaceRoot: input.resource.cwd,

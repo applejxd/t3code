@@ -2104,4 +2104,57 @@ describe("AssetAccess", () => {
       }
     }).pipe(Effect.provide(layerTest)),
   );
+
+  it.effect("issues and resolves signed directory archive URLs inside a workspace", () =>
+    Effect.gen(function* () {
+      const fileSystem = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const root = yield* fileSystem.makeTempDirectoryScoped({ prefix: "t3-asset-dir-archive-" });
+      const distDir = path.join(root, "dist");
+      yield* fileSystem.makeDirectory(distDir, { recursive: true });
+      yield* fileSystem.writeFileString(path.join(distDir, "index.html"), "<h1>Hi</h1>");
+
+      const issued = yield* issueAssetUrl({
+        resource: { _tag: "workspace-directory-archive", cwd: root, path: "dist" },
+        workspaceRoot: root,
+      });
+      expect(issued.relativeUrl.endsWith("/dist.zip")).toBe(true);
+      const suffix = issued.relativeUrl.slice(`${ASSET_ROUTE_PREFIX}/`.length);
+      const separator = suffix.indexOf("/");
+      const resolved = yield* resolveAsset(suffix.slice(0, separator), suffix.slice(separator + 1));
+      expect(resolved).toEqual({
+        kind: "directory-archive",
+        directoryPath: yield* fileSystem.realPath(distDir),
+        fileName: "dist.zip",
+      });
+
+      const escaped = yield* issueAssetUrl({
+        resource: { _tag: "workspace-directory-archive", cwd: root, path: "../outside" },
+        workspaceRoot: root,
+      }).pipe(Effect.flip);
+      expect(escaped._tag).toBe("AssetWorkspacePathValidationError");
+
+      const notDir = yield* issueAssetUrl({
+        resource: { _tag: "workspace-directory-archive", cwd: root, path: "dist/index.html" },
+        workspaceRoot: root,
+      }).pipe(Effect.flip);
+      expect(notDir._tag).toBe("AssetWorkspaceAssetNotFoundError");
+
+      const gitDir = path.join(root, ".git");
+      yield* fileSystem.makeDirectory(gitDir, { recursive: true });
+      const gitRejected = yield* issueAssetUrl({
+        resource: { _tag: "workspace-directory-archive", cwd: root, path: ".git" },
+        workspaceRoot: root,
+      }).pipe(Effect.flip);
+      expect(gitRejected._tag).toBe("AssetWorkspaceAssetNotFoundError");
+
+      const dotDotPrefixed = path.join(root, "..cache");
+      yield* fileSystem.makeDirectory(dotDotPrefixed, { recursive: true });
+      const dotDotIssued = yield* issueAssetUrl({
+        resource: { _tag: "workspace-directory-archive", cwd: root, path: "..cache" },
+        workspaceRoot: root,
+      });
+      expect(dotDotIssued.relativeUrl.endsWith("/..cache.zip")).toBe(true);
+    }).pipe(Effect.provide(layerTest)),
+  );
 });

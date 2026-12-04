@@ -252,5 +252,9 @@ export function createProjectEnvironmentAtoms<R, E>(
             fileMetadata.refreshPath(environmentId, path, registry);
         }),
     }),
+    createUploadUrl: createEnvironmentRpcCommand(runtime, {
+      label: "environment-data:projects:create-upload-url",
+      tag: WS_METHODS.projectsCreateUploadUrl,
+    }),
   };
 }

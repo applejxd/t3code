@@ -551,6 +551,9 @@ export class ProjectReadFileError extends Schema.TaggedError<ProjectReadFileErro
   }
 }
 
+export const WORKSPACE_FILE_UPLOAD_URL_TTL_MS = 10 * 60_000;
+export const WORKSPACE_FILE_UPLOAD_MAX_BYTES = 250 * 1024 * 1024;
+
 export const ProjectWriteFileInput = Schema.Struct({
   cwd: TrimmedNonEmptyString,
   relativePath: Schema.NonEmptyString.check(Schema.isMaxLength(PROJECT_WRITE_FILE_PATH_MAX_LENGTH)),
@@ -562,6 +565,23 @@ export const ProjectWriteFileResult = Schema.Struct({
   relativePath: Schema.NonEmptyString,
 });
 export type ProjectWriteFileResult = typeof ProjectWriteFileResult.Type;
+
+export const ProjectCreateUploadUrlInput = Schema.Struct({
+  cwd: TrimmedNonEmptyString,
+  relativePath: Schema.NonEmptyString.check(Schema.isMaxLength(PROJECT_WRITE_FILE_PATH_MAX_LENGTH)),
+  sizeBytes: NonNegativeInt.check(Schema.isLessThanOrEqualTo(WORKSPACE_FILE_UPLOAD_MAX_BYTES)),
+});
+export type ProjectCreateUploadUrlInput = typeof ProjectCreateUploadUrlInput.Type;
+
+export const ProjectCreateUploadUrlResult = Schema.Struct({
+  relativePath: Schema.NonEmptyString,
+  relativeUrl: TrimmedNonEmptyString.check(
+    Schema.isMaxLength(4096),
+    Schema.isPattern(/^\/api\/workspace-files\/upload\/(?!\.{1,2}$)[\w.-]+$/u),
+  ),
+  expiresAt: Schema.Number,
+});
+export type ProjectCreateUploadUrlResult = typeof ProjectCreateUploadUrlResult.Type;
 
 export const ProjectEnsureScratchResult = Schema.Struct({
   projectId: ProjectId,
