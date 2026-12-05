@@ -26,15 +26,13 @@ fork の重複を消します。意図が反映されていなければ、新し
   「何も進行中でない idle 終了」と判定する `idle` に `piAsyncRuns.size === 0` を入れたので、`backgroundJobs.size === 0` も
   同じ式に足します（ジョブが走る間の終了は、停止ではなく失敗として扱います）。
 
-### 2. Pi のアイドル pin を最大 7 日にする（`a82f2317`）
+### 2. （欠番）Pi のアイドル pin を最大 7 日にする
 
-- 意図: manager は、無音のバックグラウンド作業を 4 時間で release します（全 provider 共通）。学習ジョブの
-  ように無音で長く走る作業が、連休で止まります。session runtime が `maxIdlePinMs` を宣言できるようにし、
-  Pi は 7 日を宣言します。ほかの provider は 4 時間のままです。
-- 場所: `packages/provider-core/src/server/ProviderAdapter.ts`、
-  `apps/server/src/orchestration-v2/ProviderSessionManager.ts`、`adapter.ts` の `PI_MAX_IDLE_PIN_MS`。
-  テストは `ProviderSessionManager.test.ts`。
-- 取り込み時: manager の idle 判定が変わったら、`maxIdlePinMs` を使う分岐が残っているか確認します。
+- v0.1.14 で upstream に吸収され、fork の変更（`maxIdlePinMs` を session runtime が宣言できる拡張と、Pi の 7 日）を消しました。
+  upstream（#49438）は、プロセスと一緒に終わる作業（`backgroundTasksEndWithProcess: true`）の pin に上限を課しません。
+  Pi はこれを宣言するので、`bg_run` のジョブは無音で何日走っても release されません。
+- 取り込み時: `ProviderSessionManager.ts` の `releaseIfStillIdle` が、保留中の作業を持つ Pi を `processBound` として
+  上限なしで pin し続けることを確認します（`docs/user/providers-pi.md` の Background Jobs もこの挙動を書いています）。
 
 ### 3. fork のリリース workflow（`11782a7d`、`5decc2b3`）
 

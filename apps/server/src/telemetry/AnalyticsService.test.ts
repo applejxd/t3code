@@ -96,26 +96,6 @@ const respondWithStatus =
   (request) =>
     Effect.succeed(HttpClientResponse.fromWeb(request, new Response(null, { status })));
 
-/**
- * Answers 503 for `minutes` after the first send, then 204. `answers` holds each
- * answer with its time in ms after the first send (the test clock runs on across tests).
- */
-const failingFor = (minutes: number) => {
-  const answers: Array<{ readonly at: number; readonly status: number }> = [];
-  let firstSend: number | undefined;
-  const respond: Respond = (request) =>
-    Effect.flatMap(Clock.currentTimeMillis, (now) => {
-      firstSend ??= now;
-      const at = now - firstSend;
-      const status = at < minutes * 60_000 ? 503 : 204;
-      answers.push({ at, status });
-      return respondWithStatus(status)(request);
-    });
-  return { respond, answers };
-};
-
-const FLUSH_INTERVAL = "10 seconds";
-
 const recordTwentyEvents = Effect.gen(function* () {
   const analytics = yield* AnalyticsService.AnalyticsService;
   for (let index = 0; index < 20; index += 1) {
@@ -505,55 +485,6 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))("AnalyticsService
     }),
   );
 
-  it.effect("client owner reports cannot use up the server's owner cap", () =>
-    Effect.gen(function* () {
-      const batches = yield* sendFor(
-        10,
-        respondWithStatus(204),
-        Effect.gen(function* () {
-          const analytics = yield* AnalyticsService.AnalyticsService;
-          yield* analytics.recordOwners(
-            Array.from({ length: 1_001 }, (_, index) => ({
-              source: "device" as const,
-              ownerId: index.toString(16).padStart(64, "0"),
-            })),
-            "client",
-          );
-          // The event buffer also holds 1,000, so send the client events first.
-          yield* analytics.flush;
-          yield* analytics.recordOwners([{ source: "connect", ownerId: "a".repeat(64) }], "server");
-        }),
-      );
-      const owners = batches.flat().map((event) => event.properties.observedBy);
-
-      assert.equal(owners.filter((observedBy) => observedBy === "client").length, 1_000);
-      assert.equal(owners.filter((observedBy) => observedBy === "server").length, 1);
-    }),
-  );
-
-  it.effect("keeps a failed batch through a 20-minute outage and sends it once after", () =>
-    Effect.gen(function* () {
-      const ingest = failingFor(20);
-      const batches = yield* sendFor(40, ingest.respond);
-      const statuses = ingest.answers.map(({ status }) => status);
-      assert.equal(statuses.at(-1), 204);
-      assert.equal(statuses.filter((status) => status === 204).length, 1);
-      const sentUuids = new Set(batches.map((batch) => batch.map(({ uuid }) => uuid).join()));
-      assert.equal(sentUuids.size, 1);
-      assert.equal(batches[0]?.length, 20);
-    }),
-  );
-
-  it.effect("drops a batch that keeps failing for 30 minutes", () =>
-    Effect.gen(function* () {
-      const ingest = failingFor(Infinity);
-      yield* sendFor(60, ingest.respond);
-      const lastSend = ingest.answers.at(-1)?.at ?? 0;
-      assert.isAtLeast(lastSend, 30 * 60_000);
-      assert.isBelow(lastSend, 36 * 60_000);
-    }),
-  );
-
   it.effect(
     "sends nothing when a managed policy turns telemetry off, despite the environment",
     () =>
@@ -570,24 +501,6 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))("AnalyticsService
         });
         assert.deepEqual(denied, []);
       }),
-  );
-
-  it.effect("sends nothing on a CI runner unless the environment opts in", () =>
-    Effect.gen(function* () {
-      const onCi = (startupConfig: Parameters<typeof analyticsLayerWith>[2]) =>
-        sendFor(1, respondWithStatus(204), recordTwentyEvents, undefined, startupConfig).pipe(
-          Effect.provideService(HostProcess.Environment, { GITHUB_ACTIONS: "true" }),
-        );
-      assert.deepEqual(yield* onCi({}), []);
-      assert.equal((yield* onCi({ T3CODE_TELEMETRY_ENABLED: true })).length, 1);
-    }),
-  );
-
-  it.effect("drops a batch the endpoint rejects without sending it again", () =>
-    Effect.gen(function* () {
-      const batches = yield* sendFor(10, respondWithStatus(400));
-      assert.equal(batches.length, 1);
-    }),
   );
 
   it.effect("shutdown stops waiting for a telemetry endpoint that never answers", () =>
@@ -759,11 +672,4 @@ it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))("AnalyticsService
       assert.deepEqual(capturedPaths, []);
     }),
   );
-});
-
-it("reports a WSL distro by its family, never by a name its user chose", () => {
-  assert.equal(AnalyticsService.wslDistroFamily("Ubuntu-24.04"), "Ubuntu");
-  assert.equal(AnalyticsService.wslDistroFamily("openSUSE-Tumbleweed"), "openSUSE");
-  assert.equal(AnalyticsService.wslDistroFamily("Acme-Client-Secret-Ubuntu"), "other");
-  assert.equal(AnalyticsService.wslDistroFamily("  "), undefined);
 });

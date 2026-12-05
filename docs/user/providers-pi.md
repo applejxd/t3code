@@ -21,7 +21,7 @@ Run your existing [Pi](https://pi.dev) (**0.84.3+**, Node.js **22.19+**) install
 ## Permission modes
 
 - **Supervised**: Asks before commands, file edits, and extension tools (reads proceed).
-- **Auto-accept edits**: Allows Pi's edit/write tools; asks for commands and extension tools.
+- **Auto-accept edits**: Allows verified workspace edits by Pi's built-in edit and write tools. Other edits, commands, and extension tools ask for approval.
 - **Full access**: Allows all tool calls without prompts.
 
 **Auto** is not supported (behaves as Supervised). Changing modes restarts the Pi session and resumes the same conversation. Note that permissions govern Pi tool calls—not an OS sandbox.
@@ -33,8 +33,7 @@ Jobs started by the [pi-background](https://www.npmjs.com/package/pi-background)
 The thread shows them as background work, and a finished job wakes the same thread. Pi ends its
 jobs when it exits, so Stop, settling or archiving the thread, and restarting T3 Code still end
 them. Changes that restart Pi, such as a different permission mode, are refused until the jobs
-finish or you press Stop. A job that runs for more than 7 days with no Pi activity is also
-released; time the computer spends asleep counts toward that limit.
+finish or you press Stop. A job keeps the session open however long it stays silent.
 This follows pi-background 0.4.x output; other extensions' background work stops with the idle
 session as before.
 
