@@ -27,7 +27,9 @@ import * as ChildProcess from "effect/process/ChildProcess";
 import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
 
 import { buildPiRpcLaunch, resolvePiLaunchArgs } from "./mcpInjection.ts";
+import { knownProviderFailureMessage } from "@t3tools/provider-core/server/failure";
 import {
+  diagnosePiStartupStderr,
   makePiRpcConnection,
   PiRpcError,
   PiRpcTimeoutError,
@@ -514,7 +516,9 @@ export const checkPiProviderStatus = Effect.fn("checkPiProviderStatus")(function
         version,
         status: "error",
         auth: { status: "unknown" },
-        message: "Pi CLI is installed but failed to run.",
+        message:
+          diagnosePiStartupStderr(versionOutput.stderr, versionOutput.code)?.message ??
+          "Pi CLI is installed but failed to run.",
       },
     });
   }
@@ -594,6 +598,7 @@ export const checkPiProviderStatus = Effect.fn("checkPiProviderStatus")(function
         ? { operation: failure.value.operation }
         : {}),
     });
+    const knownFailure = knownProviderFailureMessage(discoveryExit.cause);
     return buildServerProvider({
       presentation: PI_PRESENTATION,
       enabled: piSettings.enabled,
@@ -602,9 +607,10 @@ export const checkPiProviderStatus = Effect.fn("checkPiProviderStatus")(function
       probe: {
         installed: true,
         version,
-        status: "ready",
+        status: knownFailure === undefined ? "ready" : "error",
         auth: { status: "unknown" },
         message:
+          knownFailure ??
           "Pi is available, but T3 Code could not refresh its models and commands. The live session will retry startup.",
       },
     });

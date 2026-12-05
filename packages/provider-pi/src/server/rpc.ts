@@ -21,6 +21,40 @@ import {
 
 import { signalProcessGroup } from "@t3tools/provider-core/server/processGroup";
 
+export const PiStartupDiagnosisCode = Schema.Literals([
+  "mise_untrusted",
+  "mise_missing_tool_version",
+  "permission_denied",
+  "command_not_found",
+  "node_exec_failed",
+]);
+export type PiStartupDiagnosisCode = typeof PiStartupDiagnosisCode.Type;
+
+const PI_STARTUP_DIAGNOSIS_MESSAGES: Record<PiStartupDiagnosisCode, string> = {
+  mise_untrusted:
+    "Pi could not start because `mise` blocked untrusted configuration in this folder. Review the folder's `mise` config and run `mise trust` if you trust it, or configure T3 Code to use a direct `pi` binary path instead of a `mise` shim.",
+  mise_missing_tool_version:
+    "Pi could not start because `mise` has no active version configured for this shim in this folder. Set a `mise` version for `pi` or configure T3 Code to use a direct `pi` binary path.",
+  permission_denied:
+    "Pi could not start because execution or folder access was denied (permission denied). Check executable permissions for `pi` and OS folder access permissions, then retry.",
+  command_not_found:
+    "Pi could not start because the `pi` executable or its runtime could not be found on PATH. Check your Pi installation and binary path in T3 Code settings.",
+  node_exec_failed:
+    "Pi could not start because its Node.js runtime or installation appears broken or incompatible. Verify your Node.js version and reinstall Pi, then retry.",
+};
+
+export class PiStartupExitError extends Schema.TaggedError<PiStartupExitError>()(
+  "PiStartupExitError",
+  {
+    exitCode: Schema.Int,
+    diagnosis: PiStartupDiagnosisCode,
+  },
+) {
+  override get message(): string {
+    return PI_STARTUP_DIAGNOSIS_MESSAGES[this.diagnosis];
+  }
+}
+
 export class PiRpcError extends Schema.TaggedError<PiRpcError>()("PiRpcError", {
   operation: Schema.String,
   detail: Schema.optional(Schema.String),
@@ -173,6 +207,78 @@ function summarizePiError(error: unknown): string {
     : text;
 }
 
+export const MAX_PI_STARTUP_STDERR_CHARS = 4 * 1024;
+
+// Strip ANSI escape sequences and control characters before matching static startup patterns.
+const ANSI_ESCAPE_PATTERN =
+  /\u001b\][^\u0007\u001b]*(?:\u0007|\u001b\\)|\u001b\[[0-?]*[ -/]*[@-~]|\u001b[@-Z\\-_]/gu;
+
+function sanitizeStartupStderr(raw: string): string {
+  const stripped = raw.replace(ANSI_ESCAPE_PATTERN, "").replace(/\r\n?/gu, "\n");
+  let result = "";
+  for (let index = 0; index < stripped.length; index++) {
+    const code = stripped.charCodeAt(index);
+    if (
+      code === 0x09 ||
+      code === 0x0a ||
+      (code >= 0x20 && code !== 0x7f && (code < 0x80 || code > 0x9f))
+    ) {
+      result += stripped[index];
+    } else {
+      result += " ";
+    }
+  }
+  return result;
+}
+
+const PI_STARTUP_STDERR_PATTERNS: ReadonlyArray<{
+  readonly code: PiStartupDiagnosisCode;
+  readonly pattern: RegExp;
+}> = [
+  {
+    code: "mise_untrusted",
+    pattern: /\bmise\b[^\n]*\bconfig files?\s+in\b[^\n]*\b(?:is|are)\s+not\s+trusted\b/iu,
+  },
+  {
+    code: "mise_missing_tool_version",
+    pattern: /\bmise\b[^\n]*\bno version is set for shim\b/iu,
+  },
+  {
+    code: "permission_denied",
+    pattern: /\b(?:EACCES|EPERM)\b|\bpermission denied\b|\boperation not permitted\b/iu,
+  },
+  {
+    code: "node_exec_failed",
+    pattern:
+      /\bbad interpreter\b|\b(?:Cannot find module|ERR_MODULE_NOT_FOUND)\b|\bExec format error\b/iu,
+  },
+  {
+    code: "command_not_found",
+    pattern:
+      /\bcommand not found\b|:\s*not found\s*$|\bis not recognized as an internal or external command\b|(?:^|\n)\s*(?:\/[^\s:]*\/)?env:\s*['"`]?[^:\n]+['"`]?:\s*No such file or directory\b|\bspawn\b[^\n]*\bENOENT\b/imu,
+  },
+];
+
+export function diagnosePiStartupStderr(
+  rawStderr: string,
+  exitCode: number | undefined,
+): PiStartupExitError | undefined {
+  if (exitCode === undefined || !Number.isSafeInteger(exitCode) || exitCode === 0) {
+    return undefined;
+  }
+  const bounded =
+    rawStderr.length > MAX_PI_STARTUP_STDERR_CHARS
+      ? rawStderr.slice(0, MAX_PI_STARTUP_STDERR_CHARS)
+      : rawStderr;
+  const sanitized = sanitizeStartupStderr(bounded);
+  for (const entry of PI_STARTUP_STDERR_PATTERNS) {
+    if (entry.pattern.test(sanitized)) {
+      return new PiStartupExitError({ exitCode, diagnosis: entry.code });
+    }
+  }
+  return undefined;
+}
+
 // Pi 0.84+ may exit 1 during import without any protocol output.
 function describePiStdoutClosure(exitCode: number | undefined): string {
   if (exitCode === undefined || !Number.isFinite(exitCode)) {
@@ -296,7 +402,10 @@ export const makePiRpcConnection = Effect.fnUntraced(function* (options: PiRpcSp
   const outgoing = yield* Queue.unbounded<Uint8Array, PiRpcError>();
   const transportDown = yield* Deferred.make<never, PiRpcError>();
   const exitDeferred = yield* Deferred.make<number, PiRpcError>();
+  const stderrClosed = yield* Deferred.make<void>();
   let nextRequestId = 0;
+  let receivedValidRecord = false;
+  let startupStderrBuffer: string | null = "";
 
   const failTransport = Effect.fn("PiRpc.failTransport")(function* (error: PiRpcError) {
     const claimed = yield* Deferred.fail(transportDown, error);
@@ -364,6 +473,10 @@ export const makePiRpcConnection = Effect.fnUntraced(function* (options: PiRpcSp
               });
               continue;
             }
+            if (!receivedValidRecord) {
+              receivedValidRecord = true;
+              startupStderrBuffer = null;
+            }
             yield* routeRecord(record);
           }
         }),
@@ -373,11 +486,21 @@ export const makePiRpcConnection = Effect.fnUntraced(function* (options: PiRpcSp
     yield* logDroppedPiRecords(flushed.droppedLengths);
     for (const line of flushed.lines) {
       const trailing = parsePiRecord(line);
-      if (trailing !== undefined) yield* routeRecord(trailing);
+      if (trailing !== undefined) {
+        if (!receivedValidRecord) {
+          receivedValidRecord = true;
+          startupStderrBuffer = null;
+        }
+        yield* routeRecord(trailing);
+      }
     }
   }).pipe(
     Effect.matchCauseEffect({
-      onFailure: (cause) => failTransport(new PiRpcError({ operation: "read", cause })),
+      onFailure: (cause) =>
+        Effect.suspend(() => {
+          startupStderrBuffer = null;
+          return failTransport(new PiRpcError({ operation: "read", cause }));
+        }),
       // The enclosing operation owns the span for this inline handler.
       onSuccess: Effect.fnUntraced(function* () {
         // Claim stdout-close diagnosis before waiting so broken stdin cannot replace the exit error.
@@ -394,12 +517,38 @@ export const makePiRpcConnection = Effect.fnUntraced(function* (options: PiRpcSp
               Effect.provideService(Clock.Clock, Clock.Clock.defaultValue()),
               Effect.orElseSucceed(() => Option.none<number>()),
             );
+        const exitCode = Option.isSome(maybeExitCode) ? maybeExitCode.value : undefined;
+        let startupExit: PiStartupExitError | undefined;
+        if (
+          !receivedValidRecord &&
+          exitCode !== undefined &&
+          Number.isSafeInteger(exitCode) &&
+          exitCode !== 0
+        ) {
+          yield* Deferred.await(stderrClosed).pipe(
+            Effect.timeoutOption(Duration.millis(250)),
+            Effect.provideService(Clock.Clock, Clock.Clock.defaultValue()),
+          );
+          const capturedStderr = startupStderrBuffer ?? "";
+          startupStderrBuffer = null;
+          startupExit = diagnosePiStartupStderr(capturedStderr, exitCode);
+          if (startupExit !== undefined) {
+            yield* Effect.logWarning("Pi process exited before RPC started.", {
+              exitCode,
+              diagnosis: startupExit.diagnosis,
+            });
+          }
+        } else {
+          startupStderrBuffer = null;
+        }
         return yield* failTransport(
           new PiRpcError({
             operation: "read",
-            detail: describePiStdoutClosure(
-              Option.isSome(maybeExitCode) ? maybeExitCode.value : undefined,
-            ),
+            detail:
+              startupExit === undefined
+                ? describePiStdoutClosure(exitCode)
+                : `${describePiStdoutClosure(exitCode)}: ${startupExit.message}`,
+            ...(startupExit === undefined ? {} : { cause: startupExit }),
           }),
         );
       }),
@@ -410,12 +559,24 @@ export const makePiRpcConnection = Effect.fnUntraced(function* (options: PiRpcSp
   yield* child.stderr.pipe(
     Stream.decodeText(),
     Stream.runForEach((chunk) =>
-      chunk.trim().length === 0
-        ? Effect.void
-        : // Log stderr length only; unbounded text may contain credentials or prompts.
-          Effect.logDebug("pi stderr", { stderrLength: chunk.length }),
+      Effect.gen(function* () {
+        if (
+          startupStderrBuffer !== null &&
+          startupStderrBuffer.length < MAX_PI_STARTUP_STDERR_CHARS
+        ) {
+          startupStderrBuffer += chunk.slice(
+            0,
+            MAX_PI_STARTUP_STDERR_CHARS - startupStderrBuffer.length,
+          );
+        }
+        if (chunk.trim().length > 0) {
+          // Log stderr length only; unbounded text may contain credentials or prompts.
+          yield* Effect.logDebug("pi stderr", { stderrLength: chunk.length });
+        }
+      }),
     ),
     Effect.ignore,
+    Effect.ensuring(Deferred.succeed(stderrClosed, undefined).pipe(Effect.asVoid)),
     Effect.forkIn(scope),
   );
 

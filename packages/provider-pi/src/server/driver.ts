@@ -14,6 +14,7 @@ import { piUsageReader } from "./usage.ts";
 import { makePiTextGeneration } from "./textGeneration.ts";
 import { PiAdapterV2Driver, type PiAdapterV2DriverEnv } from "./adapter.ts";
 import { ProviderDriverError } from "@t3tools/provider-core/server/errors";
+import { knownProviderFailureMessage } from "@t3tools/provider-core/server/failure";
 import {
   buildInitialPiProviderSnapshot,
   checkPiProviderStatus,
@@ -212,7 +213,9 @@ export const PiDriver: ProviderDriver<PiSettings, PiDriverEnv, Path.Path> = {
                     new ProviderDriverError({
                       driver: DRIVER_KIND,
                       instanceId,
-                      detail: "Failed to discover Pi workspace commands.",
+                      detail:
+                        knownProviderFailureMessage(cause) ??
+                        "Failed to discover Pi workspace commands.",
                       cause,
                     }),
                 ),

@@ -60,6 +60,7 @@ import {
   type ProviderAdapterDriverCreateInput,
 } from "@t3tools/provider-core/server/adapterDriver";
 import {
+  knownProviderFailureMessage,
   makeProviderFailure,
   makeProviderRetryTurnItem,
 } from "@t3tools/provider-core/server/failure";
@@ -3062,12 +3063,15 @@ export const makePiAdapterV2 = Effect.fn("makePiAdapterV2")(function* (
                 );
               pendingWake = null;
               const interrupted = state?.activeTurn?.interrupted === true;
+              const knownFailureMessage = interrupted
+                ? undefined
+                : knownProviderFailureMessage(cause);
               if (state?.activeTurn != null) {
                 state.activeTurn.failure = interrupted
                   ? null
                   : makeProviderFailure({
                       cause,
-                      message: "Pi process exited unexpectedly.",
+                      message: knownFailureMessage ?? "Pi process exited unexpectedly.",
                       class: "transport_error",
                     });
                 yield* finalizeTurn(state, false);
@@ -3083,7 +3087,9 @@ export const makePiAdapterV2 = Effect.fn("makePiAdapterV2")(function* (
               } else {
                 yield* updateProviderSession(
                   "error",
-                  interrupted ? "Pi process was stopped." : "Pi process exited unexpectedly.",
+                  interrupted
+                    ? "Pi process was stopped."
+                    : (knownFailureMessage ?? "Pi process exited unexpectedly."),
                 );
                 yield* Queue.fail(
                   events,
