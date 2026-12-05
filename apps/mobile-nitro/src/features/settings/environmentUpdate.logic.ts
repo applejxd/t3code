@@ -1,5 +1,8 @@
-import { cliReleaseChannelOf, newestCliReleaseVersion } from "@t3tools/shared/cliRelease";
-import { compareSemverVersions } from "@t3tools/shared/semver";
+import {
+  cliReleaseChannelOf,
+  compareCliReleaseVersions,
+  newestCliReleaseVersion,
+} from "@t3tools/shared/cliRelease";
 import * as Schema from "effect/Schema";
 
 export const Release = Schema.Struct({
@@ -23,5 +26,5 @@ export function newerRelease(
 ): string | null | undefined {
   const version = newestCliReleaseVersion(releases, cliReleaseChannelOf(currentVersion));
   if (version === undefined) return undefined;
-  return compareSemverVersions(version, currentVersion) > 0 ? version : null;
+  return compareCliReleaseVersions(version, currentVersion) > 0 ? version : null;
 }

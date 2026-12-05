@@ -25,6 +25,8 @@ fork の重複を消します。意図が反映されていなければ、新し
   第 2 引数 `probe`）を足しました。fork の条件と upstream の条件を `||` で両方残します。upstream は、Pi の終了を
   「何も進行中でない idle 終了」と判定する `idle` に `piAsyncRuns.size === 0` を入れたので、`backgroundJobs.size === 0` も
   同じ式に足します（ジョブが走る間の終了は、停止ではなく失敗として扱います）。
+  v0.1.14 では、この宣言が Pi の `bg_run` を無期限に pin する根拠になります（パッチ 2 の欠番を参照）。ジョブの終了通知を取りこぼすと、
+  サーバを再起動するまで pin が残るので、`adapter.test.ts` の宣言のテストを消さないでください。
 
 ### 2. （欠番）Pi のアイドル pin を最大 7 日にする
 
@@ -54,13 +56,20 @@ fork の重複を消します。意図が反映されていなければ、新し
   素のリリースへ横滑りしたり、下がったりしません。
 - 場所: `packages/shared/src/cliRelease.ts`（`CLI_RELEASE_REPOSITORY`、`compareCliReleaseVersions`）、
   `scripts/install.sh`・`install.ps1`、`apps/server/src/cli/update.ts`、
-  `apps/server/src/cloud/serviceProtocol.ts`、`apps/mobile/src/features/settings/environment-maintenance.ts`。
+  `apps/server/src/cloud/serviceProtocol.ts`、`apps/mobile/src/features/settings/environment-maintenance.ts`、
+  `apps/mobile-nitro/src/features/settings/environmentUpdate.logic.ts`（版の比較だけ。リリースは `/releases/latest` で読みます）。
   テストは各ファイルの隣と `scripts/install.test.ts`。
 - 取り込み時: upstream 側の関数の引数やリリース取得の変更に追随します。v0.1.11 では次の 3 件がありました。
   - `runUpdate` に必須の `databasePath` が増え、fork のテスト `update.test.ts` が型検査で落ちました。
   - `packages/ssh/src/tunnel.test.ts` は、`CLI_RELEASE_REPOSITORY` が fork を指すので fork の URL を期待します。
   - `environment-maintenance.ts` は衝突しました。upstream の文言の i18n 化と fork の
     `compareCliReleaseVersions` は意図が別なので、両方残しました。
+
+  v0.1.14 では、upstream が多数のテストを消したため、衝突の多くは「upstream が消したテストを消し、fork 固有のテスト
+  （fork の版の順位、`/releases` の全ページ読み、fork の版の archive 名）だけ残す」で解決しました。`packages/ssh/src/tunnel.test.ts` は、
+  fork の URL を期待していたテスト自体を upstream が消したので、fork の変更も消えました。`cliRelease.ts` の
+  `newestCliReleaseVersion` は upstream の `includeDrafts` 引数を取り入れ、`update.ts` は upstream の `--github-token` に
+  fork の「全ページを読んで fork の版を順位づけ」を重ねました。
 
 ### 5. インストーラは `gh` が使えるとき、リリース一覧を `gh` で取る（`54555e85`、`a7bff4b7`）
 
@@ -149,7 +158,8 @@ fork の重複を消します。意図が反映されていなければ、新し
   `true` を明示して直します。v0.1.12 は、CI 環境（`CI` など）では既定 OFF、`DO_NOT_TRACK=1` では明示的な有効化があっても OFF に
   しました（`isCiEnvironment`、`isDoNotTrackSet`。既定は ON のまま）。fork は既定 OFF のまま、`DO_NOT_TRACK` の判定
   （`telemetryEnabled`、`isRelayTracingEnabled`、起動時の識別子の解決）だけを upstream から取り入れ、CI の判定は
-  使いません（未設定は CI でなくても OFF のため）。`record` が返す真偽（`anonymous` オプションの upstream の追加）は、
+  使いません（未設定は CI でなくても OFF のため）。v0.1.14 では、使われなくなった `isCiEnvironment` を knip が報告したので、
+  `otelEnvironment.ts` から消しました。`record` が返す真偽（`anonymous` オプションの upstream の追加）は、
   telemetry が無効のときだけ `false` です。識別子の解決が `null` に終わる送信は、`record` の時点では分からないので `true` のままです。
   v0.1.13 は送信先の設定名を `T3CODE_POSTHOG_KEY`・`T3CODE_POSTHOG_HOST` から `T3CODE_TELEMETRY_KEY`・`T3CODE_TELEMETRY_HOST` に変えました
   （`AnalyticsService.test.ts` の衝突は、fork の `startupConfig` と `env` を残し、新しい名前に揃えて解決しました）。
@@ -167,6 +177,7 @@ fork の重複を消します。意図が反映されていなければ、新し
   `apps/server/src/provider/agentContextBudget.json`。テストは各ファイルの隣と `PeerForwarding.test.ts`。
 - 取り込み時: `ProviderSessionManager` の `idleThreadUnloads` や `releaseForLinkedEnvironments` の安全条件が変わったら、
   `recycleIdleSessions` も同じ流儀へ追従する。`agentContextBudget.json` の `mcpToolListJsonBytes` は上流の基準値に新ツール分（+400 bytes）を足す。
+  v0.1.14 では、上流の 63544 に 400 を足した 63944 から始め、`AgentContextBudget.test.ts` の実測に合わせました。
 
 ### 11. Pi の project trust をチャット内から選択・保存・自動再起動できるようにする
 
@@ -183,6 +194,7 @@ fork の重複を消します。意図が反映されていなければ、新し
 - 取り込み時: upstream が Pi の project trust UI や RPC reload 対応を入れたら upstream を優先し、重複する fork 変更を削る。
   `mcpExtensionSource.ts` の `input` フックや `adapter.ts` の `extension_ui_request` / `prompt` 応答処理が変わった場合は、
   `t3-project-trust-restart` の消費と `restartSessionForTrust` の接続入れ替え・`restartingForTrust` ガードを維持する。
+  `mcpExtensionSource.test.ts` の `loadHooks` は、v0.1.14 で upstream が 3 番目の引数 `toolPolicy` を足したので、fork の `options`（`trustStore` など）を 4 番目にしました。
 
 ### 12. 環境変数プロキシ自動適用・システム CA 自動統合・`t3 update` エラー詳細表示
 
@@ -197,7 +209,33 @@ fork の重複を消します。意図が反映されていなければ、新し
   `apps/server/src/cloud/selfUpdate.ts`。テストは各ファイルの隣。
 - 取り込み時: upstream が `outboundHttp.ts` の dispatcher 初期化や `cli/update.ts` / `pinnedRuntime.ts` のエラー表示を改善したら、
   同じ意図（`NODE_USE_ENV_PROXY=1` 不要化・loopback バイパス・システム CA 統合・URL 非漏洩のエラー詳細）が満たされているか確認し、
-  重複分は削る。
+  重複分は削る。v0.1.14 は `update.ts` に `--github-token` と HTTP 401/403 の専用メッセージ、`pinnedRuntime.ts` に
+  `HttpObservability.redactingEveryUrlParam` を足しました。fork の `outboundHttpErrorDetail`（URL を含まない詳細）は残し、
+  上流の 401/403 の分岐は上流どおり先に判定します。
+
+### 13. Files パネルのダウンロード・アップロード・削除（`5ab39106`、`145d87c2`）
+
+- 意図: リモート環境のワークスペースを、ブラウザやデスクトップから操作できるようにします。ファイルと、フォルダの ZIP をダウンロードし、
+  ドラッグ＆ドロップかピッカーでアップロードし、ファイルとフォルダを削除します（署名付き URL の `/api/assets` と `/api/workspace-files/upload`、
+  `projects.deleteEntry`。削除とアップロードは `filesystem:write`）。
+- 場所: `apps/server/src/assets/`、`apps/server/src/workspace/`、`apps/web/src/components/files/{FileBrowserPanel,FilePreviewPanel,downloadWorkspaceFile,workspaceUploadTransfer}`、
+  `apps/desktop/src/ipc/methods/fileDownload.ts`、`packages/contracts/src/clientRpcPermissions.ts`。翻訳は `apps/web/src/i18n/translations`（日本語を翻訳済み）。
+- 取り込み時: upstream は v0.1.14 でファイルだけのダウンロード（`useFileDownload`）と、Markdown の「Open preview」を足しました。
+  Files パネルは fork のダウンロード（フォルダの ZIP を含む）を残し、upstream の「Open preview」と `data-panel-find-responder` を取り込んで
+  両立させました。`FilePreviewPanel` のヘッダーのダウンロードはフォルダの ZIP だけにし、ファイルは upstream の「Save file」に任せます
+  （両方出すと同じ操作が 2 つ並びます）。ほかの画面（チャットのファイルリンクなど）の `useFileDownload` は upstream のままです。
+  v0.1.14 は i18n を GT v12 に移し、`gt("…")` の呼び出し形式をタグ付きテンプレート `` gt`…` `` に変えました。fork が足した文言は
+  この形式に書き直します。翻訳カタログは、衝突したら upstream の版を土台にして `vp run i18n:generate`（`apps/web`）で足りないキーを足し、
+  fork の追加分だけ前の日本語を戻します（キーは英文のハッシュなので、英文が同じなら移せます）。その後 `vp fmt` で整形します。
+
+### 14. Pi の起動失敗を、秘密を含まない形で診断する（`dfeb2fb8`）
+
+- 意図: Pi が起動直後に終了したとき、stderr の先頭 4 KiB だけを、最初の RPC レコードが来るまで保持し、ANSI と制御文字を除いて、
+  許可した失敗パターン（例: `mise` が未信頼の設定を拒んだ）にだけ当てはめます。生の stderr は利用者に見せず、`PiStartupExitError` の
+  固定の文言を出します。
+- 場所: `packages/provider-pi/src/server/{rpc,adapter,driver,status,textGeneration}.ts`、`packages/provider-core/src/server/failure.ts`。
+  テストは `rpc.test.ts` と `failure.test.ts`。
+- 取り込み時: upstream が Pi の起動失敗の表示を足したら、同じ意図（生の stderr を出さない、固定の文言）を満たすか確認します。
 
 ## upstream の取り込み手順
 
@@ -235,7 +273,8 @@ worktree と枝（`t3/merge-upstream-tag-into-stable`）は実行をまたいで
    本体の checkout には、手順 7 まで触れません。
 5. **マージ**: `git merge <新タグ>`。枝に統合待ちがあれば、その上にさらにマージします（`stable` からやり直さず、
    統合は枝ごとにまとめて 1 回です）。衝突は上のパッチの意図で判断します。解決の確認は
-   `git show --remerge-diff <マージコミット>` で見られます。続けて README 先頭の「Based on upstream」の版を
+   `git show --remerge-diff <マージコミット>` で見られます。upstream がテストを消し、fork のテストと同じ場所で衝突した
+   ときは、upstream の削除に従い、fork 固有の挙動を試すテストだけ残します。続けて README 先頭の「Based on upstream」の版を
    新タグに更新し、同じ枝でコミットします。
 6. **検証**: マージとコミットの後に `vp run check:changed <基準>` を実行します。基準は、`<新タグ>` が `stable` に
    入っていなければ `<新タグ>`、入っていれば `stable` です（docs だけの統合待ちを、全パッケージの検査にしないため）。
@@ -290,6 +329,10 @@ worktree と枝（`t3/merge-upstream-tag-into-stable`）は実行をまたいで
   `.tmp/` に入れ、`pnpm install --frozen-lockfile --ignore-scripts` で `node_modules/.bin/vp` を得ます。
   `prepare`（`vp config --no-agent`）は git hooks の dispatcher を入れ、設定を clone 単位で記録します。
   worktree から実行すると本体の clone にも影響しうるので、`--ignore-scripts` を付けます。
+- web の browser テスト（`*.browser.test.tsx`）は Playwright の Chromium が要ります。無い機では `vp run check:changed` の
+  test が `browserType.launch: Executable doesn't exist` で落ちます。作業ツリー直下の `.tmp/pw` に入れれば、本体の環境を変えずに済みます:
+  `PLAYWRIGHT_BROWSERS_PATH=$PWD/.tmp/pw node node_modules/.pnpm/playwright-core@<版>/node_modules/playwright-core/cli.js install chromium-headless-shell`。
+  その後 `apps/web` で `PLAYWRIGHT_BROWSERS_PATH=… vp test run <対象のファイル>` を実行します。
 - `packages/ssh/src/tunnel.test.ts` の次の 2 件は、テストの子プロセスが `sh` の既定 PATH しか持たないので、
   node を `/usr/bin` の外（mise など）に入れた機では `exec: node: not found` で落ちます。マージとは無関係です。
   - `archive launch script > a reconnect from an older client keeps a newer managed server running`

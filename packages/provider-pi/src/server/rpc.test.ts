@@ -28,6 +28,7 @@ function makeHandle(options: {
   return ChildProcessSpawner.makeHandle({
     pid: ChildProcessSpawner.ProcessId(FAKE_PID),
     exitCode: options.exitCode,
+    exitStatus: Effect.map(options.exitCode, (code) => ({ _tag: "Exited", code })),
     isRunning: Effect.succeed(true),
     kill: () => Effect.void,
     unref: Effect.succeed(Effect.void),

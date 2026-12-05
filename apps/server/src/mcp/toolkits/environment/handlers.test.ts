@@ -12,6 +12,7 @@ import {
 } from "@t3tools/contracts";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
+import * as Ref from "effect/Ref";
 import * as Stream from "effect/Stream";
 
 import * as Environment from "../../../environment/ServerEnvironment.ts";
@@ -92,6 +93,7 @@ const layerEnvironment = (overrides: {
     Layer.mock(SecretRequests.SecretRequests)(
       overrides.consumeSecret === undefined ? {} : { consume: overrides.consumeSecret },
     ),
+    Layer.mock(ProviderSessionManager.ProviderSessionManagerV2)({}),
     Layer.mock(HostResources.HostResources)({
       read: Effect.succeed({
         sampledAt: 0,

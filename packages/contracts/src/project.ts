@@ -572,7 +572,7 @@ export type ProjectWriteFileResult = typeof ProjectWriteFileResult.Type;
 
 export const ProjectCreateUploadUrlInput = Schema.Struct({
   cwd: TrimmedNonEmptyString,
-  relativePath: Schema.NonEmptyString.check(Schema.isMaxLength(PROJECT_WRITE_FILE_PATH_MAX_LENGTH)),
+  relativePath: Schema.NonEmptyString.check(Schema.isMaxLength(PROJECT_FILE_PATH_MAX_LENGTH)),
   sizeBytes: NonNegativeInt.check(Schema.isLessThanOrEqualTo(WORKSPACE_FILE_UPLOAD_MAX_BYTES)),
 });
 export type ProjectCreateUploadUrlInput = typeof ProjectCreateUploadUrlInput.Type;
@@ -589,7 +589,7 @@ export type ProjectCreateUploadUrlResult = typeof ProjectCreateUploadUrlResult.T
 
 export const ProjectDeleteEntryInput = Schema.Struct({
   cwd: TrimmedNonEmptyString,
-  relativePath: Schema.NonEmptyString.check(Schema.isMaxLength(PROJECT_WRITE_FILE_PATH_MAX_LENGTH)),
+  relativePath: Schema.NonEmptyString.check(Schema.isMaxLength(PROJECT_FILE_PATH_MAX_LENGTH)),
   recursive: Schema.optionalKey(Schema.Boolean),
 });
 export type ProjectDeleteEntryInput = typeof ProjectDeleteEntryInput.Type;

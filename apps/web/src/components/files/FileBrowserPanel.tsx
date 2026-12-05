@@ -307,9 +307,7 @@ export default function FileBrowserPanel({
           toastManager.add({
             type: "error",
             title:
-              kind === "directory"
-                ? gt`Could not download folder`
-                : gt`Could not download file`,
+              kind === "directory" ? gt`Could not download folder` : gt`Could not download file`,
             description: thrownErrorMessage(error, m) ?? gt`Please try again.`,
           });
         })
@@ -429,9 +427,7 @@ export default function FileBrowserPanel({
           toastManager.add({
             type: "error",
             title:
-              target.kind === "directory"
-                ? gt`Could not delete folder`
-                : gt`Could not delete file`,
+              target.kind === "directory" ? gt`Could not delete folder` : gt`Could not delete file`,
             description: thrownErrorMessage(error, m) ?? gt`Please try again.`,
           });
         },
@@ -472,7 +468,11 @@ export default function FileBrowserPanel({
         transferMenuItems.push(
           item.kind === "directory"
             ? { id: "download-zip", label: gt`Download as ZIP`, separatorBefore: true }
-            : { id: "download", label: gt({ context: "verb, saves a file" })`Download`, separatorBefore: true },
+            : {
+                id: "download",
+                label: gt({ context: "verb, saves a file" })`Download`,
+                separatorBefore: true,
+              },
         );
       }
       if (canUploadFiles && uploadProgress === null && item.kind === "directory") {

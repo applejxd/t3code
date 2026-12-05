@@ -819,6 +819,15 @@ describe("PiAdapterV2", () => {
       }).pipe(Effect.scoped, Effect.provide(layerTest)),
   );
 
+  // The manager pins a process-bound runtime's pending work without a cap only with this flag, which
+  // keeps pi-background jobs alive for as long as they run.
+  it.effect("declares that its background work ends with its process", () =>
+    Effect.gen(function* () {
+      const { runtime } = yield* openRuntime(yield* makeFakePi);
+      assert.isTrue(runtime.backgroundTasksEndWithProcess);
+    }).pipe(Effect.scoped, Effect.provide(layerTest)),
+  );
+
   it.effect("pins the session for pi-background jobs from their start result to their exit", () =>
     Effect.gen(function* () {
       const fake = yield* makeFakePi;

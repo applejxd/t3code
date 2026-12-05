@@ -1654,47 +1654,30 @@ function FilePreviewPanelContent({
 
   const [downloadingHeaderAsset, setDownloadingHeaderAsset] = useState(false);
 
-  const canDownloadFromHeader =
-    canReadFiles &&
-    attachment === undefined &&
-    !showsLargeText &&
-    (isFolder || relativePath !== null);
+  // Files are saved by the "Save file" action (or their viewer's own); only folders need a ZIP.
+  const canDownloadFromHeader = canReadFiles && attachment === undefined && isFolder;
 
   const handleDownloadFromHeader = () => {
     if (!canDownloadFromHeader || downloadingHeaderAsset) return;
     setDownloadingHeaderAsset(true);
     void (async () => {
-      if (isFolder) {
-        const folderPath = hostFolderPath ?? breadcrumbPath ?? "";
-        await downloadWorkspaceAsset({
-          environmentId,
-          httpBaseUrl: environmentHttpBaseUrl,
-          resource: {
-            _tag: "workspace-directory-archive",
-            cwd,
-            path: folderPath,
-          },
-          fileName: `${fileNameFromWorkspacePath(folderPath || cwd, projectName)}.zip`,
-        });
-      } else if (relativePath !== null) {
-        await downloadWorkspaceAsset({
-          environmentId,
-          httpBaseUrl: environmentHttpBaseUrl,
-          resource: {
-            _tag: "draft-workspace-file",
-            cwd,
-            path: relativePath,
-            disposition: "attachment",
-          },
-          fileName: fileNameFromWorkspacePath(relativePath, "file"),
-        });
-      }
+      const folderPath = hostFolderPath ?? breadcrumbPath ?? "";
+      await downloadWorkspaceAsset({
+        environmentId,
+        httpBaseUrl: environmentHttpBaseUrl,
+        resource: {
+          _tag: "workspace-directory-archive",
+          cwd,
+          path: folderPath,
+        },
+        fileName: `${fileNameFromWorkspacePath(folderPath || cwd, projectName)}.zip`,
+      });
     })()
       .catch((error: unknown) => {
         toastManager.add(
           stackedThreadToast({
             type: "error",
-            title: isFolder ? gt`Could not download folder` : gt`Could not download file`,
+            title: gt`Could not download folder`,
             description: thrownErrorMessage(error, m) ?? gt`Please try again.`,
           }),
         );
@@ -1836,13 +1819,7 @@ function FilePreviewPanelContent({
           ) : null}
           {canDownloadFromHeader ? (
             <FileSurfaceAction
-              label={
-                downloadingHeaderAsset
-                  ? gt`Preparing file…`
-                  : isFolder
-                    ? gt`Download folder as ZIP`
-                    : gt`Download file`
-              }
+              label={downloadingHeaderAsset ? gt`Preparing file…` : gt`Download folder as ZIP`}
               disabled={downloadingHeaderAsset}
               onPress={handleDownloadFromHeader}
             >

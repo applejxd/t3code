@@ -20,6 +20,11 @@ describe("newerRelease", () => {
     expect(newerRelease("0.0.28", [{ tag_name: "v0.0.29" }])).toBe("0.0.29");
   });
 
+  it("ranks a fork release above the plain release of its base", () => {
+    expect(newerRelease("0.0.29", [{ tag_name: "v0.0.29-fork.1" }])).toBe("0.0.29-fork.1");
+    expect(newerRelease("0.0.29-fork.1", [{ tag_name: "v0.0.29" }])).toBeNull();
+  });
+
   it("is null when the environment already runs the newest release", () => {
     expect(newerRelease("0.0.29", [{ tag_name: "v0.0.29" }])).toBeNull();
   });

@@ -104,74 +104,76 @@ it.layer(NodeServices.layer)("ensurePinnedRuntimeInstalled", (it) => {
     }),
   );
 
-  it.effect("names the HTTP status or network error code of a failed download without its URL", () =>
-    Effect.gen(function* () {
-      const fs = yield* FileSystem.FileSystem;
-      const path = yield* Path.Path;
-      const baseDir = yield* fs.makeTempDirectoryScoped({ prefix: "t3-pinned-error-detail-" });
-      const checksums = yield* validChecksums;
-      const forbidden = yield* ensurePinnedRuntimeInstalled({
-        baseDir,
-        version,
-        fs,
-        path,
-        platform: "linux",
-        arch: "x64",
-        httpClient: HttpClient.make((request) =>
-          Effect.succeed(
-            HttpClientResponse.fromWeb(
-              request,
-              request.url.endsWith("/SHA256SUMS")
-                ? new Response(checksums)
-                : new Response("", { status: 403 }),
+  it.effect(
+    "names the HTTP status or network error code of a failed download without its URL",
+    () =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const baseDir = yield* fs.makeTempDirectoryScoped({ prefix: "t3-pinned-error-detail-" });
+        const checksums = yield* validChecksums;
+        const forbidden = yield* ensurePinnedRuntimeInstalled({
+          baseDir,
+          version,
+          fs,
+          path,
+          platform: "linux",
+          arch: "x64",
+          httpClient: HttpClient.make((request) =>
+            Effect.succeed(
+              HttpClientResponse.fromWeb(
+                request,
+                request.url.endsWith("/SHA256SUMS")
+                  ? new Response(checksums)
+                  : new Response("", { status: 403 }),
+              ),
             ),
           ),
-        ),
-        releaseBaseUrl: "https://updates.example.com/t3code",
-        runner: extractingRunner(fs, path),
-        validate: () => Effect.die("must not validate a missing archive"),
-      }).pipe(Effect.flip);
-      assert.isFalse(isUnpublishedRelease(forbidden));
-      assert.equal(
-        forbidden.message,
-        "Pinned runtime install failed while downloading the t3 release archive (HTTP 403 from updates.example.com).",
-      );
+          releaseBaseUrl: "https://updates.example.com/t3code",
+          runner: extractingRunner(fs, path),
+          validate: () => Effect.die("must not validate a missing archive"),
+        }).pipe(Effect.flip);
+        assert.isFalse(isUnpublishedRelease(forbidden));
+        assert.equal(
+          forbidden.message,
+          "Pinned runtime install failed while downloading the t3 release archive (HTTP 403 from updates.example.com).",
+        );
 
-      const tlsFailure = yield* ensurePinnedRuntimeInstalled({
-        baseDir,
-        version,
-        fs,
-        path,
-        platform: "linux",
-        arch: "x64",
-        httpClient: HttpClient.make((request) =>
-          Effect.fail(
-            new HttpClientError.HttpClientError({
-              reason: new HttpClientError.TransportError({
-                request,
-                cause: new TypeError("fetch failed", {
-                  cause: Object.assign(new Error("tls error"), {
-                    code: "UNABLE_TO_VERIFY_LEAF_SIGNATURE",
+        const tlsFailure = yield* ensurePinnedRuntimeInstalled({
+          baseDir,
+          version,
+          fs,
+          path,
+          platform: "linux",
+          arch: "x64",
+          httpClient: HttpClient.make((request) =>
+            Effect.fail(
+              new HttpClientError.HttpClientError({
+                reason: new HttpClientError.TransportError({
+                  request,
+                  cause: new TypeError("fetch failed", {
+                    cause: Object.assign(new Error("tls error"), {
+                      code: "UNABLE_TO_VERIFY_LEAF_SIGNATURE",
+                    }),
                   }),
                 }),
               }),
-            }),
+            ),
           ),
-        ),
-        releaseBaseUrl: "https://updates.example.com/t3code?token=secret",
-        runner: extractingRunner(fs, path),
-        validate: () => Effect.die("must not validate a failed download"),
-      }).pipe(Effect.flip);
-      assert.equal(tlsFailure._tag, "PinnedRuntimeInstallError");
-      if (tlsFailure._tag === "PinnedRuntimeInstallError") {
-        assert.equal(tlsFailure.errorDetail, "UNABLE_TO_VERIFY_LEAF_SIGNATURE");
-      }
-      assert.equal(
-        tlsFailure.message,
-        "Pinned runtime install failed while downloading the t3 release checksums (UNABLE_TO_VERIFY_LEAF_SIGNATURE from updates.example.com).",
-      );
-      assert.notInclude(tlsFailure.message, "secret");
-    }),
+          releaseBaseUrl: "https://updates.example.com/t3code?token=secret",
+          runner: extractingRunner(fs, path),
+          validate: () => Effect.die("must not validate a failed download"),
+        }).pipe(Effect.flip);
+        assert.equal(tlsFailure._tag, "PinnedRuntimeInstallError");
+        if (tlsFailure._tag === "PinnedRuntimeInstallError") {
+          assert.equal(tlsFailure.errorDetail, "UNABLE_TO_VERIFY_LEAF_SIGNATURE");
+        }
+        assert.equal(
+          tlsFailure.message,
+          "Pinned runtime install failed while downloading the t3 release checksums (UNABLE_TO_VERIFY_LEAF_SIGNATURE from updates.example.com).",
+        );
+        assert.notInclude(tlsFailure.message, "secret");
+      }),
   );
 
   it.effect.each([
