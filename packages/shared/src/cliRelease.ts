@@ -169,7 +169,7 @@ export function cliReleaseIndexPageUrl(page: number): string {
 /**
  * Stable takes the newest fork release (highest base, then number) and only without one the
  * first plain release, as scripts/install.sh does. Other channels take the first match.
- * Draft assets are not downloadable.
+ * Draft assets are not publicly downloadable; include them only when authenticated.
  */
 export function newestCliReleaseVersion(
   releases: ReadonlyArray<{
@@ -177,10 +177,11 @@ export function newestCliReleaseVersion(
     readonly draft?: boolean | undefined;
   }>,
   channel: CliReleaseChannel,
+  options?: { readonly includeDrafts?: boolean },
 ): string | undefined {
   const versions: string[] = [];
   for (const release of releases) {
-    if (release.draft) continue;
+    if (release.draft && options?.includeDrafts !== true) continue;
     const version = /^v(\d+\.\d+\.\d+(?:-[0-9A-Za-z.-]+)?)$/.exec(release.tag_name)?.[1];
     if (version !== undefined) versions.push(version);
   }

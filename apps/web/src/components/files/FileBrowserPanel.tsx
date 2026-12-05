@@ -18,7 +18,7 @@ import { settlePromise, squashAtomCommandFailure } from "@t3tools/client-runtime
 import { serializeComposerFileLink } from "@t3tools/shared/composerTrigger";
 import * as AsyncResult from "effect/reactivity/AsyncResult";
 import * as Cause from "effect/Cause";
-import { T, useGT, useMessages, Var } from "gt-react";
+import { part, plural, T, useGT, useMessages, Var } from "gt-react";
 import { ChevronsDownUpIcon, ChevronsUpDownIcon, UploadIcon } from "lucide-react";
 import { type DragEvent, type Ref, useEffect, useEffectEvent, useRef, useState } from "react";
 
@@ -54,6 +54,7 @@ import {
 
 import { downloadWorkspaceAsset, fileNameFromWorkspacePath } from "./downloadWorkspaceFile";
 import { joinHostPath } from "./filePath";
+import { isMarkdownPreviewFile } from "./filePreviewMode";
 import { createFileTreeDragMentionController } from "./fileTreeDragMention";
 import {
   extractUploadFilesFromDataTransfer,
@@ -85,6 +86,7 @@ interface FileBrowserPanelProps {
   selectedPath: string | null;
   selectedPathRevealId: number;
   onOpenFile: (relativePath: string) => void;
+  onOpenFilePreview?: (relativePath: string) => void;
   /** Host-folder entries use absolute paths. Avoid full traversal: disable expand-all and search only
    * loaded folders. */
   hostFolder?: boolean;
@@ -107,11 +109,11 @@ function RefreshFilesButton(props: { isPending: boolean; onRefresh: () => void }
           type="button"
           variant="ghost"
           size="icon-xs"
-          aria-label={gt("Refresh workspace files")}
+          aria-label={gt`Refresh workspace files`}
           onClick={props.onRefresh}
         />
       }
-      label={props.isPending ? gt("Refreshing…") : gt("Refresh files")}
+      label={props.isPending ? gt`Refreshing…` : gt`Refresh files`}
     >
       <RefreshIcon refreshing={props.isPending} />
     </SharedTooltipTrigger>
@@ -141,7 +143,7 @@ function FileSearchField({
         size="sm"
         value={props.value}
         aria-label={props.ariaLabel}
-        placeholder={gt("Search files")}
+        placeholder={gt`Search files`}
         data-workspace-focus-default
         spellCheck={false}
         onChange={(event) => props.onValueChange(event.target.value)}
@@ -202,6 +204,7 @@ export default function FileBrowserPanel({
   selectedPath,
   selectedPathRevealId,
   onOpenFile,
+  onOpenFilePreview,
   onRefreshSelectedFile,
   onDeletedPath,
   workspaceMutationId,
@@ -304,10 +307,8 @@ export default function FileBrowserPanel({
           toastManager.add({
             type: "error",
             title:
-              kind === "directory"
-                ? gt("Could not download folder")
-                : gt("Could not download file"),
-            description: thrownErrorMessage(error, m) ?? gt("Please try again."),
+              kind === "directory" ? gt`Could not download folder` : gt`Could not download file`,
+            description: thrownErrorMessage(error, m) ?? gt`Please try again.`,
           });
         })
         .finally(() => {
@@ -348,10 +349,7 @@ export default function FileBrowserPanel({
           if (summary.failed.length === 0) {
             toastManager.add({
               type: "success",
-              title: gt(
-                "{count, plural, one {Uploaded {count} file} other {Uploaded {count} files}}",
-                { count: summary.uploaded.length },
-              ),
+              title: gt`${plural({ count: summary.uploaded.length }, { one: part`Uploaded ${{ count: summary.uploaded.length }} file`, other: part`Uploaded ${{ count: summary.uploaded.length }} files` })}`,
               description: targetDirectory.length > 0 ? targetDirectory : projectName,
             });
             return;
@@ -361,21 +359,18 @@ export default function FileBrowserPanel({
             type: "error",
             title:
               summary.uploaded.length > 0
-                ? gt(
-                    "{uploaded, plural, one {Uploaded {uploaded} file; {failed} failed} other {Uploaded {uploaded} files; {failed} failed}}",
-                    { uploaded: summary.uploaded.length, failed: summary.failed.length },
-                  )
-                : gt("Upload failed"),
+                ? gt`${plural({ uploaded: summary.uploaded.length }, { one: part`Uploaded ${{ uploaded: summary.uploaded.length }} file; ${{ failed: summary.failed.length }} failed`, other: part`Uploaded ${{ uploaded: summary.uploaded.length }} files; ${{ failed: summary.failed.length }} failed` })}`
+                : gt`Upload failed`,
             description:
               (firstFailure ? thrownErrorMessage(firstFailure.error, m) : null) ??
-              gt("Please try again."),
+              gt`Please try again.`,
           });
         })
         .catch((error: unknown) => {
           toastManager.add({
             type: "error",
-            title: gt("Upload failed"),
-            description: thrownErrorMessage(error, m) ?? gt("Please try again."),
+            title: gt`Upload failed`,
+            description: thrownErrorMessage(error, m) ?? gt`Please try again.`,
           });
         })
         .finally(() => {
@@ -413,9 +408,9 @@ export default function FileBrowserPanel({
               type: "error",
               title:
                 target.kind === "directory"
-                  ? gt("Could not delete folder")
-                  : gt("Could not delete file"),
-              description: thrownErrorMessage(error, m) ?? gt("Please try again."),
+                  ? gt`Could not delete folder`
+                  : gt`Could not delete file`,
+              description: thrownErrorMessage(error, m) ?? gt`Please try again.`,
             });
             return;
           }
@@ -424,7 +419,7 @@ export default function FileBrowserPanel({
           onDeletedPath?.(target.relativePath, target.kind);
           toastManager.add({
             type: "success",
-            title: target.kind === "directory" ? gt("Deleted folder") : gt("Deleted file"),
+            title: target.kind === "directory" ? gt`Deleted folder` : gt`Deleted file`,
             description: target.relativePath,
           });
         },
@@ -432,10 +427,8 @@ export default function FileBrowserPanel({
           toastManager.add({
             type: "error",
             title:
-              target.kind === "directory"
-                ? gt("Could not delete folder")
-                : gt("Could not delete file"),
-            description: thrownErrorMessage(error, m) ?? gt("Please try again."),
+              target.kind === "directory" ? gt`Could not delete folder` : gt`Could not delete file`,
+            description: thrownErrorMessage(error, m) ?? gt`Please try again.`,
           });
         },
       )
@@ -466,25 +459,33 @@ export default function FileBrowserPanel({
         isDirectory: item.kind === "directory",
       };
       const fileMenuItems = fileContextMenu.buildItems(fileTarget);
+      const canOpenPreview =
+        onOpenFilePreview !== undefined &&
+        entryKindsRef.current.get(relativePath) === "file" &&
+        isMarkdownPreviewFile(relativePath);
       const transferMenuItems: ContextMenuItem<string>[] = [];
       if (canReadFiles) {
         transferMenuItems.push(
           item.kind === "directory"
-            ? { id: "download-zip", label: gt("Download as ZIP"), separatorBefore: true }
-            : { id: "download", label: gt("Download"), separatorBefore: true },
+            ? { id: "download-zip", label: gt`Download as ZIP`, separatorBefore: true }
+            : {
+                id: "download",
+                label: gt({ context: "verb, saves a file" })`Download`,
+                separatorBefore: true,
+              },
         );
       }
       if (canUploadFiles && uploadProgress === null && item.kind === "directory") {
         transferMenuItems.push({
           id: "upload-here",
-          label: gt("Upload files here…"),
+          label: gt`Upload files here…`,
           ...(transferMenuItems.length === 0 ? { separatorBefore: true } : {}),
         });
       }
       if (canUploadFiles && uploadProgress === null) {
         transferMenuItems.push({
           id: "delete",
-          label: gt("Delete"),
+          label: gt`Delete`,
           destructive: true,
           separatorBefore: true,
         });
@@ -494,10 +495,11 @@ export default function FileBrowserPanel({
       void settlePromise(async () => {
         const clicked = await api.contextMenu.show(
           [
+            ...(canOpenPreview ? [{ id: "open-preview", label: gt`Open preview` }] : []),
             ...fileMenuItems,
-            { id: "copy-path", label: gt("Copy path") },
-            { id: "copy-mention", label: gt("Copy mention") },
-            { id: "add-to-chat", label: gt("Add to chat") },
+            { id: "copy-path", label: gt`Copy path` },
+            { id: "copy-mention", label: gt`Copy mention` },
+            { id: "add-to-chat", label: gt`Add to chat` },
             ...transferMenuItems,
           ],
           position,
@@ -509,6 +511,10 @@ export default function FileBrowserPanel({
           fileMenuItems.some((entry) => entry.id === clicked) || clicked.startsWith("editor:");
         if (isFileMenuAction) {
           await fileContextMenu.activate(clicked as FileContextMenuAction, fileTarget);
+          return;
+        }
+        if (clicked === "open-preview") {
+          onOpenFilePreview?.(panelPath(relativePath));
           return;
         }
         if (clicked === "download") {
@@ -538,8 +544,8 @@ export default function FileBrowserPanel({
           } catch (error) {
             toastManager.add({
               type: "error",
-              title: copyingPath ? gt("Failed to copy path") : gt("Failed to copy mention"),
-              description: thrownErrorMessage(error, m) ?? gt("An error occurred."),
+              title: copyingPath ? gt`Failed to copy path` : gt`Failed to copy mention`,
+              description: thrownErrorMessage(error, m) ?? gt`An error occurred.`,
             });
           }
           return;
@@ -549,8 +555,8 @@ export default function FileBrowserPanel({
           if (!composer) {
             toastManager.add({
               type: "error",
-              title: gt("Unable to add to chat"),
-              description: gt("Open a chat for this project and try again."),
+              title: gt`Unable to add to chat`,
+              description: gt`Open a chat for this project and try again.`,
             });
             return;
           }
@@ -558,8 +564,8 @@ export default function FileBrowserPanel({
           if (!inserted) {
             toastManager.add({
               type: "error",
-              title: gt("Unable to add to chat"),
-              description: gt("The chat isn't ready to accept input right now."),
+              title: gt`Unable to add to chat`,
+              description: gt`The chat isn't ready to accept input right now.`,
             });
           }
         }
@@ -609,7 +615,7 @@ export default function FileBrowserPanel({
       // Pierre calls this for the rows it renders, which is the only sign of what is on screen.
       revalidateDirectory(open ? path : path.slice(0, Math.max(0, path.lastIndexOf("/"))));
       return open && loadingDirectoriesRef.current.has(path)
-        ? { icon: "t3-tree-icon-loading", title: gt("Loading…") }
+        ? { icon: "t3-tree-icon-loading", title: gt`Loading…` }
         : null;
     },
     search: false,
@@ -933,11 +939,12 @@ export default function FileBrowserPanel({
           .catch((error: unknown) => {
             toastManager.add({
               type: "error",
-              title: gt("Upload failed"),
-              description: thrownErrorMessage(error, m) ?? gt("Please try again."),
+              title: gt`Upload failed`,
+              description: thrownErrorMessage(error, m) ?? gt`Please try again.`,
             });
           });
       }}
+      data-panel-find-responder={answersPanelFind ? "" : undefined}
       // Capture runs before the tree's shadow-internal row handler opens the menu.
       onContextMenuCapture={(event) => {
         contextMenuPointerRef.current = {
@@ -989,7 +996,7 @@ export default function FileBrowserPanel({
         <FileSearchField
           ref={searchInputRef}
           name="project-files-search"
-          ariaLabel={gt("Search {projectName} files", { projectName })}
+          ariaLabel={gt`Search ${{ projectName }} files`}
           value={search.value}
           onValueChange={handleSearchValueChange}
           onClose={closeSearch}
@@ -1001,12 +1008,12 @@ export default function FileBrowserPanel({
                 type="button"
                 size="icon-xs"
                 variant="ghost"
-                aria-label={gt("Upload files")}
+                aria-label={gt`Upload files`}
                 disabled={uploadProgress !== null}
                 onClick={() => openUploadPicker("")}
               />
             }
-            label={gt("Upload files")}
+            label={gt`Upload files`}
           >
             <UploadIcon className="size-3.5" />
           </SharedTooltipTrigger>
@@ -1020,16 +1027,16 @@ export default function FileBrowserPanel({
                 variant="ghost"
                 aria-label={
                   expandAll || allDirectoriesExpanded
-                    ? gt("Collapse all folders")
-                    : gt("Expand all folders")
+                    ? gt`Collapse all folders`
+                    : gt`Expand all folders`
                 }
                 onClick={toggleAllDirectories}
               />
             }
             label={
               expandAll || allDirectoriesExpanded
-                ? gt("Collapse all folders")
-                : gt("Expand all folders")
+                ? gt`Collapse all folders`
+                : gt`Expand all folders`
             }
           >
             {allDirectoriesExpanded ? (
@@ -1046,8 +1053,8 @@ export default function FileBrowserPanel({
           className="border-b border-primary/30 bg-primary/10 px-3 py-1.5 text-2xs font-medium text-foreground"
         >
           {dropTargetDirectory.length > 0
-            ? gt("Drop to upload to {directory}", { directory: dropTargetDirectory })
-            : gt("Drop to upload to {projectName}", { projectName })}
+            ? gt`Drop to upload to ${{ directory: dropTargetDirectory }}`
+            : gt`Drop to upload to ${{ projectName }}`}
         </div>
       ) : null}
       {uploadProgress !== null ? (
@@ -1055,11 +1062,7 @@ export default function FileBrowserPanel({
           role="status"
           className="truncate border-b border-border/60 bg-muted/40 px-3 py-1 text-2xs text-muted-foreground"
         >
-          {gt("Uploading {completed}/{total}: {fileName}", {
-            completed: uploadProgress.completed,
-            total: uploadProgress.total,
-            fileName: uploadProgress.currentName,
-          })}
+          {gt`Uploading ${{ completed: uploadProgress.completed }}/${{ total: uploadProgress.total }}: ${{ fileName: uploadProgress.currentName }}`}
         </div>
       ) : null}
       {downloadingLabel !== null ? (
@@ -1067,7 +1070,7 @@ export default function FileBrowserPanel({
           role="status"
           className="truncate border-b border-border/60 bg-muted/40 px-3 py-1 text-2xs text-muted-foreground"
         >
-          {gt("Downloading {fileName}…", { fileName: downloadingLabel })}
+          {gt`Downloading ${{ fileName: downloadingLabel }}…`}
         </div>
       ) : null}
       {error || pathSearch.error ? (
@@ -1076,7 +1079,7 @@ export default function FileBrowserPanel({
           onClick={handleRefresh}
           className="p-4 text-left text-xs leading-relaxed text-destructive"
         >
-          {gt("{error} Click to retry.", { error: error ?? pathSearch.error })}
+          {gt`${{ error: error ?? pathSearch.error }} Click to retry.`}
         </button>
       ) : null}
       {query.trim() && pathSearch.truncated && !pathSearch.isPending ? (
@@ -1105,7 +1108,7 @@ export default function FileBrowserPanel({
       ) : (
         <FileTree
           model={model}
-          aria-label={gt("{projectName} files", { projectName })}
+          aria-label={gt`${{ projectName }} files`}
           className="min-h-0 flex-1 overflow-hidden"
           onClickCapture={(event) => {
             if (

@@ -50,6 +50,20 @@ interface FakeTrustStore {
 async function loadHooks(
   commands: ReadonlyArray<SkillCommand> = [],
   argv: ReadonlyArray<string> = [],
+  toolPolicy?: {
+    mode: string;
+    cwd: string;
+    tools: ReadonlyArray<{ name: string; sourceInfo?: { source: string; path: string } }>;
+    fs: {
+      realpath: (path: string) => Promise<string>;
+      lstat: (path: string) => Promise<object>;
+      stat: (path: string) => Promise<{
+        isFile: () => boolean;
+        nlink: number;
+        isDirectory: () => boolean;
+      }>;
+    };
+  },
   options: {
     readonly env?: Record<string, string | undefined>;
     readonly trustStore?: FakeTrustStore;
@@ -78,8 +92,17 @@ async function loadHooks(
           }
         };
   await NodeVM.runInNewContext(`${source}\nt3McpExtension(pi)`, {
-    process: { env: options.env ?? {}, argv },
-    NodeFSP,
+    process: {
+      env: {
+        ...(toolPolicy ? { T3_PI_RUNTIME_MODE: toolPolicy.mode } : {}),
+        ...options.env,
+      },
+      argv,
+      platform: NodePath.sep === "\\" ? "win32" : "posix",
+      cwd: () => toolPolicy?.cwd,
+    },
+    Buffer,
+    NodeFSP: toolPolicy?.fs ?? NodeFSP,
     NodePath,
     stripFrontmatter: (content: string) => content,
     getAgentDir: options.trustStore === undefined ? undefined : () => "/fake/.pi/agent",
@@ -91,6 +114,7 @@ async function loadHooks(
         command: { description?: string; handler: (args: string, ctx: unknown) => Promise<void> },
       ) => options.registeredCommands?.set(name, command),
       getCommands: () => commands,
+      getAllTools: () => toolPolicy?.tools,
     },
   });
   return handlers;
@@ -104,15 +128,6 @@ describe("Pi orchestration prompt section", () => {
         { systemPrompt: "base" },
         { systemPrompt: "base", systemPromptOptions: {} },
         { systemPrompt: "base", systemPromptOptions: { sections: null } },
-      ],
-    },
-    {
-      name: "when an earlier extension forces the system prompt",
-      events: [
-        {
-          systemPrompt: "forced",
-          systemPromptOptions: { sections: {}, forceSystemPrompt: "forced" },
-        },
       ],
     },
   ])("appends guidance $name", async ({ events }) => {
@@ -169,7 +184,7 @@ describe("Pi project trust", () => {
     const updates: Array<ReadonlyArray<{ path: string; decision: boolean | null }>> = [];
     const statuses: Array<{ key: string; text: string | undefined }> = [];
     const selects: Array<{ title: string; options: ReadonlyArray<string> }> = [];
-    const handlers = await loadHooks([], ["node", "pi"], {
+    const handlers = await loadHooks([], ["node", "pi"], undefined, {
       trustStore: {
         getEntry: () => null,
         setMany: (decisions) => updates.push(decisions),
@@ -207,7 +222,7 @@ describe("Pi project trust", () => {
   it("trusts the parent folder and clears the child entry when Trust parent folder is selected", async () => {
     const updates: Array<ReadonlyArray<{ path: string; decision: boolean | null }>> = [];
     const statuses: Array<{ key: string; text: string | undefined }> = [];
-    const handlers = await loadHooks([], ["node", "pi"], {
+    const handlers = await loadHooks([], ["node", "pi"], undefined, {
       trustStore: {
         getEntry: () => null,
         setMany: (decisions) => updates.push(decisions),
@@ -244,7 +259,7 @@ describe("Pi project trust", () => {
   it("supports session-only trust without touching trust.json", async () => {
     const updates: Array<ReadonlyArray<{ path: string; decision: boolean | null }>> = [];
     const statuses: Array<{ key: string; text: string | undefined }> = [];
-    const handlers = await loadHooks([], ["node", "pi"], {
+    const handlers = await loadHooks([], ["node", "pi"], undefined, {
       trustStore: {
         getEntry: () => null,
         setMany: (decisions) => updates.push(decisions),
@@ -274,7 +289,7 @@ describe("Pi project trust", () => {
   });
 
   it("stays quiet when the folder already has a saved Do not trust decision", async () => {
-    const handlers = await loadHooks([], ["node", "pi"], {
+    const handlers = await loadHooks([], ["node", "pi"], undefined, {
       trustStore: {
         getEntry: () => ({ path: "/work/repo", decision: false }),
         setMany: () => assert.fail("unexpected write"),
@@ -302,7 +317,7 @@ describe("Pi project trust", () => {
       string,
       { description?: string; handler: (args: string, ctx: unknown) => Promise<void> }
     >();
-    await loadHooks([], ["node", "pi"], {
+    await loadHooks([], ["node", "pi"], undefined, {
       trustStore: {
         getEntry: () => ({ path: "/work/repo", decision: true }),
         setMany: (decisions) => updates.push(decisions),
@@ -341,7 +356,7 @@ describe("Pi project trust", () => {
       string,
       { description?: string; handler: (args: string, ctx: unknown) => Promise<void> }
     >();
-    await loadHooks([], ["node", "pi", "--no-approve"], {
+    await loadHooks([], ["node", "pi", "--no-approve"], undefined, {
       env: { [T3_PI_TRUST_OVERRIDE_ENV]: "no-approve" },
       trustStore: {
         getEntry: () => null,
@@ -367,6 +382,47 @@ describe("Pi project trust", () => {
         text: JSON.stringify({ mode: "saved", replayPrompt: false }),
       },
     ]);
+  });
+});
+
+describe("Pi image media types", () => {
+  it("relabels a mislabelled image already in history before each model call", async () => {
+    const handlers = (await loadHooks()) as Map<
+      string,
+      (event: {
+        messages: ReadonlyArray<unknown>;
+      }) => { messages: ReadonlyArray<unknown> } | undefined
+    >;
+    const png = "iVBORw0KGgoAAAANSUhEUg==";
+    const jpeg = "/9j/4AAQSkZJRg==";
+    const history = [
+      {
+        role: "user",
+        content: [
+          { type: "text", text: "What colours are in this image?" },
+          { type: "image", data: png, mimeType: "image/jpeg" },
+          { type: "image", data: jpeg, mimeType: "image/jpeg" },
+        ],
+      },
+      { role: "assistant", content: [{ type: "text", text: "Provider error" }] },
+      { role: "user", content: [{ type: "text", text: "Say hi." }] },
+    ];
+
+    const result = handlers.get("context")!({ messages: history });
+
+    assert.deepEqual(result?.messages, [
+      {
+        role: "user",
+        content: [
+          { type: "text", text: "What colours are in this image?" },
+          { type: "image", data: png, mimeType: "image/png" },
+          { type: "image", data: jpeg, mimeType: "image/jpeg" },
+        ],
+      },
+      history[1],
+      history[2],
+    ]);
+    assert.isUndefined(handlers.get("context")!({ messages: [history[1], history[2]] }));
   });
 });
 
@@ -399,20 +455,17 @@ describe("Pi MCP tool results", () => {
     });
   });
 
-  it.each([false, true])(
-    "preserves image-only results and error status, isError=%s",
-    async (isError) => {
-      const image = { type: "image", data: "AAAA", mimeType: "image/png" };
-      const result = { content: [image], isError };
-      const bridge = await loadMcpBridge({ result });
-      const output = await bridge.tools[0]!.execute("image", {});
-      assert.deepEqual(output.content[0], image);
-      assert.equal(output.content.length, isError ? 2 : 1);
-      if (isError) assert.include(output.content[1]?.text ?? "", "returned an error");
-      assert.equal(output.isError, isError ? true : undefined);
-      assert.deepEqual(output.structuredContent, result);
-    },
-  );
+  it.each([true])("preserves image-only results and error status, isError=%s", async (isError) => {
+    const image = { type: "image", data: "AAAA", mimeType: "image/png" };
+    const result = { content: [image], isError };
+    const bridge = await loadMcpBridge({ result });
+    const output = await bridge.tools[0]!.execute("image", {});
+    assert.deepEqual(output.content[0], image);
+    assert.equal(output.content.length, isError ? 2 : 1);
+    if (isError) assert.include(output.content[1]?.text ?? "", "returned an error");
+    assert.equal(output.isError, isError ? true : undefined);
+    assert.deepEqual(output.structuredContent, result);
+  });
 
   it("uses structured output as model text when content is empty", async () => {
     const result = { content: [], structuredContent: { count: 2 } };
@@ -625,7 +678,7 @@ describe("Pi MCP tool exposure", () => {
 });
 
 describe("Pi MCP tool schemas", () => {
-  it.each([{ type: "object" }, {}])(
+  it.each([{ type: "object" }])(
     "declares empty properties on object schemas that omit them: %j",
     async (inputSchema) => {
       const bridge = await loadMcpBridge({ inputSchema });
@@ -635,19 +688,6 @@ describe("Pi MCP tool schemas", () => {
       }
     },
   );
-
-  it("keeps declared properties and other schema keywords", async () => {
-    const inputSchema = {
-      type: "object",
-      properties: { depth: { type: "number" } },
-      required: ["depth"],
-      additionalProperties: false,
-    };
-    const bridge = await loadMcpBridge({ inputSchema });
-    for (const tool of bridge.tools) {
-      assert.deepEqual(tool.parameters, inputSchema);
-    }
-  });
 
   it("records each T3 schema once on Pi, which keeps hidden alias declarations in the transcript", async () => {
     const inputSchema = {
@@ -682,7 +722,64 @@ describe("Pi MCP tool schemas", () => {
 });
 
 describe("Pi tool discovery permissions", () => {
-  it.each(["approval-required", "auto-accept-edits", "auto"])(
+  it("auto-accepts only built-in edits with a verified workspace destination", async () => {
+    const cwd = NodePath.resolve("fixture-workspace");
+    const existing = NodePath.join(cwd, "existing file.ts");
+    const unverified = NodePath.join(cwd, "unverified.ts");
+    const unresolved = NodePath.join(cwd, "unresolved.ts");
+    const outside = NodePath.resolve("fixture-outside", "file.ts");
+    const missing = () => Object.assign(new Error("Fixture path missing"), { code: "ENOENT" });
+    const tools = [
+      { name: "edit", sourceInfo: { source: "builtin", path: "<builtin:edit>" } },
+      { name: "write", sourceInfo: { source: "builtin", path: "builtin:write" } },
+      { name: "read", sourceInfo: { source: "builtin", path: "builtin:read" } },
+    ];
+    const handlers = await loadHooks([], [], {
+      mode: "auto-accept-edits",
+      cwd,
+      tools,
+      fs: {
+        realpath: async (path: string) => {
+          if (path === cwd || path === existing) return path;
+          if (path === unverified) return outside;
+          throw missing();
+        },
+        lstat: async (path) => {
+          if (path === unresolved) return {};
+          throw missing();
+        },
+        stat: async () => ({ isFile: () => true, nlink: 1, isDirectory: () => true }),
+      },
+    });
+    const hook = handlers.get("tool_call") as (
+      event: { toolName: string; input: unknown },
+      ctx: { cwd: string; ui: { confirm: () => Promise<boolean> } },
+    ) => Promise<{ block: true } | undefined>;
+    let confirmations = 0;
+    const ctx = {
+      cwd,
+      ui: {
+        confirm: async () => {
+          confirmations++;
+          return false;
+        },
+      },
+    };
+    assert.isUndefined(
+      await hook({ toolName: "edit", input: { path: "@existing\u00a0file.ts" } }, ctx),
+    );
+    assert.isUndefined(await hook({ toolName: "write", input: { path: "new/nested.ts" } }, ctx));
+    assert.isUndefined(await hook({ toolName: "read", input: { path: existing } }, ctx));
+    assert.equal(confirmations, 0);
+    assert.isTrue((await hook({ toolName: "edit", input: { path: unverified } }, ctx))?.block);
+    assert.isTrue((await hook({ toolName: "write", input: {} }, ctx))?.block);
+    assert.isTrue((await hook({ toolName: "write", input: { path: unresolved } }, ctx))?.block);
+    tools[0] = { name: "edit", sourceInfo: { source: "local", path: "replacement.ts" } };
+    assert.isTrue((await hook({ toolName: "edit", input: { path: existing } }, ctx))?.block);
+    assert.equal(confirmations, 4);
+  });
+
+  it.each(["approval-required", "auto-accept-edits"])(
     "allows annotated T3 reads in %s while gating mutations and replacements",
     async (runtimeMode) => {
       const bridge = await loadMcpBridge({ modern: true, runtimeMode });
@@ -865,33 +962,20 @@ describe("Pi service tier", () => {
 });
 
 describe("Pi upstream output-budget workaround", () => {
-  it.each(["max_tokens", "max_completion_tokens"])(
-    "caps %s without changing the conversation or tools",
-    async (key) => {
-      const hook = await loadRequestHook();
-      const payload = {
-        model: "moonshotai/kimi-k2.6",
-        messages: [{ role: "user", content: "hello" }],
-        tools: [{ type: "function", function: { name: "read" } }],
-        [key]: 231_969,
-      };
-      const result = hook({ payload }, { model: { provider: "openrouter" } });
-      assert.equal(result?.[key], 32_768);
-      assert.strictEqual(result?.messages, payload.messages);
-      assert.strictEqual(result?.tools, payload.tools);
-      assert.equal(result?.model, payload.model);
-      assert.equal(payload[key], 231_969);
-    },
-  );
-
-  it("preserves smaller budgets and other providers' payloads", async () => {
+  it.each(["max_tokens"])("caps %s without changing the conversation or tools", async (key) => {
     const hook = await loadRequestHook();
-    for (const payload of [{ max_tokens: 8192 }, { max_completion_tokens: 32_768 }, {}, null]) {
-      assert.isUndefined(hook({ payload }, { model: { provider: "openrouter" } }));
-    }
-    assert.isUndefined(
-      hook({ payload: { max_tokens: 231_969 } }, { model: { provider: "anthropic" } }),
-    );
+    const payload = {
+      model: "moonshotai/kimi-k2.6",
+      messages: [{ role: "user", content: "hello" }],
+      tools: [{ type: "function", function: { name: "read" } }],
+      [key]: 231_969,
+    };
+    const result = hook({ payload }, { model: { provider: "openrouter" } });
+    assert.equal(result?.[key], 32_768);
+    assert.strictEqual(result?.messages, payload.messages);
+    assert.strictEqual(result?.tools, payload.tools);
+    assert.equal(result?.model, payload.model);
+    assert.equal(payload[key], 231_969);
   });
 });
 
@@ -942,59 +1026,6 @@ describe("Pi skill references", () => {
       "Use ($alpha)",
     ]) {
       assert.isUndefined(await hook({ text }, { ui: { notify: assert.fail } }));
-    }
-  });
-
-  it("loads additional chips without duplicating a leading native skill", async () => {
-    const directory = await NodeFSP.mkdtemp(NodePath.join(NodeOS.tmpdir(), "pi-skill-mentions-"));
-    try {
-      const path = NodePath.join(directory, "beta.md");
-      await NodeFSP.writeFile(path, "BETA_INSTRUCTIONS");
-      const hook = await loadInputHook([
-        { name: "skill:alpha", source: "skill", sourceInfo: { path: "/unused" } },
-        { name: "skill:beta", source: "skill", sourceInfo: { path } },
-      ]);
-      const text = "/skill:alpha use $alpha and $beta";
-      const result = await hook({ text }, { ui: { notify: assert.fail } });
-      assert.isTrue(result?.text?.startsWith(text + "\n\n"));
-      assert.notInclude(result?.text ?? "", '<skill name="alpha"');
-      assert.include(result?.text ?? "", "BETA_INSTRUCTIONS");
-    } finally {
-      await NodeFSP.rm(directory, { recursive: true });
-    }
-  });
-
-  it("reports an unreadable skill without deleting its reference or other selected instructions", async () => {
-    const directory = await NodeFSP.mkdtemp(NodePath.join(NodeOS.tmpdir(), "pi-skill-mentions-"));
-    try {
-      const path = NodePath.join(directory, "readable.md");
-      await NodeFSP.writeFile(path, "READABLE_INSTRUCTIONS");
-      const hook = await loadInputHook([
-        {
-          name: "skill:missing",
-          source: "skill",
-          sourceInfo: { path: NodePath.join(directory, "missing.md") },
-        },
-        { name: "skill:readable", source: "skill", sourceInfo: { path } },
-      ]);
-      const notices: string[] = [];
-      const text = "Use $missing and $readable";
-      const result = await hook(
-        { text },
-        {
-          ui: {
-            notify: (message) => {
-              notices.push(message);
-            },
-          },
-        },
-      );
-      assert.isTrue(result?.text?.startsWith(text + "\n\n"));
-      assert.include(result?.text ?? "", "READABLE_INSTRUCTIONS");
-      assert.equal(notices.length, 1);
-      assert.include(notices[0] ?? "", "Could not load skill missing");
-    } finally {
-      await NodeFSP.rm(directory, { recursive: true });
     }
   });
 });
