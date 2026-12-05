@@ -967,4 +967,114 @@ it.layer(layerTest, { excludeTestServices: true })("WorkspaceFileSystemLive", (i
       }),
     );
   });
+
+  describe("deleteEntry", () => {
+    it.effect("deletes files and recursive directories inside a known workspace", () =>
+      Effect.gen(function* () {
+        const workspaceFileSystem = yield* WorkspaceFileSystem.WorkspaceFileSystem;
+        const fileSystem = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const cwd = yield* makeTempDir;
+        yield* writeTextFile(cwd, "report.html", "<h1>Hi</h1>");
+        yield* writeTextFile(cwd, "dist/nested/app.js", "console.log(1)");
+
+        const removedFile = yield* workspaceFileSystem.deleteEntry({
+          cwd,
+          relativePath: "report.html",
+        });
+        expect(removedFile).toEqual({ relativePath: "report.html" });
+        expect(yield* fileSystem.exists(path.join(cwd, "report.html"))).toBe(false);
+
+        const nonRecursiveDir = yield* workspaceFileSystem
+          .deleteEntry({ cwd, relativePath: "dist" })
+          .pipe(Effect.flip);
+        expect(nonRecursiveDir).toBeInstanceOf(WorkspaceFileSystem.WorkspacePathNotFileError);
+        expect(yield* fileSystem.exists(path.join(cwd, "dist/nested/app.js"))).toBe(true);
+
+        const removedDir = yield* workspaceFileSystem.deleteEntry({
+          cwd,
+          relativePath: "dist",
+          recursive: true,
+        });
+        expect(removedDir).toEqual({ relativePath: "dist" });
+        expect(yield* fileSystem.exists(path.join(cwd, "dist"))).toBe(false);
+      }),
+    );
+
+    it.effect("unlinks symlinks without deleting their targets and blocks unsafe paths", () =>
+      Effect.gen(function* () {
+        const workspaceFileSystem = yield* WorkspaceFileSystem.WorkspaceFileSystem;
+        const fileSystem = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const cwd = yield* makeTempDir;
+        const outside = yield* makeTempDir;
+        const unknownWorkspace = yield* fileSystem.makeTempDirectoryScoped({
+          prefix: UNKNOWN_WORKSPACE_PREFIX,
+        });
+        yield* writeTextFile(outside, "keep.txt", "safe");
+        yield* writeTextFile(cwd, ".git/config", "[core]\n");
+        yield* writeTextFile(unknownWorkspace, "a.txt", "x");
+
+        if (symlinksSupported) {
+          yield* fileSystem.symlink(path.join(outside, "keep.txt"), path.join(cwd, "link.txt"));
+          yield* workspaceFileSystem.deleteEntry({ cwd, relativePath: "link.txt" });
+          expect(yield* fileSystem.exists(path.join(cwd, "link.txt"))).toBe(false);
+          expect(yield* fileSystem.readFileString(path.join(outside, "keep.txt"))).toBe("safe");
+
+          yield* fileSystem.symlink(outside, path.join(cwd, "escape-dir"));
+          const viaSymlinkParent = yield* workspaceFileSystem
+            .deleteEntry({ cwd, relativePath: "escape-dir/keep.txt" })
+            .pipe(Effect.flip);
+          expect(viaSymlinkParent).toBeInstanceOf(WorkspaceFileSystem.WorkspaceFilePathEscapeError);
+          expect(yield* fileSystem.readFileString(path.join(outside, "keep.txt"))).toBe("safe");
+        }
+
+        const rootDelete = yield* workspaceFileSystem
+          .deleteEntry({ cwd, relativePath: "." })
+          .pipe(Effect.flip);
+        expect(rootDelete).toBeInstanceOf(WorkspacePaths.WorkspacePathOutsideRootError);
+
+        const traversal = yield* workspaceFileSystem
+          .deleteEntry({ cwd, relativePath: "../outside.txt" })
+          .pipe(Effect.flip);
+        expect(traversal).toBeInstanceOf(WorkspacePaths.WorkspacePathOutsideRootError);
+
+        const gitDir = yield* workspaceFileSystem
+          .deleteEntry({ cwd, relativePath: ".git", recursive: true })
+          .pipe(Effect.flip);
+        expect(gitDir).toBeInstanceOf(WorkspaceFileSystem.WorkspaceFilePathEscapeError);
+
+        const gitFile = yield* workspaceFileSystem
+          .deleteEntry({ cwd, relativePath: ".git/config" })
+          .pipe(Effect.flip);
+        expect(gitFile).toBeInstanceOf(WorkspaceFileSystem.WorkspaceFilePathEscapeError);
+
+        const unknown = yield* workspaceFileSystem
+          .deleteEntry({ cwd: unknownWorkspace, relativePath: "a.txt" })
+          .pipe(Effect.flip);
+        expect(unknown).toBeInstanceOf(KnownWorkspaces.UnknownWorkspaceError);
+
+        // Refuses deleting a bare Git repository even when not named ".git".
+        const bareRepoDir = path.join(cwd, "bare-mirror");
+        yield* writeTextFile(bareRepoDir, "HEAD", "ref: refs/heads/main\n");
+        yield* writeTextFile(bareRepoDir, "objects/info/packs", "");
+        yield* writeTextFile(bareRepoDir, "refs/heads/main", "");
+        const bareRepoDelete = yield* workspaceFileSystem
+          .deleteEntry({ cwd, relativePath: "bare-mirror", recursive: true })
+          .pipe(Effect.flip);
+        expect(bareRepoDelete).toBeInstanceOf(WorkspaceFileSystem.WorkspaceFilePathEscapeError);
+        expect(yield* fileSystem.exists(path.join(bareRepoDir, "HEAD"))).toBe(true);
+
+        // Refuses recursive deletion of any directory containing the server's state directory.
+        const serverConfig = yield* ServerConfig.ServerConfig;
+        const parentOfBaseDir = path.dirname(serverConfig.baseDir);
+        const baseDirName = path.basename(serverConfig.baseDir);
+        const serverStateDelete = yield* workspaceFileSystem
+          .deleteEntry({ cwd: parentOfBaseDir, relativePath: baseDirName, recursive: true })
+          .pipe(Effect.flip);
+        expect(serverStateDelete).toBeInstanceOf(WorkspaceFileSystem.WorkspaceFilePathEscapeError);
+        expect(yield* fileSystem.exists(serverConfig.baseDir)).toBe(true);
+      }),
+    );
+  });
 });

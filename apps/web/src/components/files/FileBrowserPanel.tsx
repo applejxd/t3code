@@ -18,10 +18,19 @@ import { settlePromise, squashAtomCommandFailure } from "@t3tools/client-runtime
 import { serializeComposerFileLink } from "@t3tools/shared/composerTrigger";
 import * as AsyncResult from "effect/reactivity/AsyncResult";
 import * as Cause from "effect/Cause";
-import { T, useGT, useMessages } from "gt-react";
+import { T, useGT, useMessages, Var } from "gt-react";
 import { ChevronsDownUpIcon, ChevronsUpDownIcon, UploadIcon } from "lucide-react";
 import { type DragEvent, type Ref, useEffect, useEffectEvent, useRef, useState } from "react";
 
+import {
+  AlertDialog,
+  AlertDialogClose,
+  AlertDialogDescription,
+  AlertDialogFooter,
+  AlertDialogHeader,
+  AlertDialogPopup,
+  AlertDialogTitle,
+} from "~/components/ui/alert-dialog";
 import { Button } from "~/components/ui/button";
 import { InputGroup, InputGroupInput } from "~/components/ui/input-group";
 import { toastManager } from "~/components/ui/toast";
@@ -80,6 +89,7 @@ interface FileBrowserPanelProps {
    * loaded folders. */
   hostFolder?: boolean;
   onRefreshSelectedFile?: () => void;
+  onDeletedPath?: (relativePath: string, kind: "file" | "directory") => void;
   workspaceMutationId: string | null;
   answersPanelFind?: boolean;
 }
@@ -193,6 +203,7 @@ export default function FileBrowserPanel({
   selectedPathRevealId,
   onOpenFile,
   onRefreshSelectedFile,
+  onDeletedPath,
   workspaceMutationId,
   hostFolder = false,
   answersPanelFind = false,
@@ -213,11 +224,20 @@ export default function FileBrowserPanel({
   const createUploadUrlCommand = useAtomCommand(projectEnvironment.createUploadUrl, {
     reportFailure: false,
   });
+  const deleteEntryCommand = useAtomCommand(projectEnvironment.deleteEntry, {
+    reportFailure: false,
+  });
   const uploadInputRef = useRef<HTMLInputElement>(null);
   const uploadTargetDirectoryRef = useRef<string>("");
   const [dropTargetDirectory, setDropTargetDirectory] = useState<string | null>(null);
   const [uploadProgress, setUploadProgress] = useState<WorkspaceUploadProgress | null>(null);
   const [downloadingLabel, setDownloadingLabel] = useState<string | null>(null);
+  const [pendingDelete, setPendingDelete] = useState<{
+    readonly relativePath: string;
+    readonly kind: "file" | "directory";
+  } | null>(null);
+  const [deleteDialogOpen, setDeleteDialogOpen] = useState(false);
+  const [deletingEntry, setDeletingEntry] = useState(false);
   const {
     entries: directoryEntries,
     load,
@@ -373,6 +393,57 @@ export default function FileBrowserPanel({
     }
   });
 
+  const confirmDelete = useStableCallback(() => {
+    if (!canUploadFiles || pendingDelete === null || deletingEntry) return;
+    const target = pendingDelete;
+    setDeletingEntry(true);
+    void deleteEntryCommand({
+      environmentId,
+      input: {
+        cwd,
+        relativePath: target.relativePath,
+        ...(target.kind === "directory" ? { recursive: true } : {}),
+      },
+    })
+      .then(
+        (result) => {
+          if (result._tag === "Failure") {
+            const error = squashAtomCommandFailure(result);
+            toastManager.add({
+              type: "error",
+              title:
+                target.kind === "directory"
+                  ? gt("Could not delete folder")
+                  : gt("Could not delete file"),
+              description: thrownErrorMessage(error, m) ?? gt("Please try again."),
+            });
+            return;
+          }
+          setDeleteDialogOpen(false);
+          refresh();
+          onDeletedPath?.(target.relativePath, target.kind);
+          toastManager.add({
+            type: "success",
+            title: target.kind === "directory" ? gt("Deleted folder") : gt("Deleted file"),
+            description: target.relativePath,
+          });
+        },
+        (error: unknown) => {
+          toastManager.add({
+            type: "error",
+            title:
+              target.kind === "directory"
+                ? gt("Could not delete folder")
+                : gt("Could not delete file"),
+            description: thrownErrorMessage(error, m) ?? gt("Please try again."),
+          });
+        },
+      )
+      .finally(() => {
+        setDeletingEntry(false);
+      });
+  });
+
   const showEntryContextMenu = useStableCallback(
     (item: TreeContextMenuItem, context: TreeContextMenuOpenContext) => {
       const api = readLocalApi();
@@ -410,6 +481,14 @@ export default function FileBrowserPanel({
           ...(transferMenuItems.length === 0 ? { separatorBefore: true } : {}),
         });
       }
+      if (canUploadFiles && uploadProgress === null) {
+        transferMenuItems.push({
+          id: "delete",
+          label: gt("Delete"),
+          destructive: true,
+          separatorBefore: true,
+        });
+      }
       // The app menu owns focus; the tree's outside-click handler would dismiss it before click.
       context.close({ restoreFocus: !pointerIsFresh });
       void settlePromise(async () => {
@@ -442,6 +521,14 @@ export default function FileBrowserPanel({
         }
         if (clicked === "upload-here") {
           openUploadPicker(relativePath);
+          return;
+        }
+        if (clicked === "delete") {
+          setPendingDelete({
+            relativePath,
+            kind: item.kind === "directory" ? "directory" : "file",
+          });
+          setDeleteDialogOpen(true);
           return;
         }
         if (clicked === "copy-path" || clicked === "copy-mention") {
@@ -1050,6 +1137,43 @@ export default function FileBrowserPanel({
           onPointerOver={titleClippedPierreTreeRow}
         />
       )}
+      <AlertDialog
+        open={deleteDialogOpen && pendingDelete !== null}
+        onOpenChange={(open) => {
+          if (!open && !deletingEntry) setDeleteDialogOpen(false);
+        }}
+      >
+        <AlertDialogPopup>
+          <AlertDialogHeader>
+            <AlertDialogTitle>
+              {pendingDelete?.kind === "directory" ? (
+                <T>
+                  Delete folder "<Var>{pendingDelete.relativePath}</Var>"?
+                </T>
+              ) : (
+                <T>
+                  Delete "<Var>{pendingDelete?.relativePath ?? ""}</Var>"?
+                </T>
+              )}
+            </AlertDialogTitle>
+            <AlertDialogDescription>
+              {pendingDelete?.kind === "directory" ? (
+                <T>This deletes the folder and all of its contents. This cannot be undone.</T>
+              ) : (
+                <T>This action cannot be undone.</T>
+              )}
+            </AlertDialogDescription>
+          </AlertDialogHeader>
+          <AlertDialogFooter>
+            <AlertDialogClose render={<Button variant="outline" disabled={deletingEntry} />}>
+              <T>Cancel</T>
+            </AlertDialogClose>
+            <Button variant="destructive" disabled={deletingEntry} onClick={confirmDelete}>
+              {deletingEntry ? <T>Deleting…</T> : <T>Delete</T>}
+            </Button>
+          </AlertDialogFooter>
+        </AlertDialogPopup>
+      </AlertDialog>
     </div>
   );
 }

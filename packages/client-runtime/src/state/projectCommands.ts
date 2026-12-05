@@ -256,5 +256,38 @@ export function createProjectEnvironmentAtoms<R, E>(
       label: "environment-data:projects:create-upload-url",
       tag: WS_METHODS.projectsCreateUploadUrl,
     }),
+    deleteEntry: createEnvironmentRpcCommand(runtime, {
+      label: "environment-data:projects:delete-entry",
+      tag: WS_METHODS.projectsDeleteEntry,
+      scheduler: fileScheduler,
+      concurrency: {
+        mode: "serial",
+        key: ({ environmentId, input }) =>
+          JSON.stringify([environmentId, input.cwd, input.relativePath]),
+      },
+      execute: (input) =>
+        requestGuarded(WS_METHODS.projectsDeleteEntry, input).pipe(
+          Effect.tap((result) =>
+            Effect.forEach(
+              new Set(
+                [result.relativePath, input.relativePath].map((path) =>
+                  resolveWorkspaceFilePath(path, input.cwd),
+                ),
+              ),
+              fileMetadata.invalidate,
+            ),
+          ),
+        ),
+      onSuccess: ({ environmentId, input }, registry, result) =>
+        Effect.sync(() => {
+          for (const path of new Set(
+            [result.relativePath, input.relativePath].map((p) =>
+              resolveWorkspaceFilePath(p, input.cwd),
+            ),
+          )) {
+            fileMetadata.refreshPath(environmentId, path, registry);
+          }
+        }),
+    }),
   };
 }

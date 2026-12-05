@@ -512,6 +512,7 @@ export const ProjectFileOperation = Schema.Literals([
   "close",
   "make-directory",
   "write-file",
+  "delete-entry",
 ]);
 export type ProjectFileOperation = typeof ProjectFileOperation.Type;
 
@@ -582,6 +583,18 @@ export const ProjectCreateUploadUrlResult = Schema.Struct({
   expiresAt: Schema.Number,
 });
 export type ProjectCreateUploadUrlResult = typeof ProjectCreateUploadUrlResult.Type;
+
+export const ProjectDeleteEntryInput = Schema.Struct({
+  cwd: TrimmedNonEmptyString,
+  relativePath: Schema.NonEmptyString.check(Schema.isMaxLength(PROJECT_WRITE_FILE_PATH_MAX_LENGTH)),
+  recursive: Schema.optionalKey(Schema.Boolean),
+});
+export type ProjectDeleteEntryInput = typeof ProjectDeleteEntryInput.Type;
+
+export const ProjectDeleteEntryResult = Schema.Struct({
+  relativePath: Schema.NonEmptyString,
+});
+export type ProjectDeleteEntryResult = typeof ProjectDeleteEntryResult.Type;
 
 export const ProjectEnsureScratchResult = Schema.Struct({
   projectId: ProjectId,

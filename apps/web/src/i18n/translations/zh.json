@@ -5703,9 +5703,14 @@
   "0d50b5bfe7151ece": "Could not download file",
   "d1a9f3e1a40223d7": "{count, plural, one {Uploaded {count} file} other {Uploaded {count} files}}",
   "3412743240178e51": "{uploaded, plural, one {Uploaded {uploaded} file; {failed} failed} other {Uploaded {uploaded} files; {failed} failed}}",
+  "0daff33497109ac1": "Deleted folder",
+  "ea2787ba80c0b455": "Deleted file",
+  "600c492e1611e067": "Could not delete folder",
+  "f8c967e2ac9dcd84": "Could not delete file",
   "aafea2ed9ec6dc9d": "Download as ZIP",
   "5004547dc22a40db": "下载",
   "1832cf2de0b6c966": "Upload files here…",
+  "da49b8271b9dffa0": "Delete",
   "cd70aabc7dad56a8": "复制提及",
   "3c3e2a86f7fb439d": "复制提及失败",
   "b3a779a7cf9fccab": "请为此项目打开一个对话后重试。",
@@ -5722,6 +5727,27 @@
   "bb60a3700a8053c6": "还有更多匹配项，请缩小搜索范围。",
   "ffe1f2305d0a274d": "正在加载文件…",
   "723d88a5fa7e2fdd": "没有匹配的文件。",
+  "fa57b16ca74b58d3": [
+    "Delete folder \"",
+    {
+      "i": 1,
+      "k": "_gt_value_1",
+      "v": "v"
+    },
+    "\"?"
+  ],
+  "533a4e411104268b": [
+    "Delete \"",
+    {
+      "i": 1,
+      "k": "_gt_value_1",
+      "v": "v"
+    },
+    "\"?"
+  ],
+  "58d7af6d584a7f99": "This deletes the folder and all of its contents. This cannot be undone.",
+  "8d01ed931a4c5812": "Deleting…",
+  "aba29e77e52bca46": "Delete",
   "f8d6e9a1a2870a5c": "文件浏览器",
   "109edd252917113b": "调整文件浏览器宽度",
   "37cbd2ecc659a007": "文件",

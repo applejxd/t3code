@@ -27,3 +27,20 @@ export const makeIsServerInternalPath = Effect.gen(function* () {
     );
   });
 });
+
+/** True when a directory contains (or is) the server's own state or secrets directory. */
+export const makeContainsServerInternalPath = Effect.gen(function* () {
+  const config = yield* ServerConfig.ServerConfig;
+  const path = yield* Path.Path;
+  const realPath = (value: string) =>
+    Effect.promise(() => NodeFSP.realpath(value).catch(() => path.resolve(value)));
+  return Effect.fn("ServerInternalPaths.containsServerInternalPath")(function* (
+    directoryPath: string,
+  ) {
+    const [dir, stateDir, secretsDir] = yield* Effect.all(
+      [realPath(directoryPath), realPath(config.stateDir), realPath(config.secretsDir)],
+      { concurrency: "unbounded" },
+    );
+    return isWithinRoot(path, stateDir, dir) || isWithinRoot(path, secretsDir, dir);
+  });
+});

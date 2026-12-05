@@ -77,7 +77,7 @@ import { PREFERRED_HIGHLIGHTER } from "~/lib/syntaxHighlighting";
 import { cn, isMacPlatform } from "~/lib/utils";
 import { requestWorkspaceFocus } from "~/lib/workspaceFocus";
 import type { ChatFileAttachment } from "~/types";
-import { isHostPath } from "@t3tools/shared/path";
+import { isHostPath, workspaceRelativeFilePath } from "@t3tools/shared/path";
 import { resolvePathLinkTarget } from "@t3tools/shared/fileLinks";
 import { ScrollArea } from "~/components/ui/scroll-area";
 import { stackedThreadToast, toastManager } from "~/components/ui/toast";
@@ -2015,6 +2015,22 @@ export default function FilePreviewPanel({
                 }
                 selectedPathRevealId={revealRequestId}
                 onOpenFile={onOpenFile}
+                onDeletedPath={(deletedRelativePath, kind) => {
+                  const normalizedDeleted = workspaceRelativeFilePath(deletedRelativePath, cwd);
+                  const normalizedCurrent =
+                    relativePath === null ? null : workspaceRelativeFilePath(relativePath, cwd);
+                  const affected =
+                    normalizedCurrent !== null &&
+                    normalizedDeleted !== null &&
+                    (normalizedCurrent === normalizedDeleted ||
+                      (kind === "directory" &&
+                        normalizedCurrent.startsWith(`${normalizedDeleted}/`)));
+                  if (affected) {
+                    const lastSlash = normalizedDeleted.lastIndexOf("/");
+                    const parentDir = lastSlash === -1 ? "" : normalizedDeleted.slice(0, lastSlash);
+                    onNavigateFolder(parentDir, parentDir, false);
+                  }
+                }}
                 answersPanelFind={!previewPath}
                 workspaceMutationId={workspaceMutationId}
                 {...(previewPath && !isMedia && !isPdf
