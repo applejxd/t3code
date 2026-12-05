@@ -12,6 +12,7 @@ import {
   type ProviderCompatibilityLookup,
 } from "@t3tools/provider-core/server/compatibility";
 import { parseGenericCliVersion } from "@t3tools/provider-core/server/snapshotProbe";
+import { knownProviderFailureMessage } from "@t3tools/provider-core/server/failure";
 import type { PiSettings } from "../settings.ts";
 
 import { makePiRpcConnection, piRecordField, piRecordString, resolvePiModelSlug } from "./rpc.ts";
@@ -182,7 +183,7 @@ export const makePiTextGeneration = Effect.fn("makePiTextGeneration")(function* 
             ? cause
             : new TextGenerationError({
                 operation,
-                detail: "Pi text generation failed.",
+                detail: knownProviderFailureMessage(cause) ?? "Pi text generation failed.",
                 cause,
               }),
         ),

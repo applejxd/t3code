@@ -203,6 +203,42 @@ it("tells the user to sign in only when an ACP agent answers auth_required", () 
   assert.isUndefined(knownProviderFailureMessage(sessionOpenFailure(-32603)));
 });
 
+it("surfaces PiStartupExitError through provider wrappers without exposing generic PiRpcError text", () => {
+  const curated =
+    "Pi could not start because `mise` blocked untrusted configuration in this folder.";
+  const startupFailure = {
+    _tag: "ProviderAdapterEventStreamError",
+    cause: {
+      _tag: "PiRpcError",
+      operation: "read",
+      detail: `pi process exited with code 1: ${curated}`,
+      cause: {
+        _tag: "PiStartupExitError",
+        exitCode: 1,
+        diagnosis: "mise_untrusted",
+        message: curated,
+      },
+    },
+  };
+  assert.equal(knownProviderFailureMessage(startupFailure), curated);
+  assert.equal(makeProviderFailure({ cause: startupFailure }).message, curated);
+
+  const genericPiRpcFailure = {
+    _tag: "ProviderAdapterEventStreamError",
+    cause: {
+      _tag: "PiRpcError",
+      operation: "read",
+      detail: "private raw detail",
+      message: "Pi RPC read failed: private raw detail.",
+    },
+  };
+  assert.isUndefined(knownProviderFailureMessage(genericPiRpcFailure));
+  assert.notInclude(
+    makeProviderFailure({ cause: genericPiRpcFailure }).message,
+    "private raw detail",
+  );
+});
+
 it("keeps unrecognized reasons and provider text out of category messages", () => {
   for (const cause of [
     "Private launch command",
