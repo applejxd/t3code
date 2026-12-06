@@ -6,6 +6,10 @@
     "./registry": {
       "types": "./src/registry.ts",
       "import": "./src/registry.ts"
+    },
+    "./bitwarden": {
+      "types": "./src/bitwarden.ts",
+      "import": "./src/bitwarden.ts"
     }
   },
   "scripts": {

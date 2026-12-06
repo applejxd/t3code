@@ -7,9 +7,11 @@ import { SecretSourceInput } from "./SecretSourceInput";
 
 const personal = SecretProviderId.make("personal");
 const work = SecretProviderId.make("work");
+const bitwarden = SecretProviderId.make("bitwarden");
 const sources = [
   { id: personal, kind: SecretProviderKind.make("one_password"), label: "Personal" },
   { id: work, kind: SecretProviderKind.make("one_password"), label: "Work" },
+  { id: bitwarden, kind: SecretProviderKind.make("bitwarden_secrets"), label: "Bitwarden" },
 ];
 
 const reference = (screen: Screen) => screen.getByRole("textbox", { name: "API key reference" });
@@ -45,6 +47,32 @@ describe("SecretSourceInput", () => {
     expect(onSecretChange).toHaveBeenCalledExactlyOnceWith({
       provider: personal,
       reference: "op://Private/OpenAI/replacement",
+    });
+  });
+
+  it("validates Bitwarden Secrets UUID references", async () => {
+    const onSecretChange = vi.fn();
+    const onValidityChange = vi.fn();
+    await using screen = await render(
+      <SecretSourceInput
+        aria-label="API key"
+        value={{ provider: bitwarden, reference: "bws://11111111-1111-4111-8111-111111111111" }}
+        sources={sources}
+        onCommit={() => {}}
+        onSecretChange={onSecretChange}
+        onValidityChange={onValidityChange}
+      />,
+    );
+
+    await commitReference(screen, "bws://not-a-uuid");
+    expect(onSecretChange).not.toHaveBeenCalled();
+    expect(onValidityChange).toHaveBeenLastCalledWith(false);
+    await expect.element(reference(screen)).toHaveAttribute("aria-invalid", "true");
+    await commitReference(screen, "bws://22222222-2222-4222-8222-222222222222");
+    expect(onValidityChange).toHaveBeenLastCalledWith(true);
+    expect(onSecretChange).toHaveBeenCalledExactlyOnceWith({
+      provider: bitwarden,
+      reference: "bws://22222222-2222-4222-8222-222222222222",
     });
   });
 });

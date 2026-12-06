@@ -557,3 +557,12 @@ export const OnePasswordIcon: Icon = (props) => (
     />
   </svg>
 );
+
+export const BitwardenIcon: Icon = (props) => (
+  <svg {...props} viewBox="0 0 24 24" fill="none">
+    <path
+      d="M20.25 3.75A1.5 1.5 0 0 0 18.75 2.25H5.25a1.5 1.5 0 0 0-1.5 1.5v7.63c0 5.14 3.55 8.88 7.6 10.67a1.56 1.56 0 0 0 1.3 0c4.05-1.79 7.6-5.53 7.6-10.67V3.75ZM12 19.35V4.88h5.63v6.5c0 3.76-2.46 6.59-5.63 7.97Z"
+      fill="currentColor"
+    />
+  </svg>
+);

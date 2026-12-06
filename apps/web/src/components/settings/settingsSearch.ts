@@ -1594,7 +1594,7 @@ const SETTINGS_SEARCH_ITEMS = [
     id: "secret-providers",
     title: msg("Secret providers"),
     to: "/settings/secrets",
-    searchTerms: [msg("1password vault credentials api key")],
+    searchTerms: [msg("1password bitwarden bws vault credentials api key")],
     secretProvidersOnly: true,
   },
   {
@@ -1602,7 +1602,7 @@ const SETTINGS_SEARCH_ITEMS = [
     title: msg("Add secret provider"),
     to: "/settings/secrets",
     targetId: "secret-providers",
-    searchTerms: [msg("new 1password vault op cli account")],
+    searchTerms: [msg("new 1password bitwarden bws vault op cli account")],
     secretProvidersOnly: true,
   },
   {

@@ -7,6 +7,10 @@
       "types": "./src/shared/definition.ts",
       "import": "./src/shared/definition.ts"
     },
+    "./shared/bitwardenSecrets": {
+      "types": "./src/shared/bitwardenSecrets.ts",
+      "import": "./src/shared/bitwardenSecrets.ts"
+    },
     "./server/driver": {
       "types": "./src/server/driver.ts",
       "import": "./src/server/driver.ts"
