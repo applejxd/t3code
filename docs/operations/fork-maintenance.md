@@ -69,7 +69,8 @@ fork の重複を消します。意図が反映されていなければ、新し
   （fork の版の順位、`/releases` の全ページ読み、fork の版の archive 名）だけ残す」で解決しました。`packages/ssh/src/tunnel.test.ts` は、
   fork の URL を期待していたテスト自体を upstream が消したので、fork の変更も消えました。`cliRelease.ts` の
   `newestCliReleaseVersion` は upstream の `includeDrafts` 引数を取り入れ、`update.ts` は upstream の `--github-token` に
-  fork の「全ページを読んで fork の版を順位づけ」を重ねました。
+  fork の「全ページを読んで fork の版を順位づけ」を重ねました。`update.ts` のトークン権限エラーの案内文も
+  `CLI_RELEASE_REPOSITORY`（`applejxd/t3code`）を使うようにしています。
 
 ### 5. インストーラは `gh` が使えるとき、リリース一覧を `gh` で取る（`54555e85`、`a7bff4b7`）
 
@@ -281,19 +282,28 @@ worktree と枝（`t3/merge-upstream-tag-into-stable`）は実行をまたいで
    衝突しない不整合（引数の追加、期待 URL など）もここで見つかります。workflow が変わると、
    全パッケージの型検査などが対象になります。全テスト、build、release smoke は CI が実行するので、
    出力の最後の「CI also runs」を見てください。
-7. **統合**:
+7. **統合（必要なら本体の依存更新まで同じ 1 コマンドで）**:
    - 本体に触れずに確かめます。`git worktree list` で本体が `[stable]` であること、
      `git merge-tree --write-tree stable <枝>` が 0 で終わること（衝突があれば統合せず、報告して止まります）。
-   - 本体の checkout に触れるコマンドは、統合の 1 回だけにします:
-     `git -C <本体の checkout> merge --no-ff -m "Merge branch '<枝>' into stable" <枝>`。承認が出て答えが無ければ、
-     繰り返さず止まります。報告は [報告の先頭](#報告の先頭) の形で書きます。
+     あわせて `git diff --quiet stable <枝> -- pnpm-lock.yaml`（0 は変更なし、1 は変更あり、それ以外はエラーとして止まります）と
+     `test -x <worktree>/node_modules/.bin/vp` で、本体の依存更新が必要か判定します。
+   - 本体の checkout に触れるコマンドは、次の 1 回だけにします:
+     - lockfile に変更がない（または worktree に `vp` が無い）とき:
+       `git -C <本体の checkout> merge --no-ff -m "Merge branch '<枝>' into stable" <枝>`
+     - lockfile が変わっていて worktree に `vp` があるとき（`--ignore-scripts` で git hooks 書き換えを避けます。本体で dev サーバやアプリが動作中だと依存が入れ替わります）:
+       `git -C <本体の checkout> merge --no-ff -m "Merge branch '<枝>' into stable" <枝> && cd <本体の checkout> && PATH=<worktree>/node_modules/.bin:$PATH vp install --frozen-lockfile --ignore-scripts`
+       承認が出て答えが無ければ、繰り返さず止まります。報告は [報告の先頭](#報告の先頭) の形で書きます。
+       `merge` は通って `vp install` だけ失敗または中断した場合も繰り返さず、`統合済み（依存更新未完了）` として報告します
+       （`stable..HEAD` は 0 になるため、次の実行では検知しません）。
    - push は手動です（`git push origin stable`）。
 8. **統合の後（利用者の操作）**: 定期実行は、ここから先を実行しません。本体に触れるのは手順 7 の 1 回だけで、
    push もしません。必要なものは、報告の最後で案内します。
-   - 本体で `vp i` を実行します。
-   - `scripts/install.*` が変わっていれば、`git push origin stable` で `publish-installers.yml` が Pages に配信します。
-   - リリースするときは、[fork のリリース手順](#fork-のリリース手順)に従います。`release-fork.yml` は無効にしてあるので、
-     タグを push しても走りません。
+   - 本体の依存更新は、手順 7 で `--ignore-scripts` 付きで済ませてあります。手順 7 で未実施のとき、または
+     Electron の postinstall 等が要るときだけ、本体で `vp i` を実行します。
+   - `git push origin stable`（`scripts/install.*` が変わっていれば、push で `publish-installers.yml` が Pages に配信します）。
+   - リリースするときは、`git push origin stable` のあとに [fork のリリース手順](#fork-のリリース手順) に従います
+     （下見ビルドと Linux x64 の動作確認はエージェントに依頼できます。draft の公開は利用者が行います）。
+     `release-fork.yml` は無効にしてあるので、タグを push しても走りません。
 
    枝は、統合のマージコミット分だけ `stable` より古くなります。次の実行が手順 4 で追いつかせます。
 
@@ -304,6 +314,8 @@ worktree と枝（`t3/merge-upstream-tag-into-stable`）は実行をまたいで
 
 - 取り込み済み: `取り込み済み` で始まる 1 行で終わります（未 push の件数などは、同じ行に添えます）。
 - 新しいリリースを統合できた: `統合済み`。続けて変更の要点と検証の結果を書きます。
+- 統合は通ったが本体の `vp install` だけ失敗または中断した: `統合済み（依存更新未完了）`。次の行に、本体で実行する
+  `cd <本体の checkout> && vp install --frozen-lockfile --ignore-scripts`（または `vp i`）を書きます。
 - 新しいリリースを統合できなかった（承認に答えが無かった）: `承認待ち`。次の行に統合コマンドを書きます。
 - 前回の統合待ちを見つけた: `統合待ち（<未統合の最も古いコミットの日付> から）`。日付は手順 3 で控えたものです。
   続けて、今回の統合の結果（統合済み、または承認待ちと統合コマンド）を書きます。
