@@ -104,11 +104,17 @@ describe("secretRequestFailureMessage", () => {
 
 describe("secretRequestSources", () => {
   const onePassword = SecretProviderId.make("1password");
+  const bitwarden = SecretProviderId.make("bitwarden");
   const providers = {
     [onePassword]: {
       kind: SecretProviderKind.make("one_password"),
       label: "1Password",
       config: { account: "my" },
+    },
+    [bitwarden]: {
+      kind: SecretProviderKind.make("bitwarden_secrets"),
+      label: "Bitwarden Secrets",
+      config: {},
     },
     [SecretProviderId.make("later")]: {
       kind: SecretProviderKind.make("from_a_newer_build"),
@@ -118,8 +124,11 @@ describe("secretRequestSources", () => {
   };
 
   it("answers with a reference only in the provider's syntax", () => {
-    const [source] = secretRequestSources({ secretRequestReferences: true }, providers);
-    if (source === undefined) throw new Error("expected a source");
+    const [source, bitwardenSource] = secretRequestSources(
+      { secretRequestReferences: true },
+      providers,
+    );
+    if (source === undefined || bitwardenSource === undefined) throw new Error("expected sources");
     const item = {
       id: TurnItemId.make("item-1"),
       threadId: ThreadId.make("thread-1"),
@@ -135,6 +144,26 @@ describe("secretRequestSources", () => {
       type: "reference",
       reference: { provider: onePassword, reference: "op://vault/item/field" },
     });
+    expect(
+      secretRequestAnswerInput(item, {
+        type: "reference",
+        source: bitwardenSource,
+        reference: " bws://11111111-1111-4111-8111-111111111111 ",
+      })?.answer,
+    ).toEqual({
+      type: "reference",
+      reference: {
+        provider: bitwarden,
+        reference: "bws://11111111-1111-4111-8111-111111111111",
+      },
+    });
+    expect(
+      secretRequestAnswerInput(item, {
+        type: "reference",
+        source: bitwardenSource,
+        reference: "bws://not-a-uuid",
+      }),
+    ).toBeNull();
     expect(
       secretRequestAnswerInput(item, { type: "reference", source, reference: "vault/item" }),
     ).toBeNull();

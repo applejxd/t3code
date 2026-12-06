@@ -238,6 +238,25 @@ fork の重複を消します。意図が反映されていなければ、新し
   テストは `rpc.test.ts` と `failure.test.ts`。
 - 取り込み時: upstream が Pi の起動失敗の表示を足したら、同じ意図（生の stderr を出さない、固定の文言）を満たすか確認します。
 
+### 15. Bitwarden Secrets Manager（`bws` CLI）をシークレットプロバイダとして追加し、`secret_providers` を既定有効にする
+
+- 意図: upstream のシークレットプロバイダは 1Password（`op` CLI）専用かつ `T3CODE_FEATURE_FLAGS=secret_providers` で
+  既定オフのため、Bitwarden 利用者が API キー等を平文 `.bin` に置かずに運用できなかった。Bitwarden Secrets Manager
+  公式 CLI（`bws`、`BWS_ACCESS_TOKEN` で非対話取得、マシンアカウント＋プロジェクト単位で権限分離可能）を
+  `bitwarden_secrets` プロバイダ（参照形式 `bws://<secret-uuid>`、`serverUrl` は `https://` または localhost の `http://` のみ許可、追加ダイアログの既定種別も `bitwarden_secrets`）として追加し、`secret_providers` の既定を `true`
+  （`secret_providers=0` で無効化可）にする。lockfile 衝突を避けるため新規ワークスペースは作らず既存パッケージへ配置する。
+- 場所:
+  - 共有定義・登録: `packages/secret-provider-core/src/shared/bitwardenSecrets.ts`、`packages/secret-provider-definitions/src/{registry,bitwarden}.ts`
+  - サーバドライバ: `apps/server/src/secrets/{bitwardenSecretsDriver,secretProviderDefinitions}.ts`
+  - 既定有効化: `packages/shared/src/FeatureFlags.ts`（`secretProviders` の既定を `true`）
+  - UI・client-runtime: `packages/client-runtime/src/secretRequest.ts`、`apps/web/src/components/Icons.tsx`、`apps/web/src/components/settings/{SecretProviderDialog,SecretProviderDialog.logic,SecretsSettings,SecretSourceInput,settingsSearch}.ts(x)`、翻訳カタログ `apps/{web,mobile}/src/i18n/translations/`
+  - 利用手順: `docs/user/secrets-bitwarden.md`
+  - テスト: `bitwardenSecrets.test.ts`、`bitwardenSecretsDriver.test.ts`、`FeatureFlags.test.ts`、`secretRequest.test.ts`、`SecretProviderDialog.logic.test.ts`、`SecretSourceInput.browser.test.tsx`
+- 取り込み時: upstream が Bitwarden（`bws`）対応または `secret_providers` の既定有効化を入れたら upstream を優先し、
+  重複分を削る。`SecretProviderDialog` / `SecretsSettings` / `SecretSourceInput` が複数プロバイダ対応に変わったら、
+  upstream の UI 抽象化へ `bitwarden_secrets` を合わせる。翻訳カタログの衝突時はパッチ 13 と同じ手順（upstream を土台に
+  `vp run i18n:generate` して追加分の日本語を戻し `vp fmt`）で解消する。
+
 ## upstream の取り込み手順
 
 定期実行（T3 の scheduled task）は、この手順に従います。束縛したスレッドへ、実行ごとに新しいセッションで投稿されます。

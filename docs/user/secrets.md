@@ -1,8 +1,10 @@
 # Secrets
 
-Keep credentials in 1Password instead of storing raw values in T3 Code, and let agents request one-off secrets in a private card instead of chat history.
+Keep credentials in Bitwarden Secrets Manager or 1Password instead of storing raw values in T3 Code, and let agents request one-off secrets in a private card instead of chat history.
 
-> Note: **Settings → Secrets** is in preview and may not appear in every build. In-thread secret request cards from agents work everywhere.
+## Connect Bitwarden Secrets Manager
+
+See [Bitwarden Secrets Manager (`bws`)](./secrets-bitwarden.md) to configure `bws` and `BWS_ACCESS_TOKEN` and use `bws://<secret-uuid>` references.
 
 ## Connect 1Password
 

@@ -6,7 +6,7 @@ import { T, useGT, useMessages, Var } from "gt-react";
 import { useEnvironmentSettings, useUpdateEnvironmentSettings } from "../../hooks/useSettings";
 import type { EnvironmentPresentation } from "../../state/environments";
 import { useEnvironmentSessionState } from "../../state/session";
-import { OnePasswordIcon, type Icon } from "../Icons";
+import { BitwardenIcon, OnePasswordIcon, type Icon } from "../Icons";
 import {
   AlertDialog,
   AlertDialogClose,
@@ -33,6 +33,7 @@ const SECRET_PROVIDER_KINDS: Readonly<
   Record<string, { readonly name: string; readonly icon: Icon }>
 > = {
   one_password: { name: "1Password", icon: OnePasswordIcon },
+  bitwarden_secrets: { name: "Bitwarden Secrets", icon: BitwardenIcon },
 };
 
 export function SecretsSettingsPanel() {
@@ -125,7 +126,7 @@ function EnvironmentSecretProviders({
         {entries.length === 0 ? (
           <SettingsRow
             title={gt`No secret providers configured.`}
-            description={gt`Add a 1Password account, then pick it as the source of a provider variable.`}
+            description={gt`Add a Bitwarden Secrets or 1Password provider, then pick it as the source of a secret field.`}
           />
         ) : (
           entries.map(([id, config]) => {
@@ -156,6 +157,14 @@ function EnvironmentSecretProviders({
                         hideTooltip={gt`Click to hide account`}
                         className="max-w-full truncate"
                       />
+                    </span>
+                  ) : classified.kind === "bitwarden_secrets" && kind ? (
+                    <span className="flex min-w-0 items-center gap-1">
+                      <span className="shrink-0">
+                        {[kind.name, classified.serverUrl, classified.profile, classified.projectId]
+                          .filter((part): part is string => part !== undefined)
+                          .join(" · ")}
+                      </span>
                     </span>
                   ) : (
                     gt`Unsupported provider (${{ kind: config.kind }})`
