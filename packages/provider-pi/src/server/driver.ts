@@ -21,6 +21,8 @@ import {
   discoverPiCommandsForCwd,
   enrichPiSnapshot,
 } from "./status.ts";
+import { withPiBuiltinSlashCommands, type PiDiscoveredCommands } from "./commands.ts";
+import { resolvePiLaunchArgs } from "./mcpInjection.ts";
 import { makeManagedServerProvider } from "@t3tools/provider-core/server/managedProvider";
 import {
   defaultProviderContinuationIdentity,
@@ -74,6 +76,30 @@ const withInstanceIdentity =
     ...(input.accentColor ? { accentColor: input.accentColor } : {}),
     continuation: { groupKey: input.continuationGroupKey },
   });
+
+const hasExplicitPiExtensionArg = (args: ReadonlyArray<string>): boolean =>
+  args.some(
+    (arg) =>
+      arg === "--extension" ||
+      arg === "-e" ||
+      arg.startsWith("--extension=") ||
+      arg.startsWith("-e="),
+  );
+
+const mergeMachineCommands = (
+  workspace: PiDiscoveredCommands,
+  machine: Pick<ServerProvider, "slashCommands" | "skills">,
+): PiDiscoveredCommands => {
+  const slashCommandNames = new Set(workspace.slashCommands.map((command) => command.name));
+  const skillNames = new Set(workspace.skills.map((skill) => skill.name));
+  return {
+    slashCommands: withPiBuiltinSlashCommands([
+      ...workspace.slashCommands,
+      ...machine.slashCommands.filter((command) => !slashCommandNames.has(command.name)),
+    ]),
+    skills: [...workspace.skills, ...machine.skills.filter((skill) => !skillNames.has(skill.name))],
+  };
+};
 
 export const PiDriver: ProviderDriver<PiSettings, PiDriverEnv, Path.Path> = {
   driverKind: DRIVER_KIND,
@@ -142,12 +168,6 @@ export const PiDriver: ProviderDriver<PiSettings, PiDriverEnv, Path.Path> = {
           }),
       ),
     );
-    const textGeneration = yield* makePiTextGeneration(
-      effectiveConfig,
-      processEnv,
-      host.compatibility,
-    );
-
     const checkProvider = fileSystem
       .makeDirectory(probeCwd, { recursive: true })
       .pipe(
@@ -194,6 +214,48 @@ export const PiDriver: ProviderDriver<PiSettings, PiDriverEnv, Path.Path> = {
       ),
     );
 
+    const textGeneration = yield* makePiTextGeneration(
+      effectiveConfig,
+      processEnv,
+      host.compatibility,
+      () => snapshot.getSnapshot.pipe(Effect.map((current) => current.version)),
+    );
+
+    const resolvedLaunchArgs = resolvePiLaunchArgs(effectiveConfig.launchArgs);
+    // Avoid reloading user extensions per workspace when the workspace has no local Pi extensions
+    // or settings; user extension commands are merged back from the ready machine snapshot.
+    const canSkipWorkspaceExtensions = Effect.fnUntraced(function* (
+      workspaceCwd: string,
+      machineSnapshot: ServerProvider,
+    ) {
+      if (
+        machineSnapshot.status !== "ready" ||
+        !resolvedLaunchArgs.ok ||
+        hasExplicitPiExtensionArg(resolvedLaunchArgs.args)
+      ) {
+        return false;
+      }
+      const cwdIsDirectory = yield* fileSystem.stat(workspaceCwd).pipe(
+        Effect.map((info) => info.type === "Directory"),
+        Effect.orElseSucceed(() => false),
+      );
+      if (!cwdIsDirectory) return false;
+      const projectPiDir = pathService.join(workspaceCwd, ".pi");
+      const hasProjectPiDir = yield* fileSystem
+        .exists(projectPiDir)
+        .pipe(Effect.orElseSucceed(() => true));
+      if (!hasProjectPiDir) return true;
+      const [hasProjectExtensions, hasProjectSettings] = yield* Effect.all([
+        fileSystem
+          .exists(pathService.join(projectPiDir, "extensions"))
+          .pipe(Effect.orElseSucceed(() => true)),
+        fileSystem
+          .exists(pathService.join(projectPiDir, "settings.json"))
+          .pipe(Effect.orElseSucceed(() => true)),
+      ]);
+      return !hasProjectExtensions && !hasProjectSettings;
+    });
+
     return {
       instanceId,
       driverKind: DRIVER_KIND,
@@ -205,28 +267,37 @@ export const PiDriver: ProviderDriver<PiSettings, PiDriverEnv, Path.Path> = {
       snapshotForCwd: (workspaceCwd) =>
         !effectiveConfig.enabled
           ? snapshot.getSnapshot
-          : Effect.all([
-              snapshot.getSnapshot,
-              discoverPiCommandsForCwd(effectiveConfig, processEnv, workspaceCwd).pipe(
-                Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, spawner),
-                Effect.mapError(
-                  (cause) =>
-                    new ProviderDriverError({
-                      driver: DRIVER_KIND,
-                      instanceId,
-                      detail:
-                        knownProviderFailureMessage(cause) ??
-                        "Failed to discover Pi workspace commands.",
-                      cause,
-                    }),
+          : snapshot.getSnapshot.pipe(
+              Effect.flatMap((machineSnapshot) =>
+                canSkipWorkspaceExtensions(workspaceCwd, machineSnapshot).pipe(
+                  Effect.flatMap((skipExtensions) =>
+                    discoverPiCommandsForCwd(effectiveConfig, processEnv, workspaceCwd, {
+                      disableExtensions: skipExtensions,
+                    }).pipe(
+                      Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, spawner),
+                      Effect.map((commands) =>
+                        skipExtensions ? mergeMachineCommands(commands, machineSnapshot) : commands,
+                      ),
+                      Effect.mapError(
+                        (cause) =>
+                          new ProviderDriverError({
+                            driver: DRIVER_KIND,
+                            instanceId,
+                            detail:
+                              knownProviderFailureMessage(cause) ??
+                              "Failed to discover Pi workspace commands.",
+                            cause,
+                          }),
+                      ),
+                    ),
+                  ),
+                  Effect.map((commands) => ({
+                    ...machineSnapshot,
+                    ...commands,
+                    slashCommandsPending: false,
+                  })),
                 ),
               ),
-            ]).pipe(
-              Effect.map(([machineSnapshot, commands]) => ({
-                ...machineSnapshot,
-                ...commands,
-                slashCommandsPending: false,
-              })),
             ),
       orchestrationAdapter,
       textGeneration,

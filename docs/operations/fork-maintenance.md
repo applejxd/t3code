@@ -257,6 +257,24 @@ fork の重複を消します。意図が反映されていなければ、新し
   upstream の UI 抽象化へ `bitwarden_secrets` を合わせる。翻訳カタログの衝突時はパッチ 13 と同じ手順（upstream を土台に
   `vp run i18n:generate` して追加分の日本語を戻し `vp fmt`）で解消する。
 
+### 16. Pi のスレッド起動時の余計なサブプロセス起動と拡張二重ロードを抑える（`e760f22b`）
+
+- 意図: Windows（特にファイル監視フックが動く環境）で Pi スレッドや新規 worktree を立ち上げる際、
+  (1) `makePiTextGeneration` が `thinking` 指定のたびに `pi --version` を毎回別プロセス起動し、
+  (2) `discoverPiCommandsForCwd` が本番セッションとは別にフル装備（全ユーザー拡張・`~/.pi/agent/npm/node_modules` 読込）の
+  `pi --mode rpc --no-session --offline` を起動していたため、大量のファイルオープンが二重発生して重くなっていた。
+  テキスト生成では `snapshot.getSnapshot` の既知 `version` を再利用し（`null` のみ `runPiVersionCommand` へフォールバック、`compatibility` チェックは毎回維持）、
+  ワークスペースのコマンド探索では `machineSnapshot.status === "ready"`・明示 `-e`/`--extension` なし・対象 `cwd` 直下に
+  `.pi/extensions` も `.pi/settings.json` も無い場合に限り `--no-extensions --no-tools` で軽量起動し、ユーザー拡張コマンド・スキルを
+  `machineSnapshot` からマージして補完する。
+- 場所: `packages/provider-pi/src/server/textGeneration.ts`（`getKnownVersion` オプショナル引数）、
+  `packages/provider-pi/src/server/status.ts`（`discoverPiCommandsForCwd` の `options.disableExtensions`）、
+  `packages/provider-pi/src/server/driver.ts`（`snapshot` 先行生成・`canSkipWorkspaceExtensions`・`mergeMachineCommands`）。
+  テストは `textGeneration.test.ts` と `driver.test.ts`。
+- 取り込み時: upstream が Pi のバージョンキャッシュまたはワークスペースコマンド探索の軽量化・共有を入れたら upstream を優先し、
+  重複分を削る。Pi 本体がプロジェクト拡張を `.pi/extensions`・`.pi/settings.json` 以外からも読む仕様に変わったら、
+  `canSkipWorkspaceExtensions` の判定条件を追従させる。
+
 ## upstream の取り込み手順
 
 定期実行（T3 の scheduled task）は、この手順に従います。束縛したスレッドへ、実行ごとに新しいセッションで投稿されます。

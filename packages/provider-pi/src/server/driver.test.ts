@@ -3,7 +3,9 @@ import { assert, it } from "@effect/vitest";
 import { DEFAULT_SERVER_SETTINGS, ProviderInstanceId } from "@t3tools/contracts";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
+import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
+import * as Path from "effect/Path";
 import * as Queue from "effect/Queue";
 import * as Schema from "effect/Schema";
 import * as Sink from "effect/Sink";
@@ -73,11 +75,13 @@ const makePiSpawner = Effect.fnUntraced(function* (
             return Deferred.succeed(pendingCommand, undefined).pipe(Effect.asVoid);
           }
           const failed = cwd === "/failed" && request.type === "get_commands";
+          const disableExtensions = command.args.includes("--no-extensions");
           const data =
             request.type === "get_commands"
               ? {
                   commands: [
                     personalSkill,
+                    ...(disableExtensions ? [] : [{ name: "ext-user", source: "extension" }]),
                     ...(cwd?.endsWith("/pi-status-probe")
                       ? []
                       : [
@@ -90,6 +94,9 @@ const makePiSpawner = Effect.fnUntraced(function* (
                             },
                           },
                           { name: `prompt-${cwd?.slice(1)}`, source: "prompt" },
+                          ...(disableExtensions
+                            ? []
+                            : [{ name: `ext-${cwd?.slice(1)}`, source: "extension" }]),
                         ]),
                   ],
                 }
@@ -149,7 +156,7 @@ it.layer(layerTest)("PiDriver workspace discovery", (it) => {
       );
       assert.deepEqual(
         first.slashCommands.map((command) => command.name),
-        ["compact", "trust", "prompt-first"],
+        ["compact", "trust", "ext-user", "prompt-first", "ext-first"],
       );
       const machine = yield* instance.snapshot.getSnapshot;
       assert.deepEqual(
@@ -158,7 +165,7 @@ it.layer(layerTest)("PiDriver workspace discovery", (it) => {
       );
       assert.deepEqual(
         machine.slashCommands.map((command) => command.name),
-        ["compact", "trust"],
+        ["compact", "trust", "ext-user"],
       );
       assert.equal(first.instanceId, instance.instanceId);
       assert.equal(first.displayName, "My Pi");
@@ -227,5 +234,62 @@ it.layer(layerTest)("PiDriver workspace discovery", (it) => {
           ],
         );
       }),
+  );
+
+  it.effect(
+    "skips extensions during workspace command discovery unless the workspace has local Pi extensions or settings",
+    () =>
+      Effect.scoped(
+        Effect.gen(function* () {
+          const fs = yield* FileSystem.FileSystem;
+          const path = yield* Path.Path;
+          const plainWorkspace = yield* fs.makeTempDirectoryScoped({ prefix: "pi-plain-" });
+          const extWorkspace = yield* fs.makeTempDirectoryScoped({ prefix: "pi-ext-" });
+          const settingsWorkspace = yield* fs.makeTempDirectoryScoped({ prefix: "pi-settings-" });
+          yield* fs.makeDirectory(path.join(extWorkspace, ".pi", "extensions"), {
+            recursive: true,
+          });
+          yield* fs.makeDirectory(path.join(settingsWorkspace, ".pi"), { recursive: true });
+          yield* fs.writeFileString(path.join(settingsWorkspace, ".pi", "settings.json"), "{}");
+
+          const { spawner, launches } = yield* makePiSpawner();
+          const instance = yield* create().pipe(
+            Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, spawner),
+          );
+          yield* instance.snapshot.refresh;
+
+          const plainSnapshot = yield* instance.snapshotForCwd!(plainWorkspace);
+          const extSnapshot = yield* instance.snapshotForCwd!(extWorkspace);
+          const settingsSnapshot = yield* instance.snapshotForCwd!(settingsWorkspace);
+
+          const plainLaunch = launches.find((launch) => launch.options.cwd === plainWorkspace);
+          const extLaunch = launches.find((launch) => launch.options.cwd === extWorkspace);
+          const settingsLaunch = launches.find(
+            (launch) => launch.options.cwd === settingsWorkspace,
+          );
+
+          assert.includeMembers([...(plainLaunch?.args ?? [])], ["--no-extensions", "--no-tools"]);
+          assert.notInclude([...(extLaunch?.args ?? [])], "--no-extensions");
+          assert.notInclude([...(settingsLaunch?.args ?? [])], "--no-extensions");
+
+          // User extension commands from the machine snapshot are preserved on the lightweight path.
+          assert.include(
+            plainSnapshot.slashCommands.map((command) => command.name),
+            "ext-user",
+          );
+          assert.include(
+            plainSnapshot.slashCommands.map((command) => command.name),
+            `prompt-${plainWorkspace.slice(1)}`,
+          );
+          assert.include(
+            extSnapshot.slashCommands.map((command) => command.name),
+            `ext-${extWorkspace.slice(1)}`,
+          );
+          assert.include(
+            settingsSnapshot.slashCommands.map((command) => command.name),
+            `ext-${settingsWorkspace.slice(1)}`,
+          );
+        }),
+      ),
   );
 });
