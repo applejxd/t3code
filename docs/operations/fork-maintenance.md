@@ -43,6 +43,7 @@ fork の重複を消します。意図が反映されていなければ、新し
   インストーラを GitHub Release に出します。タグは `v<base>-fork.<n>` です。upstream は `-nightly.` と
   `-preview.` しか付けないので、タグが衝突しません。
 - 場所: `.github/workflows/release-fork.yml`。Windows のビルドは `release-desktop.yml` を変更せずに呼びます。
+  公開成功後は当 run の中間 Artifacts を即削除し、GitHub Free の 500 MB ストレージ枠超過を防ぎます（`ab14781e`）。
   普段は無効にしてあり、リリースのときだけ有効にします（[fork のリリース手順](#fork-のリリース手順)）。
 - 取り込み時: `release-desktop.yml` やビルドスクリプトが変わったら、fork の workflow が渡す入力が合っているか
   確認します。
@@ -323,11 +324,17 @@ worktree と枝（`t3/merge-upstream-tag-into-stable`）は実行をまたいで
    `git show --remerge-diff <マージコミット>` で見られます。upstream がテストを消し、fork のテストと同じ場所で衝突した
    ときは、upstream の削除に従い、fork 固有の挙動を試すテストだけ残します。続けて README 先頭の「Based on upstream」の版を
    新タグに更新し、同じ枝でコミットします。
-6. **検証**: マージとコミットの後に `vp run check:changed <基準>` を実行します。基準は、`<新タグ>` が `stable` に
+6. **検証とセキュリティ診断**: マージとコミットの後に `vp run check:changed <基準>` を実行します。基準は、`<新タグ>` が `stable` に
    入っていなければ `<新タグ>`、入っていれば `stable` です（docs だけの統合待ちを、全パッケージの検査にしないため）。
    衝突しない不整合（引数の追加、期待 URL など）もここで見つかります。workflow が変わると、
    全パッケージの型検査などが対象になります。全テスト、build、release smoke は CI が実行するので、
    出力の最後の「CI also runs」を見てください。
+   あわせて、新しいリリースの差分（`<旧タグ>..<新タグ>` とマージ後の独自パッチ周辺）について毎回次のセキュリティ診断を行います:
+   - 依存・サプライチェーン: `package.json` / `pnpm-lock.yaml` の不審な新規依存や `postinstall` 追加、`.github/workflows/*` の Action SHA ピン留め外れ・過剰な `permissions`・`pull_request_target`
+   - テレメトリ・外部通信: 既定 ON の外部送信の追加（パッチ 9 の opt-in 原則の維持）
+   - 認証・権限・秘密・コマンド実行: `apps/server/src/{auth,secrets,mcp}`、provider adapter での権限バイパス・任意コマンド実行・秘密漏洩リスク
+   - fork 上の定期 workflow: 新規 `schedule:`（cron）ワークフローの有無（`push` 後に `gh workflow disable` が必要）
+   重大な懸念があれば手順 7 の統合を行わず、`セキュリティ要確認` として根拠箇所を報告して止まります。問題がなければ報告に診断結果を記載します。
 7. **統合（必要なら本体の依存更新まで同じ 1 コマンドで）**:
    - 本体に触れずに確かめます。`git worktree list` で本体が `[stable]` であること、
      `git merge-tree --write-tree stable <枝>` が 0 で終わること（衝突があれば統合せず、報告して止まります）。
@@ -366,6 +373,7 @@ worktree と枝（`t3/merge-upstream-tag-into-stable`）は実行をまたいで
 - 前回の統合待ちを見つけた: `統合待ち（<未統合の最も古いコミットの日付> から）`。日付は手順 3 で控えたものです。
   続けて、今回の統合の結果（統合済み、または承認待ちと統合コマンド）を書きます。
 - `git merge-tree` が 0 以外（衝突）: `統合不可（衝突）`。統合コマンドは書かず、衝突したファイルを書きます。
+- セキュリティ診断で重大な懸念を見つけた: `セキュリティ要確認`。統合は行わず、該当箇所と根拠を書きます。
 
 ### 統合待ちのとき
 
@@ -404,6 +412,11 @@ Windows CLI zip、`SHA256SUMS`、署名なしの Windows x64 インストーラ�
 - **`release-fork.yml` は、普段は無効にしておきます**（GitHub 上の設定で、状態は `disabled_manually`）。無効のまま起動すると
   `HTTP 422: Cannot trigger a 'workflow_dispatch' on a disabled workflow` で失敗します。誰が・なぜ無効にしたかの記録は
   ありません。v0.1.10 と v0.1.11 は、どちらも「下見の間だけ有効にし、公開は無効のまま」という流れで出しました。
+- **有効化しても `HTTP 422: Actions has been disabled for this repository.` が出るとき**: upstream の `.github/workflows/` 更新を
+  取り込んだ後など、fork の Actions 実行同意フラグが外れていることがあります（REST API の `actions/permissions` は `enabled: true` のまま、
+  モバイルアプリにも表示されません）。Web ブラウザで `https://github.com/applejxd/t3code/actions` トップ画面を開き、緑の有効化ボタン
+  （`I understand my workflows, go ahead and enable them`）を押すと解消します。不要な upstream の `schedule:`（cron）ワークフローは
+  `disabled_manually` にしておきます。
 - **CI は `stable` では走りません**（`ci.yml` は PR と `main` への push だけ）。下見ビルドが、取り込んだコードを全プラットフォームで
   ビルドして確かめる、唯一の機会です。
 - **draft は `install.sh` と `install.ps1` から見えません**（どちらも draft を除外します）。GitHub の「latest」にも入りません
