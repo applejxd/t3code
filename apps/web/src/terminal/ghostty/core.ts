@@ -715,7 +715,8 @@ export class GhosttyTerminalCore {
 
   encodePaste(data: string): string {
     this.ensureActive();
-    const input = encoder.encode(data);
+    // Normalize CRLF from Windows clipboards before ghostty_paste_encode turns LF into CR.
+    const input = encoder.encode(data.replace(/\r\n/g, "\n"));
     if (input.length === 0) return "";
     const inputPointer = this.runtime.alloc(input.length);
     this.runtime.bytes(inputPointer, input.length).set(input);

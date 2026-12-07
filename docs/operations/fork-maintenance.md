@@ -275,6 +275,15 @@ fork の重複を消します。意図が反映されていなければ、新し
   重複分を削る。Pi 本体がプロジェクト拡張を `.pi/extensions`・`.pi/settings.json` 以外からも読む仕様に変わったら、
   `canSkipWorkspaceExtensions` の判定条件を追従させる。
 
+### 17. 組み込みシェルへの CRLF ペーストで空行が入る不具合を修正
+
+- 意図: Windows のクリップボードは複数行テキストを CRLF（`\r\n`）で返すため、コードブロックのコピーボタン等から組み込みシェルへ
+  ペーストすると、`libghostty-vt` の `ghostty_paste_encode` が非 bracketed 時に `\n` のみを `\r` に変換して `\r\r`（二重改行）となり、
+  bracketed 時も `\r\n` のまま PTY に渡って各行の間に空行が入っていた。`GhosttyTerminalCore.encodePaste` で `\r\n` を `\n` に正規化してから
+  WASM へ渡すことで、全ペースト経路で空行挿入を防ぐ。
+- 場所: `apps/web/src/terminal/ghostty/core.ts`（`encodePaste`）、テストは `apps/web/src/terminal/ghostty/core.test.ts`。
+- 取り込み時: upstream（または `libghostty-vt`）が `encodePaste` で CRLF 正規化を入れたら upstream を優先し、重複分を削る。
+
 ## upstream の取り込み手順
 
 定期実行（T3 の scheduled task）は、この手順に従います。束縛したスレッドへ、実行ごとに新しいセッションで投稿されます。

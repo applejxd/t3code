@@ -536,3 +536,28 @@ describe("GhosttyTerminalCore mouse encoding", () => {
     }
   });
 });
+
+describe("GhosttyTerminalCore paste encoding", () => {
+  it("normalizes CRLF line endings so multi-line pastes do not insert blank lines", async () => {
+    const core = await GhosttyTerminalCore.create(
+      40,
+      10,
+      8,
+      16,
+      {
+        foreground: { r: 255, g: 255, b: 255 },
+        background: { r: 0, g: 0, b: 0 },
+        cursor: { r: 255, g: 255, b: 255 },
+      },
+      () => {},
+    );
+    try {
+      expect(core.encodePaste("a\r\nb\r\nc")).toBe("a\rb\rc");
+      expect(core.encodePaste("a\nb")).toBe("a\rb");
+      core.write("\x1b[?2004h");
+      expect(core.encodePaste("a\r\nb\r\nc")).toBe("\x1b[200~a\nb\nc\x1b[201~");
+    } finally {
+      core.dispose();
+    }
+  });
+});
