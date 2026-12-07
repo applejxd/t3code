@@ -224,3 +224,97 @@ it.effect.each([
       );
     }),
 );
+
+it.effect("reuses a known Pi version instead of spawning `pi --version` when thinking is set", () =>
+  Effect.gen(function* () {
+    const pi = yield* makeFakePi(JSON.stringify({ subject: "Update README", body: "" }));
+    const versionProbes: Array<ReadonlyArray<string>> = [];
+    const spawner = ChildProcessSpawner.make((command) => {
+      if (ChildProcess.isStandardCommand(command) && command.args.includes("--version")) {
+        versionProbes.push(command.args.map(String));
+      }
+      return pi.spawner.spawn(command);
+    });
+    const textGeneration = yield* makePiTextGeneration(
+      { enabled: true, binaryPath: "pi", launchArgs: "", customModels: [] },
+      {},
+      (_driver, detected) =>
+        Effect.succeed(
+          detected === "0.84.2"
+            ? {
+                status: "broken" as const,
+                message: null,
+                recommendedVersion: null,
+                recommendedRange: ">=1.0.0",
+              }
+            : undefined,
+        ),
+      () => Effect.succeed("1.8.0"),
+    ).pipe(Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, spawner));
+
+    const result = yield* textGeneration.generateCommitMessage({
+      cwd: process.cwd(),
+      branch: "main",
+      stagedSummary: "M README.md",
+      stagedPatch: "diff --git a/README.md b/README.md",
+      modelSelection: createModelSelection(ProviderInstanceId.make("pi"), "default", [
+        { id: "thinking", value: "low" },
+      ]),
+    });
+
+    assert.equal(result.subject, "Update README");
+    assert.deepEqual(versionProbes, []);
+
+    const brokenTextGeneration = yield* makePiTextGeneration(
+      { enabled: true, binaryPath: "pi", launchArgs: "", customModels: [] },
+      {},
+      (_driver, detected) =>
+        Effect.succeed(
+          detected === "0.84.2"
+            ? {
+                status: "broken" as const,
+                message: null,
+                recommendedVersion: null,
+                recommendedRange: ">=1.0.0",
+              }
+            : undefined,
+        ),
+      () => Effect.succeed("0.84.2"),
+    ).pipe(Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, spawner));
+
+    const error = yield* brokenTextGeneration
+      .generateCommitMessage({
+        cwd: process.cwd(),
+        branch: "main",
+        stagedSummary: "M README.md",
+        stagedPatch: "diff --git a/README.md b/README.md",
+        modelSelection: createModelSelection(ProviderInstanceId.make("pi"), "default", [
+          { id: "thinking", value: "low" },
+        ]),
+      })
+      .pipe(Effect.flip);
+
+    assert.include(error.detail, "Pi 0.84.2 does not work");
+    assert.deepEqual(versionProbes, []);
+
+    const fallbackTextGeneration = yield* makePiTextGeneration(
+      { enabled: true, binaryPath: "pi", launchArgs: "", customModels: [] },
+      {},
+      undefined,
+      () => Effect.succeed(null),
+    ).pipe(Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, spawner));
+
+    const fallbackResult = yield* fallbackTextGeneration.generateCommitMessage({
+      cwd: process.cwd(),
+      branch: "main",
+      stagedSummary: "M README.md",
+      stagedPatch: "diff --git a/README.md b/README.md",
+      modelSelection: createModelSelection(ProviderInstanceId.make("pi"), "default", [
+        { id: "thinking", value: "low" },
+      ]),
+    });
+
+    assert.equal(fallbackResult.subject, "Update README");
+    assert.equal(versionProbes.length, 1);
+  }),
+);
