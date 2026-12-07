@@ -225,7 +225,7 @@ jobs:
             apps/server/dist
             apps/desktop/dist-electron
           if-no-files-found: error
-          retention-days: 3
+          retention-days: 1
 
   # The self-contained CLI archive for each platform install.sh supports, built
   # on hardware of its own architecture. There is no darwin-x64: install.sh
@@ -353,6 +353,7 @@ jobs:
           if-no-files-found: error
           # The archive is already gzip; deflating it again saves under 2%.
           compression-level: 0
+          retention-days: 1
 
   # Built on Linux like upstream's Windows jobs, with the native checks on a
   # Windows runner. The Windows desktop embeds the same-arch Linux CLI archive
@@ -393,6 +394,7 @@ jobs:
     runs-on: ubuntu-24.04
     timeout-minutes: 30
     permissions:
+      actions: write
       contents: write
     steps:
       - name: Download Windows desktop artifacts
@@ -501,3 +503,18 @@ jobs:
           files: ${{ steps.release_files.outputs.files }}
           fail_on_unmatched_files: true
           token: ${{ github.token }}
+
+      # Intermediate build artifacts (including those uploaded by release-desktop.yml)
+      # count against the account's 500 MB Actions storage quota even on public repos.
+      - name: Delete run artifacts
+        if: success()
+        continue-on-error: true
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          ids="$(gh api "repos/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}/artifacts" --paginate --jq '.artifacts[] | select(.expired == false) | .id')"
+          for id in $ids; do
+            gh api -X DELETE "repos/${GITHUB_REPOSITORY}/actions/artifacts/${id}" >/dev/null || echo "::warning::Failed to delete artifact ${id}"
+          done
