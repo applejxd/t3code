@@ -313,6 +313,15 @@ fork の重複を消します。意図が反映されていなければ、新し
 - 取り込み時: upstream が `@effect/platform-node-shared` の Windows stdio ドレイン上限、Pi ネイティブ `.exe` 探索、
   または `GitVcsDriver` の非リポジトリ FS 先行判定を入れたら upstream を優先し、重複分を削る。
 
+### 19. Forgejo / Gitea の Actions チェックログ取得と再実行（PR #1、`a5f87efad` / `ffb2e866c`）
+
+- 意図: Forgejo / Gitea ホストの PR に対しても `ci_logs`（`getCheckLogs`）と `ci_rerun`（`rerunChecks`）を使えるようにする。
+- 場所:
+  - `packages/source-control-forgejo/src/server/ForgejoPullRequestProvider.ts`（`getCheckLogs` / `rerunChecks`、`GET .../actions/runs/{run}/jobs` での照合、`byRun` + `rerun-failed-jobs`、16 MiB 切り捨て、Actions 専用 404 文言）
+  - `packages/source-control-forgejo/src/server/ForgejoCli.ts`（任意の `maxOutputBytes` / `allowTruncated` / `timeoutMs`、非 2xx エラー本文の 2,000 文字制限）
+  - テスト: `ForgejoPullRequestProvider.test.ts`、`ForgejoSourceControlProvider.test.ts`
+- 取り込み時: upstream が `ForgejoPullRequestProvider` に `getCheckLogs` / `rerunChecks` を実装したら upstream を優先して統合判断する。
+
 ## upstream の取り込み手順
 
 定期実行（T3 の scheduled task）は、この手順に従います。束縛したスレッドへ、実行ごとに新しいセッションで投稿されます。
@@ -513,3 +522,20 @@ R=applejxd/t3code; V=0.1.11-fork.1
 
 下見を飛ばして、有効にしてからタグを push する方法もあります。ビルドが終わると、すぐ公開されて「latest」になります。
 取り消しに手間がかかるので、使いません。
+
+## 定期見直しアイテム（運用検討事項）
+
+### フォーク上の PR CI（`ci.yml` / `mobile-fingerprint-check.yml`）の扱い
+
+- **現象**（2026-12-09、PR #1 での確認）: `applejxd/t3code` の `stable` 向け PR で、上流由来の
+  `.github/workflows/ci.yml` と `.github/workflows/mobile-fingerprint-check.yml` が `blacksmith-*-ubuntu-2404` /
+  `blacksmith-6vcpu-macos-27` ランナー指定のまま発火し、フォーク側に Blacksmith ランナーが無いため 11 ジョブ
+  （`Changes` / `Lint` / `Test Server 1`〜`8` / `Native fingerprint diff`）が永遠に `pending`（queued）で止まった。
+  GitHub 標準ランナー（`ubuntu-24.04`）を使う `agent-context-budget.yml` のみ成功した。
+- **現状**（2026-12-09 確認）: `ci.yml`・`mobile-fingerprint-check.yml`・`agent-context-budget.yml` はいずれも `active`。
+  `release.yml` には `pingdotgg/t3code` 限定のガードがあるが、`ci.yml` にはリポジトリ制限が無い。
+- **検討選択肢**（次回運用見直し時に利用者判断）:
+  1. `gh workflow disable ci.yml -R applejxd/t3code` と `gh workflow disable mobile-fingerprint-check.yml -R applejxd/t3code` で
+     フォーク上の不要ワークフローを無効化する（上流取り込み時のコンフリクトを回避でき、既存の `schedule:` 無効化運用とも揃う）。
+  2. 上流 `ci.yml` 等は無効化したうえで、フォーク向けに `ubuntu-24.04` で動く軽量 PR CI（`vp run check:changed` 相当）を別ワークフローで用意する。
+  3. 現状維持（ローカルで `vp run check:changed origin/stable` を回してマージする。必須チェックではないためマージ自体は可能）。
