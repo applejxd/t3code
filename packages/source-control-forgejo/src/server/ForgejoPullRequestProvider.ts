@@ -13,8 +13,12 @@ import * as ForgejoCli from "./ForgejoCli.ts";
 import { parseDiffFileRevisions } from "@t3tools/source-control-core/server/diffFileRevisions";
 import {
   PullRequestProviderError,
+  tailLogLines,
   type ProviderChangeRequestDetail,
   type ProviderChangeRequestSummary,
+  type ProviderCheckLog,
+  type ProviderCheckReference,
+  type ProviderCheckRerun,
   type ProviderRepositoryRef,
   type PullRequestProviderApi,
 } from "@t3tools/source-control-core/server/PullRequestProvider";
@@ -104,6 +108,72 @@ const reviewCommentId = (review: typeof ForgejoReview.Type) =>
   /#issuecomment-([1-9]\d*)$/.exec(review.html_url ?? "")?.[1];
 
 const decodePullRequest = decodeJsonResult(ForgejoPullRequest);
+
+const CHECK_LOG_MAX_BYTES = 16 * 1024 * 1024;
+const CHECK_LOG_TIMEOUT_MS = 60_000;
+const MAX_RUN_JOB_PAGES = 10;
+const FAILED_CONCLUSIONS = new Set(["failure", "cancelled", "timed_out", "startup_failure"]);
+const NOT_AN_ACTIONS_JOB =
+  "This check is not a Forgejo Actions job for this repository. Open its url.";
+const UNMATCHED_ACTIONS_JOB =
+  "This server's Actions API does not match this check link to a job. Open its url.";
+const RUN_JOBS_NOT_FOUND =
+  "This server does not expose Actions job details for this run, or the run was not found.";
+const JOB_LOG_NOT_FOUND = "Forgejo returned no log for this job.";
+const JOB_RERUN_NOT_FOUND =
+  "This server does not support re-running Actions jobs via its API, or the job was not found.";
+const ONE_JOB_AT_A_TIME =
+  "Forgejo re-runs one job of a run at a time. Re-run this one after the other finishes.";
+
+const ForgejoActionJob = Schema.Struct({
+  id: Schema.Number,
+  run_id: Schema.optional(Schema.NullOr(Schema.Number)),
+  html_url: Schema.optional(Schema.NullOr(Schema.String)),
+  conclusion: Schema.optional(Schema.NullOr(Schema.String)),
+});
+
+const ForgejoActionRunJobs = Schema.Struct({
+  jobs: Schema.optional(Schema.NullOr(Schema.Array(ForgejoActionJob))),
+  total_count: Schema.optional(Schema.NullOr(Schema.Number)),
+});
+
+const normalizePathname = (pathname: string) => pathname.replace(/\/+$/, "").toLowerCase();
+
+const decodePathSegment = (segment: string) => {
+  try {
+    return decodeURIComponent(segment);
+  } catch {
+    return segment;
+  }
+};
+
+/** The run and address of an Actions status on this repository: `/<repo>/actions/runs/<run>/jobs/<n>`. */
+function actionsJobLink(
+  url: string | null,
+  input: Pick<ProviderRepositoryRef, "repository" | "host">,
+) {
+  const parsed = url === null ? null : URL.parse(url);
+  if (parsed === null || (parsed.protocol !== "http:" && parsed.protocol !== "https:")) return null;
+  if (input.host !== undefined) {
+    const hostAuthority = input.host.replace(/^https?:\/\//i, "").replace(/\/.*$/, "");
+    const expectedHost = URL.parse(`${parsed.protocol}//${hostAuthority}`)?.host;
+    if (expectedHost === undefined || parsed.host !== expectedHost) return null;
+  }
+  const normalized = normalizePathname(parsed.pathname);
+  const match = /^\/(.+)\/actions\/runs\/(\d+)\/jobs\/(\d+)$/.exec(normalized);
+  if (match === null) return null;
+  const repoSegments = match[1]!
+    .split("/")
+    .map((segment) => decodePathSegment(segment).toLowerCase());
+  const expectedSegments = input.repository.split("/").map((segment) => segment.toLowerCase());
+  if (
+    repoSegments.length !== expectedSegments.length ||
+    repoSegments.some((segment, index) => segment !== expectedSegments[index])
+  ) {
+    return null;
+  }
+  return { run: Number(match[2]), host: parsed.host, pathname: normalized };
+}
 
 /** Only the PATCH reply carries the pull request; merge and update reply with an empty body. */
 function forgejoActionSummary(stdout: string): ProviderChangeRequestSummary | undefined {
@@ -369,6 +439,111 @@ export const make = Effect.gen(function* () {
     const orgIds = new Set(org.items.map((label) => label.id));
     return { items, all, orgIds, truncated: repo.truncated || org.truncated };
   });
+  /** Sign-in, rate-limit and missing-CLI failures fail the call; the rest belong to one check. */
+  const isCheckFailure = (error: PullRequestProviderError) =>
+    error.reason === "not-found" || error.reason === "failed";
+  const readRunJobs = Effect.fn("ForgejoPullRequestProvider.readRunJobs")(function* (
+    input: ProviderRepositoryRef,
+    run: number,
+  ) {
+    const jobs: Array<typeof ForgejoActionJob.Type> = [];
+    for (let index = 1; index <= MAX_RUN_JOB_PAGES; index++) {
+      const result = yield* request({
+        ...input,
+        path: `${repoPath(input)}/actions/runs/${run}/jobs?limit=50&page=${index}`,
+      });
+      if (result.stdoutTruncated) {
+        return yield* failure("readRunJobs", "Forgejo response exceeded the output limit.");
+      }
+      const decoded = decodeJsonResult(ForgejoActionRunJobs)(result.stdout);
+      if (Result.isFailure(decoded)) {
+        return yield* failure(
+          "readRunJobs",
+          "Forgejo returned an invalid response.",
+          decoded.failure,
+        );
+      }
+      const rows = decoded.success.jobs ?? [];
+      jobs.push(...rows);
+      const headerTotal = Number(/^x-total-count:\s*(\d+)/im.exec(result.stderr)?.[1]);
+      const total =
+        decoded.success.total_count ?? (Number.isFinite(headerTotal) ? headerTotal : undefined);
+      const links = /^link:\s*(.*)$/im.exec(result.stderr)?.[1];
+      const hasNextLink = links !== undefined && /rel="?next"?/i.test(links);
+      const more = rows.length > 0 && (total !== undefined ? jobs.length < total : hasNextLink);
+      if (!more) return { jobs, complete: true };
+    }
+    return { jobs, complete: false };
+  });
+  /**
+   * Resolve each check's Actions job via its run's job list so both `/jobs/<id>` and
+   * `/jobs/<index>` links match by `html_url` and checks sharing a run make one request.
+   */
+  const locateActionsJobs = Effect.fn("ForgejoPullRequestProvider.locateActionsJobs")(function* (
+    input: ProviderRepositoryRef,
+    checks: ReadonlyArray<ProviderCheckReference>,
+  ) {
+    const parsed = checks.map((check) => ({ check, link: actionsJobLink(check.url, input) }));
+    const uniqueRuns = [
+      ...new Set(parsed.flatMap(({ link }) => (link === null ? [] : [link.run]))),
+    ];
+    type RunLookup =
+      | {
+          readonly ok: true;
+          readonly jobs: ReadonlyArray<typeof ForgejoActionJob.Type>;
+          readonly complete: boolean;
+        }
+      | { readonly ok: false; readonly detail: string };
+    const runs = new Map<number, RunLookup>();
+    yield* Effect.forEach(
+      uniqueRuns,
+      (run) =>
+        readRunJobs(input, run).pipe(
+          Effect.map((result): RunLookup => ({ ok: true, ...result })),
+          Effect.catchIf(isCheckFailure, (error) =>
+            Effect.succeed<RunLookup>({
+              ok: false,
+              detail: error.reason === "not-found" ? RUN_JOBS_NOT_FOUND : error.detail,
+            }),
+          ),
+          Effect.tap((entry) => Effect.sync(() => runs.set(run, entry))),
+        ),
+      { concurrency: 4, discard: true },
+    );
+    return parsed.map(({ check, link }) => {
+      if (link === null) {
+        return { check, run: null, job: null, runJobs: null, detail: NOT_AN_ACTIONS_JOB };
+      }
+      const lookup = runs.get(link.run);
+      if (lookup === undefined || !lookup.ok) {
+        return {
+          check,
+          run: link.run,
+          job: null,
+          runJobs: null,
+          detail: lookup?.detail ?? RUN_JOBS_NOT_FOUND,
+        };
+      }
+      const job = lookup.jobs.find((candidate) => {
+        const candidateUrl = candidate.html_url ? URL.parse(candidate.html_url) : null;
+        return (
+          candidateUrl !== null &&
+          candidateUrl.host === link.host &&
+          normalizePathname(candidateUrl.pathname) === link.pathname
+        );
+      });
+      if (job === undefined) {
+        return {
+          check,
+          run: link.run,
+          job: null,
+          runJobs: lookup,
+          detail: UNMATCHED_ACTIONS_JOB,
+        };
+      }
+      return { check, run: link.run, job, runJobs: lookup, detail: null };
+    });
+  });
   const unsupported = (operation: string) =>
     Effect.fail(failure(operation, `Forgejo does not expose ${operation} through its API.`));
   const provider: PullRequestProviderApi = {
@@ -455,6 +630,123 @@ export const make = Effect.gen(function* () {
         return { state: forgejoChangeRequest(pr).state, checks: yield* readChecks(input, pr) };
       },
     ),
+    getCheckLogs: Effect.fn("ForgejoPullRequestProvider.getCheckLogs")(function* (input) {
+      const located = yield* locateActionsJobs(input, input.checks);
+      return yield* Effect.forEach(
+        located,
+        ({ check, job, detail }): Effect.Effect<ProviderCheckLog, PullRequestProviderError> => {
+          const unread = (message: string) => ({
+            name: check.name,
+            url: check.url,
+            log: null,
+            truncated: false,
+            detail: message,
+          });
+          if (job === null) return Effect.succeed(unread(detail ?? UNMATCHED_ACTIONS_JOB));
+          return request({
+            ...input,
+            path: `${repoPath(input)}/actions/jobs/${job.id}/logs`,
+            maxOutputBytes: CHECK_LOG_MAX_BYTES,
+            allowTruncated: true,
+            timeoutMs: CHECK_LOG_TIMEOUT_MS,
+          }).pipe(
+            Effect.map((result) => {
+              if (result.stdout === "" && !result.stdoutTruncated) {
+                return unread("Forgejo returned an empty log for this job.");
+              }
+              const tail = tailLogLines(result.stdout, input.tailLines);
+              return {
+                name: check.name,
+                url: check.url,
+                log: tail.log,
+                truncated: tail.truncated || result.stdoutTruncated,
+                detail: result.stdoutTruncated
+                  ? "The log is too large; this is from its start."
+                  : null,
+              };
+            }),
+            Effect.catchIf(isCheckFailure, (error) =>
+              Effect.succeed(
+                unread(error.reason === "not-found" ? JOB_LOG_NOT_FOUND : error.detail),
+              ),
+            ),
+          );
+        },
+        { concurrency: 4 },
+      );
+    }),
+    // Gitea refuses a second job re-run while a run is restarting, so a run's jobs go together.
+    rerunChecks: Effect.fn("ForgejoPullRequestProvider.rerunChecks")(function* (input) {
+      const located = yield* locateActionsJobs(input, input.checks);
+      const byRun = new Map<
+        number,
+        {
+          readonly complete: boolean;
+          readonly allJobs: ReadonlyArray<typeof ForgejoActionJob.Type>;
+          readonly selectedJobIds: Array<number>;
+        }
+      >();
+      for (const entry of located) {
+        if (entry.run === null || entry.job === null || entry.runJobs === null) continue;
+        const runId = entry.job.run_id ?? entry.run;
+        const group = byRun.get(runId);
+        if (group === undefined) {
+          byRun.set(runId, {
+            complete: entry.runJobs.complete,
+            allJobs: entry.runJobs.jobs,
+            selectedJobIds: [entry.job.id],
+          });
+        } else if (!group.selectedJobIds.includes(entry.job.id)) {
+          group.selectedJobIds.push(entry.job.id);
+        }
+      }
+      const post = (path: string) =>
+        write({ ...input, method: "POST", path }).pipe(
+          Effect.as<string | null>(null),
+          Effect.catchIf(isCheckFailure, (error) =>
+            Effect.succeed(error.reason === "not-found" ? JOB_RERUN_NOT_FOUND : error.detail),
+          ),
+        );
+      const outcomes = new Map<number, string | null>();
+      yield* Effect.forEach(
+        byRun,
+        ([run, group]) =>
+          Effect.gen(function* () {
+            const [first, ...rest] = group.selectedJobIds;
+            if (first === undefined) return;
+            if (rest.length > 0 && group.complete) {
+              const failed = new Set(
+                group.allJobs
+                  .filter((job) => FAILED_CONCLUSIONS.has(job.conclusion ?? ""))
+                  .map((job) => job.id),
+              );
+              if (
+                failed.size === group.selectedJobIds.length &&
+                group.selectedJobIds.every((id) => failed.has(id))
+              ) {
+                const outcome = yield* post(
+                  `${repoPath(input)}/actions/runs/${run}/rerun-failed-jobs`,
+                );
+                for (const id of group.selectedJobIds) outcomes.set(id, outcome);
+                return;
+              }
+            }
+            outcomes.set(
+              first,
+              yield* post(`${repoPath(input)}/actions/runs/${run}/jobs/${first}/rerun`),
+            );
+            for (const id of rest) outcomes.set(id, ONE_JOB_AT_A_TIME);
+          }),
+        { concurrency: 2, discard: true },
+      );
+      return located.map(({ check, job, detail }): ProviderCheckRerun => {
+        if (job === null) {
+          return { name: check.name, rerun: false, detail: detail ?? UNMATCHED_ACTIONS_JOB };
+        }
+        const outcome = outcomes.get(job.id) ?? null;
+        return { name: check.name, rerun: outcome === null, detail: outcome };
+      });
+    }),
     getChangeRequest: Effect.fn("ForgejoPullRequestProvider.getChangeRequest")(function* (input) {
       const [pr, repo, viewer] = yield* Effect.all(
         [getPull(input), getRepo(input), getViewer(input)],
