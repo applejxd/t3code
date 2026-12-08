@@ -327,3 +327,124 @@ it.effect("lists organization labels after repository labels, tolerating a perso
     });
   }),
 );
+
+const actionsInput = { cwd: "/forgejo", repository: "maria/project", host: "forge.example:3000" };
+const actionsChecks = [
+  { name: "unit", url: "https://forge.example:3000/maria/project/actions/runs/21/jobs/69" },
+  // Older Gitea and Forgejo link the job's index within its run, not its id.
+  { name: "index", url: "https://forge.example:3000/maria/project/actions/runs/7/jobs/1" },
+  { name: "external", url: "https://ci.example/build/42" },
+  { name: "none", url: null },
+];
+const actionsProvider = (calls: Array<{ path: string; method?: string }>, rerunStatus = 201) =>
+  ForgejoPullRequestProvider.make.pipe(
+    Effect.provide(
+      Layer.mock(ForgejoCli.ForgejoCli)({
+        api: (input) => {
+          calls.push({ path: input.path, ...(input.method ? { method: input.method } : {}) });
+          const reply = (text: string) => Effect.succeed(TestSourceControlHost.processOutput(text));
+          switch (input.path) {
+            case "repos/maria/project/actions/jobs/69":
+              return reply(
+                JSON.stringify({
+                  id: 69,
+                  run_id: 21,
+                  html_url: "https://forge.example:3000/maria/project/actions/runs/21/jobs/69",
+                }),
+              );
+            case "repos/maria/project/actions/jobs/1":
+              return reply(
+                JSON.stringify({
+                  id: 1,
+                  run_id: 3,
+                  html_url: "https://forge.example:3000/maria/project/actions/runs/3/jobs/0",
+                }),
+              );
+            case "repos/maria/project/actions/jobs/69/logs":
+              return reply("one\ntwo\nthree\n");
+            case "repos/maria/project/actions/runs/21/jobs/69/rerun":
+              return rerunStatus === 201
+                ? reply("")
+                : Effect.fail(
+                    new ForgejoCli.ForgejoCliError({
+                      command: "gt",
+                      cwd: "/forgejo",
+                      detail: "Forgejo API request failed (HTTP 409).",
+                      httpStatus: 409,
+                    }),
+                  );
+            default:
+              return Effect.fail(
+                new ForgejoCli.ForgejoCliError({
+                  command: "gt",
+                  cwd: "/forgejo",
+                  detail: "not found",
+                  reason: "not-found",
+                  httpStatus: 404,
+                }),
+              );
+          }
+        },
+      }),
+    ),
+  );
+
+it.effect(
+  "reads the log tail of a job addressed by its id, and explains the checks it cannot",
+  () =>
+    Effect.gen(function* () {
+      const calls: Array<{ path: string; method?: string }> = [];
+      const provider = yield* actionsProvider(calls);
+      const logs = yield* provider.getCheckLogs!({
+        ...actionsInput,
+        checks: actionsChecks,
+        tailLines: 2,
+      });
+      assert.deepStrictEqual(
+        logs.map(({ name, log, truncated }) => ({ name, log, truncated })),
+        [
+          { name: "unit", log: "two\nthree", truncated: true },
+          { name: "index", log: null, truncated: false },
+          { name: "external", log: null, truncated: false },
+          { name: "none", log: null, truncated: false },
+        ],
+      );
+      assert.match(logs[1]!.detail!, /does not address this job/);
+      assert.match(logs[2]!.detail!, /not run by Forgejo Actions/);
+      // A job whose link does not name its id is never read.
+      assert.notInclude(
+        calls.map((call) => call.path),
+        "repos/maria/project/actions/jobs/1/logs",
+      );
+    }),
+);
+
+it.effect("re-runs a job addressed by its id and reports a refusal per check", () =>
+  Effect.gen(function* () {
+    const calls: Array<{ path: string; method?: string }> = [];
+    const provider = yield* actionsProvider(calls);
+    const reruns = yield* provider.rerunChecks!({ ...actionsInput, checks: actionsChecks });
+    assert.deepStrictEqual(
+      reruns.map(({ name, rerun }) => ({ name, rerun })),
+      [
+        { name: "unit", rerun: true },
+        { name: "index", rerun: false },
+        { name: "external", rerun: false },
+        { name: "none", rerun: false },
+      ],
+    );
+    assert.deepStrictEqual(
+      calls.filter((call) => call.method === "POST").map((call) => call.path),
+      ["repos/maria/project/actions/runs/21/jobs/69/rerun"],
+    );
+
+    const refusing = yield* actionsProvider([], 409);
+    const refused = yield* refusing.rerunChecks!({
+      ...actionsInput,
+      checks: actionsChecks.slice(0, 1),
+    });
+    assert.deepStrictEqual(refused, [
+      { name: "unit", rerun: false, detail: "Forgejo API request failed (HTTP 409)." },
+    ]);
+  }),
+);

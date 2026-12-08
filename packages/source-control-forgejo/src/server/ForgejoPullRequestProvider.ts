@@ -13,8 +13,11 @@ import * as ForgejoCli from "./ForgejoCli.ts";
 import { parseDiffFileRevisions } from "@t3tools/source-control-core/server/diffFileRevisions";
 import {
   PullRequestProviderError,
+  tailLogLines,
   type ProviderChangeRequestDetail,
   type ProviderChangeRequestSummary,
+  type ProviderCheckLog,
+  type ProviderCheckRerun,
   type ProviderRepositoryRef,
   type PullRequestProviderApi,
 } from "@t3tools/source-control-core/server/PullRequestProvider";
@@ -104,6 +107,24 @@ const reviewCommentId = (review: typeof ForgejoReview.Type) =>
   /#issuecomment-([1-9]\d*)$/.exec(review.html_url ?? "")?.[1];
 
 const decodePullRequest = decodeJsonResult(ForgejoPullRequest);
+
+const ForgejoActionJob = Schema.Struct({
+  id: Schema.Number,
+  run_id: Schema.Number,
+  html_url: Schema.optional(Schema.NullOr(Schema.String)),
+});
+
+const withoutTrailingSlash = (pathname: string) => pathname.replace(/\/$/, "");
+
+/** The run and job a Gitea Actions status links to: `/<repo>/actions/runs/<run>/jobs/<job>`. */
+function actionsJobLink(url: string | null) {
+  const pathname = url === null ? undefined : URL.parse(url)?.pathname;
+  if (pathname === undefined) return null;
+  const match = /\/actions\/runs\/(\d+)\/jobs\/(\d+)\/?$/.exec(pathname);
+  return match === null
+    ? null
+    : { run: Number(match[1]), job: Number(match[2]), pathname: withoutTrailingSlash(pathname) };
+}
 
 /** Only the PATCH reply carries the pull request; merge and update reply with an empty body. */
 function forgejoActionSummary(stdout: string): ProviderChangeRequestSummary | undefined {
@@ -369,6 +390,39 @@ export const make = Effect.gen(function* () {
     const orgIds = new Set(org.items.map((label) => label.id));
     return { items, all, orgIds, truncated: repo.truncated || org.truncated };
   });
+  /**
+   * The Actions job a check links to, or why it cannot be reached through the API. Gitea's REST
+   * job routes take job ids; older Gitea and Forgejo link `/jobs/<index within the run>`, so the
+   * link is trusted only when the job it names reports the same run and address.
+   */
+  const locateActionsJob = Effect.fn("ForgejoPullRequestProvider.locateActionsJob")(function* (
+    input: ProviderRepositoryRef,
+    url: string | null,
+  ) {
+    const link = actionsJobLink(url);
+    if (link === null) {
+      return { detail: "This check was not run by Forgejo Actions. Open its url." };
+    }
+    const job = yield* read(
+      { ...input, path: `${repoPath(input)}/actions/jobs/${link.job}` },
+      ForgejoActionJob,
+    );
+    const address = job.html_url ? URL.parse(job.html_url)?.pathname : undefined;
+    if (
+      job.id !== link.job ||
+      job.run_id !== link.run ||
+      (address === undefined ? undefined : withoutTrailingSlash(address)) !== link.pathname
+    ) {
+      return {
+        detail:
+          "This server's Actions API does not address this job by the id in its link. Open its url.",
+      };
+    }
+    return { run: link.run, job: link.job };
+  });
+  /** Sign-in, rate-limit and missing-CLI failures fail the call; the rest belong to one check. */
+  const isCheckFailure = (error: PullRequestProviderError) =>
+    error.reason === "not-found" || error.reason === "forbidden" || error.reason === "failed";
   const unsupported = (operation: string) =>
     Effect.fail(failure(operation, `Forgejo does not expose ${operation} through its API.`));
   const provider: PullRequestProviderApi = {
@@ -455,6 +509,62 @@ export const make = Effect.gen(function* () {
         return { state: forgejoChangeRequest(pr).state, checks: yield* readChecks(input, pr) };
       },
     ),
+    getCheckLogs: Effect.fn("ForgejoPullRequestProvider.getCheckLogs")(function* (input) {
+      return yield* Effect.forEach(
+        input.checks,
+        (check): Effect.Effect<ProviderCheckLog, PullRequestProviderError> => {
+          const unread = (detail: string) => ({
+            name: check.name,
+            url: check.url,
+            log: null,
+            truncated: false,
+            detail,
+          });
+          return Effect.gen(function* () {
+            const located = yield* locateActionsJob(input, check.url);
+            if ("detail" in located) return unread(located.detail);
+            const result = yield* request({
+              ...input,
+              path: `${repoPath(input)}/actions/jobs/${located.job}/logs`,
+            });
+            const tail = tailLogLines(result.stdout, input.tailLines);
+            return {
+              name: check.name,
+              url: check.url,
+              log: tail.log,
+              truncated: tail.truncated,
+              detail: null,
+            };
+          }).pipe(Effect.catchIf(isCheckFailure, (error) => Effect.succeed(unread(error.detail))));
+        },
+        { concurrency: 4 },
+      );
+    }),
+    // Gitea restarts a job together with the jobs that need it, so checks sharing a run go one
+    // after another.
+    rerunChecks: Effect.fn("ForgejoPullRequestProvider.rerunChecks")(function* (input) {
+      return yield* Effect.forEach(
+        input.checks,
+        (check): Effect.Effect<ProviderCheckRerun, PullRequestProviderError> =>
+          Effect.gen(function* () {
+            const located = yield* locateActionsJob(input, check.url);
+            if ("detail" in located) {
+              return { name: check.name, rerun: false, detail: located.detail };
+            }
+            yield* write({
+              ...input,
+              method: "POST",
+              path: `${repoPath(input)}/actions/runs/${located.run}/jobs/${located.job}/rerun`,
+            });
+            return { name: check.name, rerun: true, detail: null };
+          }).pipe(
+            Effect.catchIf(isCheckFailure, (error) =>
+              Effect.succeed({ name: check.name, rerun: false, detail: error.detail }),
+            ),
+          ),
+        { concurrency: 1 },
+      );
+    }),
     getChangeRequest: Effect.fn("ForgejoPullRequestProvider.getChangeRequest")(function* (input) {
       const [pr, repo, viewer] = yield* Effect.all(
         [getPull(input), getRepo(input), getViewer(input)],
