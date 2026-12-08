@@ -85,7 +85,7 @@ describe("VcsDriverRegistry", () => {
           repoDir,
         );
         assert.equal((yield* registry.resolve({ cwd: repoDir })).repository.rootPath, repoDir);
-        assert.equal(calls.filter((call) => call === DETECT_COMMAND).length, 2);
+        assert.equal(calls.filter((call) => call === DETECT_COMMAND).length, 1);
       }).pipe(Effect.provide(makeDiskBackedLayer(repoDir, calls)));
     }).pipe(Effect.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))),
   );
