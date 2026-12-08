@@ -204,4 +204,48 @@ describe("SpawnWorker", () => {
       }
     }).pipe(Effect.scoped, Effect.provide(layer)),
   );
+
+  it.live(
+    "closes worker pipes when destroyed after the leader exited with an orphan holding stdio",
+    () =>
+      Effect.gen(function* () {
+        let grandchildPid = 0;
+        yield* Effect.addFinalizer(() =>
+          Effect.sync(() => {
+            if (grandchildPid > 0) {
+              try {
+                process.kill(grandchildPid, "SIGKILL");
+              } catch {}
+            }
+          }),
+        );
+        const child = SpawnWorker.spawnPiped(
+          process.execPath,
+          [
+            "-e",
+            "const c=require('child_process').spawn(process.execPath,['-e','setInterval(()=>{},1e3)'],{detached:true,stdio:['ignore',1,2]});c.unref();process.stdout.write(String(c.pid)+'\\n');process.exit(0);",
+          ],
+          {},
+        );
+        grandchildPid = yield* Effect.promise(
+          () =>
+            new Promise<number>((resolve) =>
+              child.stdout.once("data", (chunk) => resolve(Number(String(chunk).trim()))),
+            ),
+        );
+        yield* Effect.promise(() =>
+          child.exited
+            ? Promise.resolve()
+            : new Promise<void>((resolve) => child.once("exit", () => resolve())),
+        );
+        expect(child.exited).toBe(true);
+        expect(child.closed).toBe(false);
+
+        const closed = new Promise<void>((resolve) => child.once("close", () => resolve()));
+        child.stdout.destroy();
+        child.stderr.destroy();
+        yield* Effect.promise(() => closed);
+        expect(child.closed).toBe(true);
+      }).pipe(Effect.scoped, Effect.provide(layer)),
+  );
 });

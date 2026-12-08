@@ -203,6 +203,30 @@ describe("runProcess", () => {
       expect(result.code).toBe(0);
     }),
   );
+
+  it.effect("completes on Windows when root exits while orphaned descendants hold pipes open", () =>
+    Effect.gen(function* () {
+      const encoder = new TextEncoder();
+      const spawner = makeSpawner(() =>
+        Effect.succeed(
+          makeHandle({
+            code: 0,
+            stdout: Stream.concat(Stream.make(encoder.encode("ok\n")), Stream.never),
+            stderr: Stream.never,
+          }),
+        ),
+      );
+
+      const result = yield* runWith(spawner)({
+        command: "gh.exe",
+        args: ["auth", "status"],
+        postExitDrainGrace: "10 millis",
+      }).pipe(Effect.provideService(HostProcess.Platform, "win32"));
+
+      expect(result.stdout).toBe("ok\n");
+      expect(result.code).toBe(0);
+    }),
+  );
 });
 
 // The server's spawner stack, as server.ts builds it.

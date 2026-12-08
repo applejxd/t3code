@@ -285,6 +285,34 @@ fork の重複を消します。意図が反映されていなければ、新し
 - 場所: `apps/web/src/terminal/ghostty/core.ts`（`encodePaste`）、テストは `apps/web/src/terminal/ghostty/core.test.ts`。
 - 取り込み時: upstream（または `libghostty-vt`）が `encodePaste` で CRLF 正規化を入れたら upstream を優先し、重複分を削る。
 
+### 18. Windows 子プロセス shim 回避・ツリー kill とパイプ回収・非 Git フォルダ走査の `git` spawn 抑止
+
+- 意図: Windows（特にファイル監視フックが常駐する環境）で発生していた 3 系統の子プロセスボトルネックとハングを防ぐ。
+  1. Pi の既定バイナリ（`binaryPath` 未指定または `"pi"`）解決で、`PATH` が `.cmd`/`.bat` shim（`mise\shims\pi.cmd` によるピン留めを含む）
+     または未解決かつ `%LOCALAPPDATA%\Programs\pi\current\pi.exe` が実在するときはネイティブ `pi.exe` を優先し、メンテナンス判定にも同じ
+     実体パスを渡す。また `ProcessRunner`・Pi・`bws` では純粋なネイティブ `.exe` 用 npm cmd-shim も `bypassNpmShim: true` で直接起動する
+     （一般コマンドの `mise\shims\*.cmd` 無条件バイパスはプロジェクトローカル `mise.toml` や `[env]`・`mise trust` を壊すため行わず、
+     `PATHEXT` の既存 `.exe` 優先を維持する）。
+  2. Windows で `cmd.exe` 等の親ラッパーだけ先に終了し孤児化した子孫が stdio パイプを握り続けた際、タイムアウトまで・タイムアウト後も
+     長時間ブロックしていた問題を修正する。Windows の `taskkill /PID <pid> /T /F` は生存中のルート PID からしか辿れず終了済み PID への
+     実行は PID 再利用誤殺リスクがあるため `hasExited` ガードを維持しつつ成功時冪等・上限時間付き（`killWindowsProcessTree`）にし、
+     親終了後は孤児への `taskkill` は行わず無通信パイプ待機のみ打ち切る（Windows 限定・I/O poll 2 ターン確認付きの
+     `makePostExitStreamDrain` と `rpc.ts`）。あわせてスコープ終了上限（`runScopedWithBoundedClose`）、`SpawnWorker` の親終了後パイプ
+     `destroy` 転送と `killTree` の終了済み親 `SIGKILL` フォールバック抑止、`CodexProvider` の POSIX 専用 `pgrep -g` スキップを入れる。
+  3. `.t3/scratch/...` 等の非 Git ディレクトリに対する毎回の `git` spawn 連鎖を防ぐため、`cwd` から親方向への `.git`（ディレクトリ・
+     ファイル・symlink）と bare/gitdir `HEAD`、および明示 `GIT_DIR` 等の環境変数を保守的に FS 先行判定する `hasGitRepositoryCandidate` を
+     `GitVcsDriver` / `GitVcsDriverCore` / `GitWorkflowService.headPath` に入れ、`VcsStatusBroadcaster.awaitInitializedHead` の初回
+     空振り呼び出しも止める（T3 は `unsetInheritedRepositoryEnv` でサーバー継承の `GIT_DIR` 等を常に除去するためそれと整合する）。
+- 場所:
+  - プロセスツリー回収・パイプ上限: `packages/provider-core/src/server/{processGroup,collectStreamText,snapshotProbe,maintenanceResolver}.ts`、
+    `apps/server/src/processRunner.ts`、`apps/server/src/process/SpawnWorker.ts`
+  - Pi バイナリ解決・RPC 回収・shim 回避: `packages/provider-pi/src/server/{rpc,status,driver}.ts`、`apps/server/src/secrets/bitwardenSecretsDriver.ts`、
+    `apps/server/src/provider/CodexProvider.ts`
+  - 非 Git FS 先行判定: `apps/server/src/vcs/{GitVcsDriverCore,GitVcsDriver,VcsStatusBroadcaster}.ts`、`apps/server/src/git/GitWorkflowService.ts`
+  - テスト: `rpc.test.ts`、`snapshotProbe.test.ts`、`processRunner.test.ts`、`SpawnWorker.test.ts`、`GitVcsDriver.test.ts`、`VcsDriverRegistry.test.ts`
+- 取り込み時: upstream が `@effect/platform-node-shared` の Windows stdio ドレイン上限、Pi ネイティブ `.exe` 探索、
+  または `GitVcsDriver` の非リポジトリ FS 先行判定を入れたら upstream を優先し、重複分を削る。
+
 ## upstream の取り込み手順
 
 定期実行（T3 の scheduled task）は、この手順に従います。束縛したスレッドへ、実行ごとに新しいセッションで投稿されます。
@@ -334,7 +362,7 @@ worktree と枝（`t3/merge-upstream-tag-into-stable`）は実行をまたいで
    - テレメトリ・外部通信: 既定 ON の外部送信の追加（パッチ 9 の opt-in 原則の維持）
    - 認証・権限・秘密・コマンド実行: `apps/server/src/{auth,secrets,mcp}`、provider adapter での権限バイパス・任意コマンド実行・秘密漏洩リスク
    - fork 上の定期 workflow: 新規 `schedule:`（cron）ワークフローの有無（`push` 後に `gh workflow disable` が必要）
-   重大な懸念があれば手順 7 の統合を行わず、`セキュリティ要確認` として根拠箇所を報告して止まります。問題がなければ報告に診断結果を記載します。
+     重大な懸念があれば手順 7 の統合を行わず、`セキュリティ要確認` として根拠箇所を報告して止まります。問題がなければ報告に診断結果を記載します。
 7. **統合（必要なら本体の依存更新まで同じ 1 コマンドで）**:
    - 本体に触れずに確かめます。`git worktree list` で本体が `[stable]` であること、
      `git merge-tree --write-tree stable <枝>` が 0 で終わること（衝突があれば統合せず、報告して止まります）。

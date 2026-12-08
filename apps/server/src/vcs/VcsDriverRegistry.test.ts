@@ -76,11 +76,12 @@ describe("VcsDriverRegistry", () => {
       yield* Effect.gen(function* () {
         const registry = yield* VcsDriverRegistry.VcsDriverRegistry;
         assert.equal(yield* registry.detect({ cwd: repoDir }), null);
+        assert.equal(calls.filter((call) => call === DETECT_COMMAND).length, 0);
 
         yield* fs.makeDirectory(path.join(repoDir, ".git"));
 
         assert.equal((yield* registry.detect({ cwd: repoDir }))?.repository.rootPath, repoDir);
-        assert.equal(calls.filter((call) => call === DETECT_COMMAND).length, 2);
+        assert.equal(calls.filter((call) => call === DETECT_COMMAND).length, 1);
       }).pipe(Effect.provide(makeDiskBackedLayer(repoDir, calls)));
     }).pipe(Effect.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))),
   );

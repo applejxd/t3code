@@ -45,6 +45,7 @@ import { isMissingExecutable } from "@t3tools/source-control-core/server/discove
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import { quoteGitPatchPath } from "@t3tools/shared/gitPatchPath";
 import {
+  hasGitRepositoryCandidate,
   makeGitVcsDriverCore,
   PATCH_RENDER_PREFIX_ARGS,
   splitNullSeparatedGitStdoutPaths,
@@ -770,9 +771,11 @@ export const makeVcsDriverShape = Effect.fn("makeGitVcsDriverShape")(function* (
     cwd: string,
     args: ReadonlyArray<string>,
     maxOutputBytes: number,
+    env?: NodeJS.ProcessEnv,
   ) {
+    if (!(yield* hasGitRepositoryCandidate(fileSystem, path, cwd, env))) return null;
     const result = yield* gitCommand(vcsProcess, operation, cwd, args, {
-      env: { LC_ALL: "C" },
+      env: { LC_ALL: "C", ...env },
       allowNonZeroExit: true,
       timeoutMs: 5_000,
       maxOutputBytes,

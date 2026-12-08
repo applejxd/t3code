@@ -1,32 +1,39 @@
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { assert, describe, it } from "@effect/vitest";
 import { knownProviderFailureMessage } from "@t3tools/provider-core/server/failure";
+import * as HostProcess from "@t3tools/shared/HostProcess";
+import { CommandResolutionCache, SpawnExecutableResolution } from "@t3tools/shared/shell";
 import * as Cause from "effect/Cause";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Logger from "effect/Logger";
 import * as Queue from "effect/Queue";
+import * as Result from "effect/Result";
 import * as Sink from "effect/Sink";
 import * as Stream from "effect/Stream";
+import * as ChildProcess from "effect/process/ChildProcess";
 import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
 
 import {
   diagnosePiStartupStderr,
   makePiRpcConnection,
   MAX_PI_STARTUP_STDERR_CHARS,
+  PiExecutableFileCheck,
   PiStartupExitError,
+  resolvePiExecutableCommand,
 } from "./rpc.ts";
 
 const FAKE_PID = 2_000_000_000;
 
 function makeHandle(options: {
+  readonly pid?: number;
   readonly exitCode: Effect.Effect<ChildProcessSpawner.ExitCode>;
   readonly stdout?: Stream.Stream<Uint8Array>;
   readonly stderr: Stream.Stream<Uint8Array>;
 }) {
   return ChildProcessSpawner.makeHandle({
-    pid: ChildProcessSpawner.ProcessId(FAKE_PID),
+    pid: ChildProcessSpawner.ProcessId(options.pid ?? FAKE_PID),
     exitCode: options.exitCode,
     exitStatus: Effect.map(options.exitCode, (code) => ({ _tag: "Exited", code })),
     isRunning: Effect.succeed(true),
@@ -273,5 +280,145 @@ describe("makePiRpcConnection startup stderr diagnosis", () => {
       assert.equal(error.detail, "pi process exited with code 1");
       assert.isUndefined(error.cause);
     }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+  );
+});
+
+describe("Windows Pi resolution and tree reaping", () => {
+  it.effect(
+    "prefers %LOCALAPPDATA%\\Programs\\pi\\current\\pi.exe over .cmd shims for default pi binary on Windows",
+    () =>
+      Effect.gen(function* () {
+        const localAppData = "C:\\Users\\tester\\AppData\\Local";
+        const nativePi = `${localAppData}\\Programs\\pi\\current\\pi.exe`;
+        const env = {
+          LOCALAPPDATA: localAppData,
+          PATH: `${localAppData}\\mise\\shims;C:\\Windows\\System32`,
+          PATHEXT: ".COM;.EXE;.BAT;.CMD",
+        };
+
+        const overCmdShim = yield* resolvePiExecutableCommand("pi", env).pipe(
+          Effect.provideService(HostProcess.Platform, "win32"),
+          Effect.provideService(PiExecutableFileCheck, (candidate) => candidate === nativePi),
+          Effect.provideService(
+            SpawnExecutableResolution,
+            () => `${localAppData}\\mise\\shims\\pi.cmd`,
+          ),
+        );
+        assert.equal(overCmdShim, nativePi);
+
+        const respectsPathExe = yield* resolvePiExecutableCommand("pi", env).pipe(
+          Effect.provideService(HostProcess.Platform, "win32"),
+          Effect.provideService(PiExecutableFileCheck, (candidate) => candidate === nativePi),
+          Effect.provideService(
+            SpawnExecutableResolution,
+            () => `${localAppData}\\mise\\shims\\pi.exe`,
+          ),
+        );
+        assert.equal(respectsPathExe, `${localAppData}\\mise\\shims\\pi.exe`);
+
+        const respectsExplicitPath = yield* resolvePiExecutableCommand(
+          "C:\\custom\\pi.cmd",
+          env,
+        ).pipe(
+          Effect.provideService(HostProcess.Platform, "win32"),
+          Effect.provideService(PiExecutableFileCheck, () => true),
+        );
+        assert.equal(respectsExplicitPath, "C:\\custom\\pi.cmd");
+      }),
+  );
+
+  it.effect(
+    "settles requests without signalling recycled PIDs when a Windows wrapper already exited while descendants hold stdout, and deduplicates live tree kills",
+    () =>
+      Effect.gen(function* () {
+        const spawned: Array<{ readonly command: string; readonly args: ReadonlyArray<string> }> =
+          [];
+        let pidToUse = FAKE_PID;
+        let exitEffect: Effect.Effect<ChildProcessSpawner.ExitCode> = Effect.succeed(
+          ChildProcessSpawner.ExitCode(0),
+        );
+        const spawner = ChildProcessSpawner.make((command) => {
+          if (!ChildProcess.isStandardCommand(command)) {
+            return Effect.die("expected standard command");
+          }
+          spawned.push({ command: command.command, args: command.args.map(String) });
+          if (command.command.toLowerCase().endsWith("taskkill.exe")) {
+            return Effect.succeed(
+              makeHandle({
+                exitCode: Effect.succeed(ChildProcessSpawner.ExitCode(0)),
+                stderr: Stream.empty,
+              }),
+            );
+          }
+          return Effect.succeed(
+            makeHandle({
+              pid: pidToUse,
+              exitCode: exitEffect,
+              stdout: Stream.never,
+              stderr: Stream.empty,
+            }),
+          );
+        });
+        const provideWin32 = <A, E, R>(effect: Effect.Effect<A, E, R>) =>
+          effect.pipe(
+            Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, spawner),
+            Effect.provideService(HostProcess.Platform, "win32"),
+            Effect.provideService(HostProcess.Environment, { SystemRoot: "C:\\Windows" }),
+            Effect.provideService(CommandResolutionCache, new Map()),
+            Effect.provideService(PiExecutableFileCheck, () => false),
+            Effect.provideService(SpawnExecutableResolution, () => "C:\\shims\\pi.cmd"),
+          );
+
+        // 1. Exited root wrapper (`childExited === true`): settles pending request without waiting
+        // 30s and never fires `taskkill` at the already-exited (potentially recycled) PID.
+        const exitedResult = yield* provideWin32(
+          Effect.scoped(
+            Effect.gen(function* () {
+              const connection = yield* makePiRpcConnection({
+                command: "pi",
+                args: ["--mode", "rpc"],
+                cwd: undefined,
+                env: { SystemRoot: "C:\\Windows" },
+              });
+              return yield* connection.request({ type: "get_state" }, 30_000).pipe(Effect.result);
+            }),
+          ),
+        );
+        assert.isTrue(Result.isFailure(exitedResult));
+        if (Result.isFailure(exitedResult)) {
+          assert.equal(exitedResult.failure._tag, "PiRpcError");
+          if (exitedResult.failure._tag === "PiRpcError") {
+            assert.equal(exitedResult.failure.operation, "read");
+          }
+        }
+        assert.equal(
+          spawned.filter((entry) => entry.command.toLowerCase().endsWith("taskkill.exe")).length,
+          0,
+        );
+
+        // 2. Live process (`process.pid` passes the `kill(pid, 0)` probe while `taskkill.exe` is
+        // intercepted by `spawner` above): explicit `terminate` + scope finalizer runs `taskkill` once.
+        spawned.length = 0;
+        pidToUse = process.pid;
+        exitEffect = Effect.never;
+        yield* provideWin32(
+          Effect.scoped(
+            Effect.gen(function* () {
+              const connection = yield* makePiRpcConnection({
+                command: "pi",
+                args: ["--mode", "rpc"],
+                cwd: undefined,
+                env: { SystemRoot: "C:\\Windows" },
+              });
+              yield* connection.terminate;
+            }),
+          ),
+        );
+        const liveTaskkills = spawned.filter((entry) =>
+          entry.command.toLowerCase().endsWith("taskkill.exe"),
+        );
+        assert.equal(liveTaskkills.length, 1);
+        assert.deepEqual(liveTaskkills[0]?.args, ["/PID", String(process.pid), "/T", "/F"]);
+      }).pipe(Effect.provide(NodeServices.layer)),
   );
 });

@@ -36,7 +36,7 @@ const baseArgs = (config: BitwardenSecretsProviderConfig): ReadonlyArray<string>
 ];
 
 const runBws = Effect.fn("BitwardenSecretsDriver.runBws")(function* (args: ReadonlyArray<string>) {
-  const spawnCommand = yield* resolveSpawnCommand(BWS_BINARY, args);
+  const spawnCommand = yield* resolveSpawnCommand(BWS_BINARY, args, { bypassNpmShim: true });
   return yield* spawnAndCollect(
     BWS_BINARY,
     ChildProcess.make(spawnCommand.command, spawnCommand.args, { shell: spawnCommand.shell }),

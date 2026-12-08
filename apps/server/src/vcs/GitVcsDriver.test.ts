@@ -13,7 +13,7 @@ import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Path from "effect/Path";
 import * as PlatformError from "effect/PlatformError";
-import { ChildProcessSpawner } from "effect/process";
+import { ChildProcess, ChildProcessSpawner } from "effect/process";
 import * as Metric from "effect/Metric";
 import { assert, it } from "@effect/vitest";
 
@@ -24,6 +24,7 @@ import { gitCommandDuration, gitCommandsTotal } from "../observability/Metrics.t
 import * as ProcessLauncher from "../process/ProcessLauncher.ts";
 import * as ProcessRunner from "../processRunner.ts";
 import * as GitVcsDriver from "./GitVcsDriver.ts";
+import { hasGitRepositoryCandidate } from "./GitVcsDriverCore.ts";
 import * as VcsProcess from "./VcsProcess.ts";
 import { runVcsDriverContractSuite } from "./testing/VcsDriverContractHarness.ts";
 
@@ -2063,6 +2064,132 @@ it.effect("GitVcsDriver reports no repository for a deleted cwd or a bare reposi
       assert.equal(yield* driver.detectRepository(cwd), null, cwd);
     }
   }).pipe(Effect.scoped, Effect.provide(layerGitContract)),
+);
+
+it.effect(
+  "GitVcsDriver skips git spawns in non-Git scratch folders while preserving nested, worktree, submodule, and ceiling semantics",
+  () =>
+    Effect.gen(function* () {
+      const fileSystem = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const root = yield* fileSystem.makeTempDirectoryScoped({ prefix: "t3-non-git-precheck-" });
+
+      // 1. Plain non-Git hierarchy (`.t3/scratch/session-1`): zero git spawns across repeated probes.
+      const scratch = path.join(root, ".t3", "scratch", "session-1");
+      yield* fileSystem.makeDirectory(scratch, { recursive: true });
+      yield* fileSystem.writeFileString(path.join(scratch, "notes.txt"), "hello\n");
+
+      let nonGitSpawns = 0;
+      const countingProcess = yield* VcsProcess.make.pipe(
+        Effect.provideService(ProcessRunner.ProcessRunner, {
+          run: () =>
+            Effect.sync(() => {
+              nonGitSpawns += 1;
+              return {
+                code: ChildProcessSpawner.ExitCode(128),
+                stdout: "",
+                stderr: "fatal: not a git repository\n",
+                timedOut: false,
+                stdoutTruncated: false,
+                stderrTruncated: false,
+                stdoutInvalidUtf8: false,
+                stderrInvalidUtf8: false,
+              };
+            }),
+        }),
+      );
+      const countingDriver = yield* GitVcsDriver.makeVcsDriverShape().pipe(
+        Effect.provideService(VcsProcess.VcsProcess, countingProcess),
+      );
+      const coreSpawns: Array<ReadonlyArray<string>> = [];
+      const delegateSpawner = yield* ChildProcessSpawner.ChildProcessSpawner;
+      const countingCoreDriver = yield* GitVcsDriver.GitVcsDriver.pipe(
+        Effect.provide(
+          GitVcsDriver.layer.pipe(
+            Layer.provide(layerServerConfig),
+            Layer.provide(
+              Layer.succeed(
+                ChildProcessSpawner.ChildProcessSpawner,
+                ChildProcessSpawner.make((command) => {
+                  if (ChildProcess.isStandardCommand(command)) {
+                    coreSpawns.push(command.args.map(String));
+                  }
+                  return delegateSpawner.spawn(command);
+                }),
+              ),
+            ),
+          ),
+        ),
+      );
+
+      assert.strictEqual(yield* countingDriver.detectRepository(scratch), null);
+      assert.strictEqual(yield* countingDriver.isInsideWorkTree(scratch), false);
+      assert.strictEqual(nonGitSpawns, 0);
+
+      assert.isFalse((yield* countingCoreDriver.statusDetailsLocal(scratch)).isRepo);
+      assert.isFalse((yield* countingCoreDriver.statusDetailsRemote(scratch)).isRepo);
+      assert.isNull(yield* countingCoreDriver.readStatusPoll(scratch, null, false));
+      assert.isNull(yield* countingCoreDriver.readStatusRefreshRefs(scratch));
+      assert.strictEqual(coreSpawns.length, 0);
+
+      assert.isFalse(yield* hasGitRepositoryCandidate(fileSystem, path, scratch));
+      assert.isTrue(
+        yield* hasGitRepositoryCandidate(fileSystem, path, scratch, {
+          GIT_DIR: path.join(root, "external.git"),
+        }),
+      );
+
+      // 2. Nested worktree directory and linked gitfile worktree (`.git` is a file) still resolve.
+      const repo = path.join(root, "repo");
+      yield* fileSystem.makeDirectory(repo, { recursive: true });
+      yield* runGit(repo, ["init", "-b", "main"]);
+      yield* runGit(repo, [
+        "-c",
+        "user.email=t@t",
+        "-c",
+        "user.name=t",
+        "commit",
+        "--allow-empty",
+        "-m",
+        "init",
+      ]);
+      const nested = path.join(repo, "packages", "sub");
+      yield* fileSystem.makeDirectory(nested, { recursive: true });
+      const linked = path.join(root, "linked-worktree");
+      yield* runGit(repo, ["worktree", "add", "-b", "wt", linked]);
+
+      const realDriver = yield* GitVcsDriver.makeVcsDriverShape();
+      const repoReal = yield* fileSystem.realPath(repo);
+      const linkedReal = yield* fileSystem.realPath(linked);
+      assert.equal((yield* realDriver.detectRepository(nested))?.rootPath, repoReal);
+      assert.equal((yield* realDriver.detectRepository(linked))?.rootPath, linkedReal);
+
+      // 3. GIT_CEILING_DIRECTORIES between `leaf` and `repo` (where `middle` has no `.git`, only
+      // `repo` above it does) delegates to git so ceiling stops discovery.
+      const middle = path.join(repoReal, "packages");
+      const leaf = path.join(middle, "sub");
+      const ceilingSpawns: Array<string> = [];
+      const ceilingDriver = yield* GitVcsDriver.makeVcsDriverShape().pipe(
+        Effect.provide(
+          Layer.effect(
+            VcsProcess.VcsProcess,
+            Effect.map(VcsProcess.make, (live) =>
+              VcsProcess.VcsProcess.of({
+                run: (input) => {
+                  ceilingSpawns.push(input.operation);
+                  return live.run({
+                    ...input,
+                    env: { ...input.env, GIT_CEILING_DIRECTORIES: middle },
+                  });
+                },
+              }),
+            ),
+          ).pipe(Layer.provide(ProcessRunner.layer)),
+        ),
+      );
+      assert.strictEqual(yield* ceilingDriver.detectRepository(leaf), null);
+      assert.equal(ceilingSpawns.length, 1);
+    }).pipe(Effect.scoped, Effect.provide(layerGitContract)),
 );
 
 // Git outputs CI's Git version cannot produce with a real repository.

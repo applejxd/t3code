@@ -13,7 +13,10 @@ import { resolveSpawnCommand } from "@t3tools/shared/shell";
 import {
   collectUint8StreamText,
   decodeUtf8,
+  makePostExitStreamDrain,
+  runScopedWithBoundedClose,
   type CollectedUint8StreamText,
+  type PostExitStreamDrain,
 } from "@t3tools/provider-core/server/collectStreamText";
 
 export interface ProcessRunInput {
@@ -33,6 +36,7 @@ export interface ProcessRunInput {
   readonly truncatedMarker?: string | undefined;
   /** Timed-out results discard partial stdout/stderr. */
   readonly timeoutBehavior?: "error" | "timedOutResult" | undefined;
+  readonly postExitDrainGrace?: Duration.Input | undefined;
 }
 
 export interface ProcessRunOutput {
@@ -159,6 +163,7 @@ const collectText = Effect.fnUntraced(function* (input: {
   readonly maxOutputBytes: number;
   readonly outputMode: "error" | "truncate";
   readonly truncatedMarker: string;
+  readonly postExitDrain: PostExitStreamDrain;
 }) {
   const stream = input.stream.pipe(
     Stream.mapError(
@@ -179,49 +184,46 @@ const collectText = Effect.fnUntraced(function* (input: {
       stream,
       maxBytes: input.maxOutputBytes,
       truncatedMarker: input.truncatedMarker,
+      postExitDrain: input.postExitDrain,
     });
   }
 
-  return yield* stream.pipe(
-    Stream.runFoldEffect<
-      {
-        readonly chunks: Uint8Array<ArrayBufferLike>[];
-        readonly bytes: number;
-      },
-      Uint8Array<ArrayBufferLike>,
-      ProcessOutputLimitError | ProcessReadError,
-      never
-    >(
-      () => ({ chunks: [], bytes: 0 }),
-      (state, chunk) => {
-        const remainingBytes = input.maxOutputBytes - state.bytes;
-        if (chunk.byteLength > remainingBytes) {
-          return Effect.fail(
-            new ProcessOutputLimitError({
-              command: input.command,
-              argumentCount: input.args.length,
-              cwd: input.cwd,
-              spawnCwd: input.spawnCwd,
-              stream: input.streamName,
-              maxBytes: input.maxOutputBytes,
-              observedBytes: state.bytes + chunk.byteLength,
-            }),
-          );
-        }
-
-        state.chunks.push(chunk);
-        return Effect.succeed({
-          chunks: state.chunks,
-          bytes: state.bytes + chunk.byteLength,
-        });
-      },
+  const chunks: Uint8Array<ArrayBufferLike>[] = [];
+  let bytes = 0;
+  const consume = stream.pipe(
+    Stream.runForEach((chunk) =>
+      input.postExitDrain.recordActivity.pipe(
+        Effect.andThen(
+          Effect.suspend(() => {
+            const remainingBytes = input.maxOutputBytes - bytes;
+            if (chunk.byteLength > remainingBytes) {
+              return Effect.fail(
+                new ProcessOutputLimitError({
+                  command: input.command,
+                  argumentCount: input.args.length,
+                  cwd: input.cwd,
+                  spawnCwd: input.spawnCwd,
+                  stream: input.streamName,
+                  maxBytes: input.maxOutputBytes,
+                  observedBytes: bytes + chunk.byteLength,
+                }),
+              );
+            }
+            chunks.push(chunk);
+            bytes += chunk.byteLength;
+            return Effect.void;
+          }),
+        ),
+      ),
     ),
-    Effect.map((state): CollectedUint8StreamText => ({
-      ...decodeUtf8(Buffer.concat(state.chunks, state.bytes)),
-      bytes: state.bytes,
-      truncated: false,
-    })),
   );
+
+  yield* Effect.raceFirst(consume, input.postExitDrain.awaitAbandon);
+  return {
+    ...decodeUtf8(Buffer.concat(chunks, bytes)),
+    bytes,
+    truncated: false,
+  } satisfies CollectedUint8StreamText;
 });
 
 function finalizeRunProcess<R>(
@@ -232,7 +234,7 @@ function finalizeRunProcess<R>(
   const timeoutBehavior = input.timeoutBehavior ?? "error";
 
   return effect.pipe(
-    Effect.scoped,
+    runScopedWithBoundedClose,
     Effect.timeoutOption(timeout),
     Effect.flatMap((result) => {
       if (Option.isSome(result)) {
@@ -274,11 +276,10 @@ const runProcessCore = Effect.fn("processRunner.runProcessCore")(function* (
   const outputMode = input.outputMode ?? "error";
   const truncatedMarker = input.truncatedMarker ?? "";
   const extendEnv = input.env !== undefined;
-  const spawnCommand = yield* resolveSpawnCommand(
-    input.command,
-    input.args,
-    input.env === undefined ? {} : { env: input.env, extendEnv },
-  );
+  const spawnCommand = yield* resolveSpawnCommand(input.command, input.args, {
+    ...(input.env === undefined ? {} : { env: input.env, extendEnv }),
+    bypassNpmShim: true,
+  });
 
   const toSpawnError = (cause: unknown) =>
     new ProcessSpawnError({
@@ -292,6 +293,7 @@ const runProcessCore = Effect.fn("processRunner.runProcessCore")(function* (
       cause,
     });
 
+  const postExitDrain = yield* makePostExitStreamDrain(input.postExitDrainGrace);
   const spawn = spawner
     .spawn(
       ChildProcess.make(spawnCommand.command, spawnCommand.args, {
@@ -337,7 +339,22 @@ const runProcessCore = Effect.fn("processRunner.runProcessCore")(function* (
           ),
         );
 
-  const [stdout, stderr] = yield* Effect.all(
+  const readExitCode = child.exitCode.pipe(
+    Effect.tap(() => postExitDrain.onProcessExit),
+    Effect.mapError(
+      (cause) =>
+        new ProcessReadError({
+          command: input.command,
+          argumentCount: input.args.length,
+          cwd: input.cwd,
+          spawnCwd: input.spawnCwd,
+          stream: "exitCode",
+          cause,
+        }),
+    ),
+  );
+
+  const [stdout, stderr, , exitCode] = yield* Effect.all(
     [
       collectText({
         command: input.command,
@@ -351,6 +368,7 @@ const runProcessCore = Effect.fn("processRunner.runProcessCore")(function* (
         maxOutputBytes,
         outputMode,
         truncatedMarker,
+        postExitDrain,
       }),
       collectText({
         command: input.command,
@@ -362,24 +380,12 @@ const runProcessCore = Effect.fn("processRunner.runProcessCore")(function* (
         maxOutputBytes,
         outputMode,
         truncatedMarker,
+        postExitDrain,
       }),
       writeStdin,
+      readExitCode,
     ],
     { concurrency: "unbounded" },
-  );
-
-  const exitCode = yield* child.exitCode.pipe(
-    Effect.mapError(
-      (cause) =>
-        new ProcessReadError({
-          command: input.command,
-          argumentCount: input.args.length,
-          cwd: input.cwd,
-          spawnCwd: input.spawnCwd,
-          stream: "exitCode",
-          cause,
-        }),
-    ),
   );
 
   return {
