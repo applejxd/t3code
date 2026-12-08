@@ -23,6 +23,14 @@ import type { SourceControlProviderContext } from "@t3tools/source-control-core/
 
 // A Gitea list page can hold 50 pull request bodies; gt's output is otherwise capped at 1 MB.
 const API_MAX_OUTPUT_BYTES = 16 * 1024 * 1024;
+const ERROR_BODY_MAX_CHARS = 2_000;
+
+function truncateErrorBody(raw: string): string {
+  const trimmed = raw.trim();
+  return trimmed.length <= ERROR_BODY_MAX_CHARS
+    ? trimmed
+    : `${trimmed.slice(0, ERROR_BODY_MAX_CHARS)}…`;
+}
 
 const UNTRUSTED_CERTIFICATE_CODES = new Set([
   "DEPTH_ZERO_SELF_SIGNED_CERT",
@@ -189,6 +197,9 @@ export interface ForgejoApiInput extends ForgejoRepositoryInput {
   readonly path: string;
   readonly method?: "GET" | "POST" | "PUT" | "PATCH" | "DELETE";
   readonly body?: unknown;
+  readonly maxOutputBytes?: number;
+  readonly allowTruncated?: boolean;
+  readonly timeoutMs?: number;
 }
 
 export class ForgejoCli extends Context.Service<
@@ -501,6 +512,9 @@ export const make = Effect.gen(function* () {
       readonly path: string;
       readonly method?: ForgejoApiInput["method"];
       readonly body?: string;
+      readonly maxBytes?: number;
+      readonly allowTruncated?: boolean;
+      readonly timeoutMs?: number;
     }) {
       const base = new URL(`${input.baseUrl}/api/v1/`);
       const apiUrl = (path: string, from: string) => {
@@ -550,9 +564,9 @@ export const make = Effect.gen(function* () {
           ? { text: "", truncated: false, invalidUtf8: false }
           : yield* collectUint8StreamText({
               stream: response.stream,
-              maxBytes: 8 * 1024 * 1024,
+              maxBytes: input.maxBytes ?? 8 * 1024 * 1024,
             });
-      if (body.truncated || body.invalidUtf8)
+      if (!input.allowTruncated && (body.truncated || body.invalidUtf8))
         return yield* new ForgejoCliError({
           command: "fj",
           cwd: input.cwd,
@@ -560,11 +574,12 @@ export const make = Effect.gen(function* () {
           detail: "Forgejo returned an oversized or invalid response.",
         });
       if (status < 200 || status >= 300) {
+        const errorBody = truncateErrorBody(body.text);
         const detail =
           status === 404
             ? "Forgejo repository or pull request was not found."
-            : body.text
-              ? `Forgejo API request failed (HTTP ${status}): ${body.text}`
+            : errorBody
+              ? `Forgejo API request failed (HTTP ${status}): ${errorBody}`
               : `Forgejo API request failed (HTTP ${status}). Check this server's fj credentials and permissions.`;
         return yield* new ForgejoCliError({
           command: "fj",
@@ -586,13 +601,13 @@ export const make = Effect.gen(function* () {
         exitCode: ChildProcessSpawner.ExitCode(0),
         stdout: body.text,
         stderr: `HTTP/1.1 ${status}\n${response.headers.link ? `link: ${response.headers.link}\n` : ""}${response.headers["x-total-count"] ? `x-total-count: ${response.headers["x-total-count"]}\n` : ""}`,
-        stdoutTruncated: false,
+        stdoutTruncated: body.truncated,
         stderrTruncated: false,
       };
     },
     (effect, input) =>
       effect.pipe(
-        Effect.timeout(30_000),
+        Effect.timeout(input.timeoutMs ?? 30_000),
         Effect.mapError((error) =>
           error._tag === "ForgejoCliError"
             ? error
@@ -891,6 +906,9 @@ export const make = Effect.gen(function* () {
         path,
         ...(input.method === undefined ? {} : { method: input.method }),
         ...(stdin === undefined ? {} : { body: stdin }),
+        ...(input.maxOutputBytes === undefined ? {} : { maxBytes: input.maxOutputBytes }),
+        ...(input.allowTruncated === undefined ? {} : { allowTruncated: input.allowTruncated }),
+        ...(input.timeoutMs === undefined ? {} : { timeoutMs: input.timeoutMs }),
       });
     }
     const result = yield* execute({
@@ -906,7 +924,8 @@ export const make = Effect.gen(function* () {
       ],
       ...(stdin === undefined ? {} : { stdin }),
       allowNonZeroExit: true,
-      maxOutputBytes: API_MAX_OUTPUT_BYTES,
+      ...(input.timeoutMs === undefined ? {} : { timeoutMs: input.timeoutMs }),
+      maxOutputBytes: input.maxOutputBytes ?? API_MAX_OUTPUT_BYTES,
     });
     // gt exits non-zero on an HTTP failure; the response status it printed says which.
     const status = Number(/^HTTP\/\S+ (\d{3})/m.exec(result.stderr)?.[1]);
@@ -915,7 +934,7 @@ export const make = Effect.gen(function* () {
     // gt follows a read's redirect itself, so any status outside 2xx is the final answer, and a
     // failed exit after a 2xx means the response did not arrive whole.
     if (!status || status < 200 || status >= 300 || Number(result.exitCode) !== 0) {
-      const body = result.stdout.trim();
+      const body = truncateErrorBody(result.stdout);
       return yield* new ForgejoCliError({
         command: "gt",
         cwd: input.cwd,
@@ -945,7 +964,7 @@ export const make = Effect.gen(function* () {
                       : `Forgejo API request failed (HTTP ${status}).`,
       });
     }
-    if (result.stdoutTruncated)
+    if (result.stdoutTruncated && !input.allowTruncated)
       return yield* new ForgejoCliError({
         command: "gt",
         cwd: input.cwd,

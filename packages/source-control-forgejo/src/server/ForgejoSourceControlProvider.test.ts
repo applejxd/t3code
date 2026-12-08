@@ -1730,3 +1730,126 @@ it.effect(
     });
   },
 );
+
+it.effect(
+  "honors allowTruncated and maxOutputBytes in fj and gt api calls and bounds error bodies",
+  () =>
+    Effect.gen(function* () {
+      const runFj = (
+        response: Response,
+        options?: { readonly allowTruncated?: boolean; readonly maxOutputBytes?: number },
+      ) =>
+        Effect.gen(function* () {
+          const cli = yield* ForgejoCli.make;
+          return yield* cli
+            .api({
+              cwd: "/repo",
+              repository: "https://forgejo.local/maria/project",
+              path: "repos/maria/project/actions/jobs/69/logs",
+              ...options,
+            })
+            .pipe(Effect.result);
+        }).pipe(
+          Effect.provideService(
+            FileSystem.FileSystem,
+            FileSystem.makeNoop({
+              exists: () => Effect.succeed(true),
+              readFileString: () =>
+                Effect.succeed(
+                  encodeJson({
+                    hosts: {
+                      "forgejo.local": { type: "Application", token: "test-token" },
+                    },
+                  }),
+                ),
+            }),
+          ),
+          Effect.provideService(
+            HttpClient.HttpClient,
+            HttpClient.make((request) =>
+              Effect.succeed(HttpClientResponse.fromWeb(request, response)),
+            ),
+          ),
+          Effect.provide(
+            TestSourceControlHost.layer({
+              process: { run: () => Effect.succeed(processOutput("")) },
+            }),
+          ),
+        );
+
+      const truncated = yield* runFj(new Response("abcdefghij", { status: 200 }), {
+        maxOutputBytes: 4,
+        allowTruncated: true,
+      });
+      assert.strictEqual(truncated._tag, "Success");
+      if (truncated._tag === "Success") {
+        assert.strictEqual(truncated.success.stdout, "abcd");
+        assert.strictEqual(truncated.success.stdoutTruncated, true);
+      }
+
+      const rejected = yield* runFj(new Response("abcdefghij", { status: 200 }), {
+        maxOutputBytes: 4,
+      });
+      assert.strictEqual(rejected._tag, "Failure");
+      if (rejected._tag === "Failure") {
+        assert.strictEqual(rejected.failure.reason, "invalid-response");
+      }
+
+      const hugeError = yield* runFj(new Response("x".repeat(5_000), { status: 500 }), {
+        allowTruncated: true,
+      });
+      assert.strictEqual(hugeError._tag, "Failure");
+      if (hugeError._tag === "Failure") {
+        assert.isBelow(hugeError.failure.detail.length, 2_100);
+        assert.include(hugeError.failure.detail, "…");
+      }
+
+      const seenMaxBytes: Array<number | undefined> = [];
+      const gtAllowed = yield* Effect.gen(function* () {
+        const cli = yield* ForgejoCli.make;
+        return yield* cli.api({
+          cwd: "/repo",
+          host: "gitea.local:4000",
+          repository: "maria/project",
+          path: "repos/maria/project/actions/jobs/69/logs",
+          maxOutputBytes: 1234,
+          allowTruncated: true,
+        });
+      }).pipe(
+        Effect.provideService(FileSystem.FileSystem, FileSystem.makeNoop({})),
+        Effect.provideService(
+          HttpClient.HttpClient,
+          HttpClient.make(() => Effect.die("unexpected HTTP call")),
+        ),
+        Effect.provide(
+          TestSourceControlHost.layer({
+            process: {
+              run: (input) => {
+                if (input.args[0] === "auth") {
+                  return Effect.succeed(
+                    processOutput(
+                      encodeJson([
+                        { host: "http://gitea.local:4000", user: "maria", active: true },
+                      ]),
+                    ),
+                  );
+                }
+                if (input.args[0] === "api") {
+                  seenMaxBytes.push(input.maxOutputBytes);
+                  return Effect.succeed({
+                    ...processOutput("partial log"),
+                    stderr: "HTTP/1.1 200 OK\n",
+                    stdoutTruncated: true,
+                  });
+                }
+                return Effect.succeed(processOutput(""));
+              },
+            },
+          }),
+        ),
+      );
+      assert.strictEqual(gtAllowed.stdout, "partial log");
+      assert.strictEqual(gtAllowed.stdoutTruncated, true);
+      assert.deepStrictEqual(seenMaxBytes, [1234]);
+    }),
+);

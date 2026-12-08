@@ -329,122 +329,386 @@ it.effect("lists organization labels after repository labels, tolerating a perso
 );
 
 const actionsInput = { cwd: "/forgejo", repository: "maria/project", host: "forge.example:3000" };
-const actionsChecks = [
-  { name: "unit", url: "https://forge.example:3000/maria/project/actions/runs/21/jobs/69" },
-  // Older Gitea and Forgejo link the job's index within its run, not its id.
-  { name: "index", url: "https://forge.example:3000/maria/project/actions/runs/7/jobs/1" },
-  { name: "external", url: "https://ci.example/build/42" },
-  { name: "none", url: null },
-];
-const actionsProvider = (calls: Array<{ path: string; method?: string }>, rerunStatus = 201) =>
+const actionsProvider = (
+  calls: Array<{ path: string; method?: string; allowTruncated?: boolean }>,
+  options?: { readonly rerunStatus?: number; readonly truncatedLog?: boolean },
+) =>
   ForgejoPullRequestProvider.make.pipe(
     Effect.provide(
       Layer.mock(ForgejoCli.ForgejoCli)({
         api: (input) => {
-          calls.push({ path: input.path, ...(input.method ? { method: input.method } : {}) });
-          const reply = (text: string) => Effect.succeed(TestSourceControlHost.processOutput(text));
+          calls.push({
+            path: input.path,
+            ...(input.method ? { method: input.method } : {}),
+            ...(input.allowTruncated === undefined ? {} : { allowTruncated: input.allowTruncated }),
+          });
+          const reply = (text: string, stdoutTruncated = false) =>
+            Effect.succeed({ ...TestSourceControlHost.processOutput(text), stdoutTruncated });
+          const notFound = () =>
+            Effect.fail(
+              new ForgejoCli.ForgejoCliError({
+                command: "gt",
+                cwd: "/forgejo",
+                detail: "Forgejo repository or pull request was not found.",
+                reason: "not-found",
+                httpStatus: 404,
+              }),
+            );
           switch (input.path) {
-            case "repos/maria/project/actions/jobs/69":
+            case "repos/maria/project/actions/runs/21/jobs?limit=50&page=1":
               return reply(
                 JSON.stringify({
-                  id: 69,
-                  run_id: 21,
-                  html_url: "https://forge.example:3000/maria/project/actions/runs/21/jobs/69",
+                  total_count: 3,
+                  jobs: [
+                    {
+                      id: 68,
+                      run_id: 21,
+                      html_url: "https://forge.example:3000/maria/project/actions/runs/21/jobs/68",
+                      conclusion: "success",
+                    },
+                    {
+                      id: 69,
+                      run_id: 21,
+                      html_url: "https://forge.example:3000/maria/project/actions/runs/21/jobs/69",
+                      conclusion: "failure",
+                    },
+                    {
+                      id: 71,
+                      run_id: 21,
+                      html_url: "https://forge.example:3000/maria/project/actions/runs/21/jobs/71",
+                      conclusion: "failure",
+                    },
+                  ],
                 }),
               );
-            case "repos/maria/project/actions/jobs/1":
+            case "repos/maria/project/actions/runs/7/jobs?limit=50&page=1":
+              // Forgejo-style links use the job's index within the run rather than its id.
               return reply(
                 JSON.stringify({
-                  id: 1,
-                  run_id: 3,
-                  html_url: "https://forge.example:3000/maria/project/actions/runs/3/jobs/0",
+                  total_count: 1,
+                  jobs: [
+                    {
+                      id: 105,
+                      run_id: 7,
+                      html_url: "https://forge.example:3000/maria/project/actions/runs/7/jobs/0",
+                      conclusion: "failure",
+                    },
+                  ],
                 }),
               );
             case "repos/maria/project/actions/jobs/69/logs":
-              return reply("one\ntwo\nthree\n");
+              return reply("one\ntwo\nthree\n", options?.truncatedLog === true);
+            case "repos/maria/project/actions/jobs/71/logs":
+              return reply("");
+            case "repos/maria/project/actions/jobs/105/logs":
+              return reply("indexed job failed\n");
+            case "repos/maria/project/actions/runs/21/rerun-failed-jobs":
             case "repos/maria/project/actions/runs/21/jobs/69/rerun":
-              return rerunStatus === 201
-                ? reply("")
-                : Effect.fail(
-                    new ForgejoCli.ForgejoCliError({
-                      command: "gt",
-                      cwd: "/forgejo",
-                      detail: "Forgejo API request failed (HTTP 409).",
-                      httpStatus: 409,
-                    }),
-                  );
+              if (options?.rerunStatus === 404) return notFound();
+              if (options?.rerunStatus === 409) {
+                return Effect.fail(
+                  new ForgejoCli.ForgejoCliError({
+                    command: "gt",
+                    cwd: "/forgejo",
+                    detail: "Forgejo API request failed (HTTP 409).",
+                    httpStatus: 409,
+                  }),
+                );
+              }
+              return reply("");
             default:
-              return Effect.fail(
-                new ForgejoCli.ForgejoCliError({
-                  command: "gt",
-                  cwd: "/forgejo",
-                  detail: "not found",
-                  reason: "not-found",
-                  httpStatus: 404,
-                }),
-              );
+              return notFound();
           }
         },
       }),
     ),
   );
 
-it.effect(
-  "reads the log tail of a job addressed by its id, and explains the checks it cannot",
-  () =>
-    Effect.gen(function* () {
-      const calls: Array<{ path: string; method?: string }> = [];
-      const provider = yield* actionsProvider(calls);
-      const logs = yield* provider.getCheckLogs!({
-        ...actionsInput,
-        checks: actionsChecks,
-        tailLines: 2,
-      });
-      assert.deepStrictEqual(
-        logs.map(({ name, log, truncated }) => ({ name, log, truncated })),
-        [
-          { name: "unit", log: "two\nthree", truncated: true },
-          { name: "index", log: null, truncated: false },
-          { name: "external", log: null, truncated: false },
-          { name: "none", log: null, truncated: false },
-        ],
-      );
-      assert.match(logs[1]!.detail!, /does not address this job/);
-      assert.match(logs[2]!.detail!, /not run by Forgejo Actions/);
-      // A job whose link does not name its id is never read.
-      assert.notInclude(
-        calls.map((call) => call.path),
-        "repos/maria/project/actions/jobs/1/logs",
-      );
-    }),
+it.effect("reads check logs via run job lookup, matching both job-id and index links", () =>
+  Effect.gen(function* () {
+    const calls: Array<{ path: string; method?: string; allowTruncated?: boolean }> = [];
+    const provider = yield* actionsProvider(calls);
+    const logs = yield* provider.getCheckLogs!({
+      ...actionsInput,
+      tailLines: 2,
+      checks: [
+        { name: "unit", url: "https://forge.example:3000/maria/project/actions/runs/21/jobs/69" },
+        { name: "gate", url: "https://forge.example:3000/maria/project/actions/runs/21/jobs/71" },
+        { name: "index", url: "https://forge.example:3000/maria/project/actions/runs/7/jobs/0" },
+        {
+          name: "unmatched",
+          url: "https://forge.example:3000/maria/project/actions/runs/7/jobs/9",
+        },
+        {
+          name: "missingRun",
+          url: "https://forge.example:3000/maria/project/actions/runs/404/jobs/1",
+        },
+        { name: "otherHost", url: "https://other.example/maria/project/actions/runs/99/jobs/1" },
+        { name: "otherRepo", url: "https://forge.example:3000/other/repo/actions/runs/99/jobs/1" },
+        { name: "none", url: null },
+      ],
+    });
+    assert.deepStrictEqual(
+      logs.map(({ name, log, truncated }) => ({ name, log, truncated })),
+      [
+        { name: "unit", log: "two\nthree", truncated: true },
+        { name: "gate", log: null, truncated: false },
+        { name: "index", log: "indexed job failed", truncated: false },
+        { name: "unmatched", log: null, truncated: false },
+        { name: "missingRun", log: null, truncated: false },
+        { name: "otherHost", log: null, truncated: false },
+        { name: "otherRepo", log: null, truncated: false },
+        { name: "none", log: null, truncated: false },
+      ],
+    );
+    assert.match(logs[1]!.detail!, /empty log/);
+    assert.match(logs[3]!.detail!, /does not match this check link/);
+    assert.match(logs[4]!.detail!, /does not expose Actions job details/);
+    assert.match(logs[5]!.detail!, /not a Forgejo Actions job/);
+    assert.match(logs[6]!.detail!, /not a Forgejo Actions job/);
+    // Checks sharing a run query its job list once, and foreign links never call the API.
+    assert.strictEqual(
+      calls.filter((call) => call.path.startsWith("repos/maria/project/actions/runs/21/jobs"))
+        .length,
+      1,
+    );
+    assert.isFalse(calls.some((call) => call.path.includes("/runs/99/")));
+    assert.isTrue(
+      calls.find((call) => call.path === "repos/maria/project/actions/jobs/69/logs")
+        ?.allowTruncated,
+    );
+
+    const truncatedProvider = yield* actionsProvider([], { truncatedLog: true });
+    const truncatedLogs = yield* truncatedProvider.getCheckLogs!({
+      ...actionsInput,
+      tailLines: 10,
+      checks: [
+        { name: "unit", url: "https://forge.example:3000/maria/project/actions/runs/21/jobs/69" },
+      ],
+    });
+    assert.deepStrictEqual(truncatedLogs, [
+      {
+        name: "unit",
+        url: "https://forge.example:3000/maria/project/actions/runs/21/jobs/69",
+        log: "one\ntwo\nthree",
+        truncated: true,
+        detail: "The log is too large; this is from its start.",
+      },
+    ]);
+  }),
 );
 
-it.effect("re-runs a job addressed by its id and reports a refusal per check", () =>
+it.effect("re-runs all failed jobs of a run together, or one job at a time otherwise", () =>
   Effect.gen(function* () {
-    const calls: Array<{ path: string; method?: string }> = [];
-    const provider = yield* actionsProvider(calls);
-    const reruns = yield* provider.rerunChecks!({ ...actionsInput, checks: actionsChecks });
+    const unit = {
+      name: "unit",
+      url: "https://forge.example:3000/maria/project/actions/runs/21/jobs/69",
+    };
+    const gate = {
+      name: "gate",
+      url: "https://forge.example:3000/maria/project/actions/runs/21/jobs/71",
+    };
+    const lint = {
+      name: "lint",
+      url: "https://forge.example:3000/maria/project/actions/runs/21/jobs/68",
+    };
+
+    const allFailedCalls: Array<{ path: string; method?: string }> = [];
+    const allFailedProvider = yield* actionsProvider(allFailedCalls);
     assert.deepStrictEqual(
-      reruns.map(({ name, rerun }) => ({ name, rerun })),
+      yield* allFailedProvider.rerunChecks!({ ...actionsInput, checks: [unit, gate] }),
       [
-        { name: "unit", rerun: true },
-        { name: "index", rerun: false },
-        { name: "external", rerun: false },
-        { name: "none", rerun: false },
+        { name: "unit", rerun: true, detail: null },
+        { name: "gate", rerun: true, detail: null },
       ],
     );
     assert.deepStrictEqual(
-      calls.filter((call) => call.method === "POST").map((call) => call.path),
+      allFailedCalls.filter((call) => call.method === "POST").map((call) => call.path),
+      ["repos/maria/project/actions/runs/21/rerun-failed-jobs"],
+    );
+
+    // When the selection does not match the run's failed set, only the first job is re-run.
+    const partialCalls: Array<{ path: string; method?: string }> = [];
+    const partialProvider = yield* actionsProvider(partialCalls);
+    const partial = yield* partialProvider.rerunChecks!({ ...actionsInput, checks: [unit, lint] });
+    assert.deepStrictEqual(partial[0], { name: "unit", rerun: true, detail: null });
+    assert.strictEqual(partial[1]!.rerun, false);
+    assert.match(partial[1]!.detail!, /one job of a run at a time/);
+    assert.deepStrictEqual(
+      partialCalls.filter((call) => call.method === "POST").map((call) => call.path),
       ["repos/maria/project/actions/runs/21/jobs/69/rerun"],
     );
 
-    const refusing = yield* actionsProvider([], 409);
-    const refused = yield* refusing.rerunChecks!({
-      ...actionsInput,
-      checks: actionsChecks.slice(0, 1),
-    });
-    assert.deepStrictEqual(refused, [
+    const refusing = yield* actionsProvider([], { rerunStatus: 409 });
+    assert.deepStrictEqual(yield* refusing.rerunChecks!({ ...actionsInput, checks: [unit] }), [
       { name: "unit", rerun: false, detail: "Forgejo API request failed (HTTP 409)." },
     ]);
+
+    const unsupported = yield* actionsProvider([], { rerunStatus: 404 });
+    const notFound = yield* unsupported.rerunChecks!({ ...actionsInput, checks: [unit] });
+    assert.strictEqual(notFound[0]!.rerun, false);
+    assert.match(notFound[0]!.detail!, /does not support re-running Actions jobs/);
   }),
+);
+
+it.effect(
+  "paginates run jobs across total_count, x-total-count, link headers, and falls back past the page cap",
+  () =>
+    Effect.gen(function* () {
+      const makeJob = (id: number, run: number, conclusion = "failure") => ({
+        id,
+        run_id: run,
+        html_url: `https://forge.example:3000/maria/project/actions/runs/${run}/jobs/${id}`,
+        conclusion,
+      });
+
+      const makePaged = (
+        mode: "total-count" | "header-total" | "link" | "overflow",
+        posts: Array<string>,
+      ) =>
+        ForgejoPullRequestProvider.make.pipe(
+          Effect.provide(
+            Layer.mock(ForgejoCli.ForgejoCli)({
+              api: (input) => {
+                if (input.method === "POST") {
+                  posts.push(input.path);
+                  return Effect.succeed(TestSourceControlHost.processOutput(""));
+                }
+                const page = Number(new URLSearchParams(input.path.split("?")[1]).get("page"));
+                if (mode === "overflow") {
+                  return Effect.succeed(
+                    TestSourceControlHost.processOutput(
+                      JSON.stringify({ jobs: [makeJob(page, 30)], total_count: 999 }),
+                    ),
+                  );
+                }
+                const jobs = page === 1 ? [makeJob(10, 30)] : page === 2 ? [makeJob(20, 30)] : [];
+                const body =
+                  mode === "total-count"
+                    ? JSON.stringify({ jobs, total_count: 2 })
+                    : JSON.stringify({ jobs });
+                const stderr =
+                  mode === "header-total"
+                    ? "HTTP/1.1 200\nx-total-count: 2\n"
+                    : mode === "link" && page === 1
+                      ? 'HTTP/1.1 200\nlink: <https://forge.example:3000/api/v1/repos/maria/project/actions/runs/30/jobs?limit=50&page=2>; rel="next"\n'
+                      : "HTTP/1.1 200\n";
+                return Effect.succeed({ ...TestSourceControlHost.processOutput(body), stderr });
+              },
+            }),
+          ),
+        );
+
+      const twoChecks = [
+        { name: "first", url: "https://forge.example:3000/maria/project/actions/runs/30/jobs/10" },
+        { name: "second", url: "https://forge.example:3000/maria/project/actions/runs/30/jobs/20" },
+      ];
+      for (const mode of ["total-count", "header-total", "link"] as const) {
+        const posts: Array<string> = [];
+        const provider = yield* makePaged(mode, posts);
+        assert.deepStrictEqual(
+          yield* provider.rerunChecks!({ ...actionsInput, checks: twoChecks }),
+          [
+            { name: "first", rerun: true, detail: null },
+            { name: "second", rerun: true, detail: null },
+          ],
+        );
+        assert.deepStrictEqual(posts, ["repos/maria/project/actions/runs/30/rerun-failed-jobs"]);
+      }
+
+      // Past MAX_RUN_JOB_PAGES, the failed set is incomplete so rerun-failed-jobs is skipped.
+      const overflowPosts: Array<string> = [];
+      const overflow = yield* makePaged("overflow", overflowPosts);
+      const overflowResult = yield* overflow.rerunChecks!({
+        ...actionsInput,
+        checks: [
+          { name: "j1", url: "https://forge.example:3000/maria/project/actions/runs/30/jobs/1" },
+          { name: "j2", url: "https://forge.example:3000/maria/project/actions/runs/30/jobs/2" },
+        ],
+      });
+      assert.deepStrictEqual(overflowResult[0], { name: "j1", rerun: true, detail: null });
+      assert.strictEqual(overflowResult[1]!.rerun, false);
+      assert.match(overflowResult[1]!.detail!, /one job of a run at a time/);
+      assert.deepStrictEqual(overflowPosts, ["repos/maria/project/actions/runs/30/jobs/1/rerun"]);
+    }),
+);
+
+it.effect(
+  "propagates auth, rate-limit, and missing-tool errors and matches mount paths and hosts",
+  () =>
+    Effect.gen(function* () {
+      for (const [cliReason, expectedReason] of [
+        ["authentication", "unauthenticated"],
+        ["rate-limit", "rate-limited"],
+        ["missing-cli", "missing-tool"],
+      ] as const) {
+        const provider = yield* ForgejoPullRequestProvider.make.pipe(
+          Effect.provide(
+            Layer.mock(ForgejoCli.ForgejoCli)({
+              api: () =>
+                Effect.fail(
+                  new ForgejoCli.ForgejoCliError({
+                    command: "gt",
+                    cwd: "/forgejo",
+                    reason: cliReason,
+                    detail: cliReason,
+                  }),
+                ),
+            }),
+          ),
+        );
+        const failure = yield* provider.getCheckLogs!({
+          ...actionsInput,
+          tailLines: 10,
+          checks: [
+            {
+              name: "unit",
+              url: "https://forge.example:3000/maria/project/actions/runs/21/jobs/69",
+            },
+          ],
+        }).pipe(Effect.flip);
+        assert.strictEqual(failure.reason, expectedReason);
+      }
+
+      const mountProvider = yield* ForgejoPullRequestProvider.make.pipe(
+        Effect.provide(
+          Layer.mock(ForgejoCli.ForgejoCli)({
+            api: (input) => {
+              if (input.path.startsWith("repos/forgejo/acme/web/actions/runs/5/jobs")) {
+                return Effect.succeed(
+                  TestSourceControlHost.processOutput(
+                    JSON.stringify({
+                      total_count: 1,
+                      jobs: [
+                        {
+                          id: 88,
+                          run_id: 5,
+                          html_url:
+                            "https://forge.example:3000/forgejo/acme/web/actions/runs/5/jobs/88",
+                          conclusion: "failure",
+                        },
+                      ],
+                    }),
+                  ),
+                );
+              }
+              return Effect.succeed(TestSourceControlHost.processOutput("mount log\n"));
+            },
+          }),
+        ),
+      );
+      const result = yield* mountProvider.getCheckLogs!({
+        cwd: "/forgejo",
+        host: "forge.example:3000",
+        repository: "forgejo/acme/web",
+        tailLines: 10,
+        checks: [
+          { name: "ok", url: "https://forge.example:3000/forgejo/acme/web/actions/runs/5/jobs/88" },
+          { name: "spoof", url: "https://evil.example/forgejo/acme/web/actions/runs/5/jobs/88" },
+        ],
+      });
+      assert.strictEqual(result[0]!.log, "mount log");
+      assert.strictEqual(result[1]!.log, null);
+      assert.match(result[1]!.detail!, /not a Forgejo Actions job/);
+    }),
 );
