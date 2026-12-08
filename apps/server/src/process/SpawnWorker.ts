@@ -182,6 +182,7 @@ class WorkerChild
   killed = false;
   spawned = false;
   exited = false;
+  closed = false;
   killsTree = false;
   readonly #writes = new Map<number, Array<(error?: Error | null) => void>>();
   readonly #finals = new Map<number, (error?: Error | null) => void>();
@@ -228,9 +229,9 @@ class WorkerChild
       this.#finals.set(fd, callback);
       this.worker.post({ type: "end", id: this.id, fd });
     };
-    // A caller that destroys its end closes the child pipe, as it would with a real pipe.
+    // A caller that destroys its end closes the child pipe even if the leader exited first.
     const destroy = (error: Error | null, callback: (error?: Error | null) => void) => {
-      if (!this.exited) this.worker.post({ type: "destroy", id: this.id, fd });
+      if (!this.closed) this.worker.post({ type: "destroy", id: this.id, fd });
       callback(error);
     };
     if (fd === 0) return new NodeStream.Writable({ write, final, destroy });
@@ -270,8 +271,15 @@ class WorkerChild
   kill(signal: NodeJS.Signals | number = "SIGTERM"): boolean {
     if (this.exited) return false;
     this.killed = true;
-    if (this.killsTree && this.pid !== undefined) this.worker.pool.killTree(this.pid, () => {});
-    else this.worker.post({ type: "kill", id: this.id, signal });
+    if (this.killsTree && this.pid !== undefined) {
+      this.worker.pool.killTree(
+        this.pid,
+        () => {},
+        () => this.exited,
+      );
+    } else {
+      this.worker.post({ type: "kill", id: this.id, signal });
+    }
     return true;
   }
 
@@ -412,6 +420,7 @@ class SpawnWorker {
         child.exit(message.code, message.signal);
         break;
       case "close":
+        child.closed = true;
         child.emit("close", child.exitCode, child.signalCode);
         this.release(child);
         break;
@@ -487,8 +496,9 @@ class SpawnWorkerPool {
     return worker.spawn(++this.#nextId, command, args, options);
   };
 
-  killTree(pid: number, done: () => void): void {
+  killTree(pid: number, done: () => void, hasLeaderExited: () => boolean = () => false): void {
     const killPid = () => {
+      if (hasLeaderExited()) return;
       try {
         process.kill(pid, "SIGKILL");
       } catch {}

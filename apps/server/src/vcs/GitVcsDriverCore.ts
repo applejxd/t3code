@@ -47,6 +47,11 @@ import * as HostProcess from "@t3tools/shared/HostProcess";
 import { compactTraceAttributes } from "@t3tools/shared/observability";
 import { decodeJsonResult } from "@t3tools/shared/schemaJson";
 import { resolveSpawnCommand, runsGitWithoutConsole } from "@t3tools/shared/shell";
+import {
+  makePostExitStreamDrain,
+  runScopedWithBoundedClose,
+  type PostExitStreamDrain,
+} from "@t3tools/provider-core/server/collectStreamText";
 import { parseT3ProjectFile } from "@t3tools/shared/t3ProjectFile";
 import { resolveProjectFileBackedSetting } from "@t3tools/shared/projectSettings";
 import { gitCommandDuration, gitCommandsTotal, withMetrics } from "../observability/Metrics.ts";
@@ -680,6 +685,100 @@ export function isNonRepositoryGitStderr(stderr: string): boolean {
   const normalized = stderr.toLowerCase();
   return NON_REPOSITORY_STDERR_PHRASES.some((phrase) => normalized.includes(phrase));
 }
+
+const GIT_REPOSITORY_ENV_OVERRIDES = new Set([
+  "GIT_DIR",
+  "GIT_WORK_TREE",
+  "GIT_COMMON_DIR",
+  "GIT_INDEX_FILE",
+  "GIT_OBJECT_DIRECTORY",
+  "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+]);
+
+const BARE_REPOSITORY_MARKERS = ["objects", "refs", "reftable", "commondir", "config"] as const;
+
+function hasExplicitGitRepositoryEnv(
+  env: NodeJS.ProcessEnv | undefined,
+  platform: NodeJS.Platform,
+): boolean {
+  if (!env) return false;
+  for (const [key, value] of Object.entries(env)) {
+    if (value === undefined || value === "") continue;
+    const normalized = platform === "win32" ? key.toUpperCase() : key;
+    if (GIT_REPOSITORY_ENV_OVERRIDES.has(normalized)) return true;
+  }
+  return false;
+}
+
+/**
+ * Conservative filesystem precheck so non-Git directories (such as `.t3/scratch/...`) skip
+ * repeated `git` spawns. Both `VcsProcess` and `GitVcsDriverCore` strip ambient `GIT_DIR` /
+ * `GIT_WORK_TREE` via `unsetInheritedRepositoryEnv`, so only explicit per-call `env` overrides,
+ * ancestor `.git` entries (dir, file, or symlink), or bare/gitdir `HEAD` markers can select a repo.
+ */
+export const hasGitRepositoryCandidate = Effect.fnUntraced(function* (
+  fileSystem: FileSystem.FileSystem,
+  path: Path.Path,
+  cwd: string,
+  env?: NodeJS.ProcessEnv,
+): Effect.fn.Return<boolean> {
+  const hostPlatform = yield* HostProcess.Platform;
+  if (hasExplicitGitRepositoryEnv(env, hostPlatform)) return true;
+
+  const entryPresentOrUnreadable = (target: string) =>
+    fileSystem.lstat(target).pipe(
+      Effect.as(true),
+      Effect.catchCause((cause) => {
+        const failure = Cause.squash(cause);
+        return Effect.succeed(
+          !PlatformError.isPlatformError(failure) || failure.reason._tag !== "NotFound",
+        );
+      }),
+    );
+
+  const cwdInfo = yield* fileSystem.stat(cwd).pipe(
+    Effect.map((info) => ({ present: true as const, isDir: info.type === "Directory" })),
+    Effect.catchCause((cause) => {
+      const failure = Cause.squash(cause);
+      return Effect.succeed(
+        PlatformError.isPlatformError(failure) && failure.reason._tag === "NotFound"
+          ? { present: false as const, isDir: false }
+          : { present: true as const, isDir: true },
+      );
+    }),
+  );
+  if (!cwdInfo.present) return false;
+  if (!cwdInfo.isDir) return true;
+
+  const resolvedCwd = path.resolve(cwd);
+  const physicalCwd = yield* fileSystem
+    .realPath(resolvedCwd)
+    .pipe(Effect.orElseSucceed(() => resolvedCwd));
+  const rootsToWalk = physicalCwd === resolvedCwd ? [physicalCwd] : [physicalCwd, resolvedCwd];
+  const checked = new Set<string>();
+
+  for (const startDir of rootsToWalk) {
+    let current = startDir;
+    while (!checked.has(current)) {
+      checked.add(current);
+      if (yield* entryPresentOrUnreadable(path.join(current, ".git"))) {
+        return true;
+      }
+      if (yield* entryPresentOrUnreadable(path.join(current, "HEAD"))) {
+        for (const marker of BARE_REPOSITORY_MARKERS) {
+          if (yield* entryPresentOrUnreadable(path.join(current, marker))) {
+            return true;
+          }
+        }
+      }
+      const parent = path.dirname(current);
+      if (parent === current) break;
+      current = parent;
+    }
+  }
+
+  return false;
+});
 const UNTRACKED_FILES_SHOWN_CONFIG_VALUES = new Set(["normal", "all", "true", "yes", "on", "1"]);
 function untrackedFilesHiddenByConfig(value: string | null): boolean {
   return value !== null && !UNTRACKED_FILES_SHOWN_CONFIG_VALUES.has(value.toLowerCase());
@@ -1025,6 +1124,7 @@ const collectOutput = Effect.fnUntraced(function* (
   appendTruncationMarker: boolean,
   onLine: ((line: string) => Effect.Effect<void, never>) | undefined,
   keepLineCallbacksAfterTruncation = false,
+  postExitDrain?: PostExitStreamDrain,
 ): Effect.fn.Return<{ readonly text: string; readonly truncated: boolean }, GitCommandError> {
   const lineDecoder = keepLineCallbacksAfterTruncation && onLine ? new TextDecoder() : null;
   const lineStreamDecoder = new TextDecoder("utf-8", { ignoreBOM: true });
@@ -1057,6 +1157,9 @@ const collectOutput = Effect.fnUntraced(function* (
   });
 
   const processChunk = Effect.fnUntraced(function* (chunk: Uint8Array) {
+    if (postExitDrain) {
+      yield* postExitDrain.recordActivity;
+    }
     if (appendTruncationMarker && truncated) {
       if (lineDecoder) {
         lineBuffer += lineDecoder.decode(chunk, { stream: true });
@@ -1090,7 +1193,7 @@ const collectOutput = Effect.fnUntraced(function* (
     }
   });
 
-  yield* Stream.runForEach(stream, processChunk).pipe(
+  const consume = Stream.runForEach(stream, processChunk).pipe(
     Effect.catchTags({
       PlatformError: (cause) =>
         new GitCommandError({
@@ -1100,6 +1203,7 @@ const collectOutput = Effect.fnUntraced(function* (
         }),
     }),
   );
+  yield* postExitDrain ? Effect.raceFirst(consume, postExitDrain.awaitAbandon) : consume;
 
   if (onLine) {
     if (!truncated && !lineDecoder) lineBuffer += lineStreamDecoder.decode();
@@ -1474,6 +1578,7 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
           });
         // cmd wrappers truncate multiline commits; leave git.cmd handling to Node lookup.
         const executable = resolved.shell ? "git" : resolved.command;
+        const postExitDrain = yield* makePostExitStreamDrain();
         const child = yield* commandSpawner
           .spawn(
             ChildProcess.make(executable, spawnArgs, {
@@ -1501,6 +1606,7 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
               appendTruncationMarker,
               input.progress?.onStdoutLine,
               input.keepLineCallbacksAfterTruncation,
+              postExitDrain,
             ),
             collectOutput(
               commandInput,
@@ -1509,8 +1615,10 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
               appendTruncationMarker,
               input.progress?.onStderrLine,
               input.keepLineCallbacksAfterTruncation,
+              postExitDrain,
             ),
             child.exitCode.pipe(
+              Effect.tap(() => postExitDrain.onProcessExit),
               Effect.mapError(
                 (cause) =>
                   new GitCommandError({
@@ -1558,7 +1666,7 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
         } satisfies GitVcsDriver.ExecuteGitResult;
       });
 
-      const execution = runGitCommand().pipe(Effect.scoped);
+      const execution = runGitCommand().pipe(runScopedWithBoundedClose);
       if (timeoutMs === null) {
         return yield* execution;
       }
@@ -2288,12 +2396,16 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
   const resolveRepositoryPathsUncached = Effect.fn("resolveRepositoryPathsUncached")(function* (
     cwd: string,
   ) {
+    if (!(yield* hasGitRepositoryCandidate(fileSystem, path, cwd))) return null;
     const layout = yield* executeGitWithStableDiagnostics(
       "GitVcsDriver.resolveRepositoryPaths.layout",
       cwd,
       ["rev-parse", "--git-common-dir", "--show-toplevel"],
       { timeoutMs: 5_000, allowNonZeroExit: true },
     );
+    if (layout.exitCode !== 0 && isNonRepositoryGitStderr(layout.stderr.trim())) {
+      return null;
+    }
     // --show-toplevel fails outside a work tree (a bare repository), and a newline in either
     // path splits the output further; both fall back to separate reads.
     const fields = layout.stdout.replace(/\n$/, "").split("\n");
@@ -2508,6 +2620,7 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
 
   const readBranchPickerRefs = Effect.fn("GitVcsDriver.readBranchPickerRefs")(
     function* (cwd: string) {
+      if (!(yield* hasGitRepositoryCandidate(fileSystem, path, cwd))) return null;
       const result = yield* executeGit(
         "GitVcsDriver.readBranchPickerRefs",
         cwd,
@@ -3241,6 +3354,9 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
     includeAheadOfDefault = true,
     requireDivergence = false,
   ) {
+    if (!(yield* hasGitRepositoryCandidate(fileSystem, path, cwd))) {
+      return NON_REPOSITORY_REMOTE_STATUS_DETAILS;
+    }
     const branchResult = yield* executeGitWithStableDiagnostics(
       "GitVcsDriver.statusDetailsRemote.branch",
       cwd,
@@ -3388,6 +3504,7 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
       const operation = "GitVcsDriver.readStatusInputs";
       const env = yield* HostProcess.Environment;
       if (env.GIT_REPLACE_REF_BASE || env.GIT_SHALLOW_FILE || env.GIT_GRAFT_FILE) return null;
+      if (!(yield* hasGitRepositoryCandidate(fileSystem, path, cwd))) return null;
       const [layout, config, remoteNames] = yield* Effect.all(
         [
           executeGit(operation, cwd, [
@@ -3717,6 +3834,9 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
     cwd: string,
     options?: GitVcsDriver.GitLocalStatusOptions,
   ) {
+    if (!(yield* hasGitRepositoryCandidate(fileSystem, path, cwd))) {
+      return NON_REPOSITORY_STATUS_DETAILS;
+    }
     const includeDivergence = options?.includeDivergence !== false;
     // Hidden untracked files could not be committed; `all` stays as configured.
     const untrackedFilesHidden = untrackedFilesHiddenByConfig(

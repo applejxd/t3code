@@ -35,7 +35,11 @@ import * as HttpClientResponse from "effect/http/HttpClientResponse";
 import * as ChildProcess from "effect/process/ChildProcess";
 import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
 
-import { collectUint8StreamText } from "./collectStreamText.ts";
+import {
+  collectUint8StreamText,
+  makePostExitStreamDrain,
+  runScopedWithBoundedClose,
+} from "./collectStreamText.ts";
 import * as ProviderLatestVersions from "./ProviderLatestVersions.ts";
 
 const LATEST_VERSION_TIMEOUT_MS = 4_000;
@@ -424,27 +428,36 @@ const runProbe = Effect.fn("runProbe")(function* (
   const collect = Effect.gen(function* () {
     // Windows package managers are `.cmd` shims that need the shell.
     const resolved = yield* resolveSpawnCommand(command, args, { env, extendEnv: true });
+    const postExitDrain = yield* makePostExitStreamDrain();
     const child = yield* spawner.spawn(
       ChildProcess.make(resolved.command, resolved.args, {
         env,
         extendEnv: true,
         shell: resolved.shell,
+        forceKillAfter: "1 second",
       }),
     );
     yield* Effect.addFinalizer(() => child.kill().pipe(Effect.ignore));
     // stderr is drained so a chatty tool cannot block on a full pipe.
     const [stdout, exitCode] = yield* Effect.all(
       [
-        collectUint8StreamText({ stream: child.stdout, maxBytes: PROBE_MAX_BYTES }),
-        child.exitCode,
-        Stream.runDrain(child.stderr),
+        collectUint8StreamText({
+          stream: child.stdout,
+          maxBytes: PROBE_MAX_BYTES,
+          postExitDrain,
+        }),
+        child.exitCode.pipe(Effect.tap(() => postExitDrain.onProcessExit)),
+        Effect.raceFirst(
+          child.stderr.pipe(Stream.runForEach(() => postExitDrain.recordActivity)),
+          postExitDrain.awaitAbandon,
+        ),
       ],
       { concurrency: "unbounded" },
     );
     return !okExitCodes.includes(Number(exitCode)) || stdout.truncated ? null : stdout.text;
   });
   return yield* collect.pipe(
-    Effect.scoped,
+    runScopedWithBoundedClose,
     (scoped) =>
       timeoutMs === null
         ? scoped

@@ -35,7 +35,9 @@ import {
   PiRpcTimeoutError,
   piRecordField as recordField,
   piRecordString as recordString,
+  resolvePiExecutableCommand,
 } from "./rpc.ts";
+import { runScopedWithBoundedClose } from "@t3tools/provider-core/server/collectStreamText";
 import * as ProviderLatestVersions from "@t3tools/provider-core/server/ProviderLatestVersions";
 import {
   buildServerProvider,
@@ -201,7 +203,7 @@ const readPiInventory = Effect.fn("PiProviderStatus.readPiInventory")(function* 
     .request({ type: "get_commands" }, timeoutMs)
     .pipe(Effect.orElseSucceed(() => undefined));
   return { stateData, modelsData, commandsData };
-}, Effect.scoped);
+}, runScopedWithBoundedClose);
 
 // Text generation runs Pi with --no-extensions, so it cannot load models that an
 // extension or package registers. Listing models with that launch tells them apart.
@@ -223,7 +225,7 @@ const discoverPiTextGenerationModelSlugs = Effect.fn(
   const modelsData = yield* connection.request({ type: "get_available_models" });
   const models = yield* Effect.fromResult(parseDiscoveredModels(modelsData, undefined));
   return new Set(models.map((model) => model.slug));
-}, Effect.scoped);
+}, runScopedWithBoundedClose);
 
 const discoverPiViaRpc = Effect.fn("PiProviderStatus.discoverPiViaRpc")(function* (
   piSettings: PiSettings,
@@ -328,7 +330,7 @@ export const discoverPiCommandsForCwd = Effect.fn("discoverPiCommandsForCwd")(
     const { slashCommands, skills } = parsePiDiscoveredCommands(commandsData);
     return { slashCommands: withPiBuiltinSlashCommands(slashCommands), skills };
   },
-  Effect.scoped,
+  runScopedWithBoundedClose,
   (effect, _settings, environment) => {
     const timeoutMs = resolveProviderProbeTimeoutMs("pi", PI_RPC_DISCOVERY_TIMEOUT_MS, environment);
     return effect.pipe(
@@ -345,9 +347,10 @@ export const runPiVersionCommand = Effect.fn("PiProviderStatus.runPiVersionComma
   environment: NodeJS.ProcessEnv,
   cwd?: string,
 ) {
-  const command = piSettings.binaryPath || "pi";
+  const command = yield* resolvePiExecutableCommand(piSettings.binaryPath, environment);
   const spawnCommand = yield* resolveSpawnCommand(command, ["--version"], {
     env: environment,
+    bypassNpmShim: true,
   });
   return yield* spawnAndCollect(
     command,
@@ -377,11 +380,11 @@ const describeUnavailablePiModel = Effect.fn("PiProviderStatus.describeUnavailab
     if (launchArgs.includes("--api-key")) {
       return unavailable;
     }
-    const command = piSettings.binaryPath || "pi";
+    const command = yield* resolvePiExecutableCommand(piSettings.binaryPath, environment);
     const output = yield* resolveSpawnCommand(
       command,
       ["auth", "check", "--provider", model.provider, "--json", "--no-refresh"],
-      { env: environment },
+      { env: environment, bypassNpmShim: true },
     ).pipe(
       Effect.flatMap((spawnCommand) =>
         spawnAndCollect(

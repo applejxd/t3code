@@ -23,6 +23,7 @@ import {
 } from "./status.ts";
 import { withPiBuiltinSlashCommands, type PiDiscoveredCommands } from "./commands.ts";
 import { resolvePiLaunchArgs } from "./mcpInjection.ts";
+import { resolvePiExecutableCommand } from "./rpc.ts";
 import { makeManagedServerProvider } from "@t3tools/provider-core/server/managedProvider";
 import {
   defaultProviderContinuationIdentity,
@@ -139,11 +140,14 @@ export const PiDriver: ProviderDriver<PiSettings, PiDriverEnv, Path.Path> = {
     });
     const effectiveConfig = { ...config, enabled } satisfies PiSettings;
     const resolveMaintenance = yield* makeCachedProviderMaintenanceResolution(
-      resolveProviderMaintenanceCapabilitiesEffect(UPDATE, {
-        binaryPath: effectiveConfig.binaryPath,
-        env: processEnv,
-        npmCacheDir: pathService.join(host.paths.providerStatusCacheDir, "npm"),
-      }).pipe(
+      resolvePiExecutableCommand(effectiveConfig.binaryPath, processEnv).pipe(
+        Effect.flatMap((resolvedBinaryPath) =>
+          resolveProviderMaintenanceCapabilitiesEffect(UPDATE, {
+            binaryPath: resolvedBinaryPath,
+            env: processEnv,
+            npmCacheDir: pathService.join(host.paths.providerStatusCacheDir, "npm"),
+          }),
+        ),
         Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, spawner),
         Effect.provideService(FileSystem.FileSystem, fileSystem),
         Effect.provideService(Path.Path, pathService),

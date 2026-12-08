@@ -1193,7 +1193,7 @@ export const make = Effect.gen(function* () {
               Effect.orElseSucceed(() => false),
               Effect.map((exists) => (exists ? GIT_INIT_PROBE_RETRY : 0)),
             ),
-          ),
+          ).pipe(Stream.filter((times) => times > 0)),
           events,
         ),
       Stream.mapEffect((times) =>

@@ -12,6 +12,7 @@ import type {
   ServerProviderState,
   ServerProviderUsageLimits,
 } from "@t3tools/contracts";
+import type * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as PlatformError from "effect/PlatformError";
 import * as Schema from "effect/Schema";
@@ -21,7 +22,11 @@ import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
 import { readCustomModelEntries } from "@t3tools/shared/model";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import { createProviderVersionAdvisory } from "./maintenanceResolver.ts";
-import { collectUint8StreamText } from "./collectStreamText.ts";
+import {
+  collectUint8StreamText,
+  makePostExitStreamDrain,
+  runScopedWithBoundedClose,
+} from "./collectStreamText.ts";
 
 const WINDOWS_COMMAND_NOT_FOUND_PATTERNS = [
   /is not recognized as an internal or external command/i,
@@ -155,16 +160,28 @@ function withProbeForceKill(command: ChildProcess.Command): ChildProcess.Command
 export const spawnAndCollect = Effect.fn("snapshotProbe.spawnAndCollect")(function* (
   binaryPath: string,
   command: ChildProcess.Command,
-  options?: { readonly maxStdoutBytes: number },
+  options?: { readonly maxStdoutBytes?: number; readonly postExitDrainGrace?: Duration.Input },
 ) {
   const maxStdoutBytes = options?.maxStdoutBytes ?? MAX_PROBE_OUTPUT_BYTES;
   const spawner = yield* ChildProcessSpawner.ChildProcessSpawner;
+  const postExitDrain = yield* makePostExitStreamDrain(options?.postExitDrainGrace);
   const child = yield* spawner.spawn(withProbeForceKill(command));
   const [stdout, stderr, exitCode] = yield* Effect.all(
     [
-      collectUint8StreamText({ stream: child.stdout, maxBytes: maxStdoutBytes }),
-      collectUint8StreamText({ stream: child.stderr, maxBytes: MAX_PROBE_OUTPUT_BYTES }),
-      child.exitCode.pipe(Effect.map(Number)),
+      collectUint8StreamText({
+        stream: child.stdout,
+        maxBytes: maxStdoutBytes,
+        postExitDrain,
+      }),
+      collectUint8StreamText({
+        stream: child.stderr,
+        maxBytes: MAX_PROBE_OUTPUT_BYTES,
+        postExitDrain,
+      }),
+      child.exitCode.pipe(
+        Effect.map(Number),
+        Effect.tap(() => postExitDrain.onProcessExit),
+      ),
     ],
     { concurrency: "unbounded" },
   );
@@ -186,7 +203,7 @@ export const spawnAndCollect = Effect.fn("snapshotProbe.spawnAndCollect")(functi
     });
   }
   return result;
-}, Effect.scoped);
+}, runScopedWithBoundedClose);
 
 export function parseGenericCliVersion(output: string): string | null {
   // Consume v before the digits; v2 has no internal word boundary.
