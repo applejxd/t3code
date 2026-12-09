@@ -1315,6 +1315,7 @@ export class Launcher {
     const appendStdout = this.#output === undefined && isRegularFile(1);
     const appendStderr = this.#output === undefined && isRegularFile(2);
     const child = NodeChildProcess.spawn(spawnArguments.command, spawnArguments.args, {
+      windowsHide: true,
       env: { ...this.#environment, [SERVICE_LAUNCHER_CONTEXT_ENV]: JSON.stringify(context) },
       stdio:
         this.#output === undefined

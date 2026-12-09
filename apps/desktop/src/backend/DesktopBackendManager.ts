@@ -1192,6 +1192,7 @@ export const makeBackendInstance = Effect.fn("makeBackendInstance")(function* (
     reason: string,
     exitCode?: number,
   ) {
+    const managedPolicy = exitCode === SERVER_EXIT_CODE_MANAGED_POLICY;
     const scheduled = yield* SubscriptionRef.modify(state, (latest) => {
       if (!latest.desiredRunning || Option.isSome(latest.restartFiber)) {
         return [Option.none<{ delay: Duration.Duration; attempt: number }>(), latest] as const;
@@ -1210,14 +1211,16 @@ export const makeBackendInstance = Effect.fn("makeBackendInstance")(function* (
         delay,
         attempt,
       }) {
+        if (managedPolicy || attempt > STARTUP_FAILURE_RESTART_ATTEMPTS) {
+          yield* reportStartupFailure(`The server could not start (${reason}).`, managedPolicy);
+          return;
+        }
         yield* logInstanceError("backend exited unexpectedly; restart scheduled", {
           reason,
           delayMs: Duration.toMillis(delay),
         });
-        // Retrying cannot fix a policy refusal, so say so at once; retries still pick up a fix.
-        const managedPolicy = exitCode === SERVER_EXIT_CODE_MANAGED_POLICY;
-        if (managedPolicy || attempt >= STARTUP_FAILURE_RESTART_ATTEMPTS) {
-          yield* reportStartupFailure(`The server could not start (${reason}).`, managedPolicy);
+        if (attempt === STARTUP_FAILURE_RESTART_ATTEMPTS) {
+          yield* reportStartupFailure(`The server could not start (${reason}).`);
         }
         const restartFiber = yield* Effect.forkIn(
           Effect.sleep(delay).pipe(
@@ -1274,6 +1277,7 @@ export const makeBackendInstance = Effect.fn("makeBackendInstance")(function* (
               desiredRunning: false,
               ready: false,
               active,
+              restartAttempt: 0,
               restartFiber: Option.none<Fiber.Fiber<void, never>>(),
             },
           ] as const;

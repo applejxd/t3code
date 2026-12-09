@@ -824,11 +824,25 @@ function OpenCommandPaletteDialog(props: {
       desktopLocalBootstraps.find((bootstrap) => bootstrap.httpBaseUrl === displayUrl)?.id ?? null
     );
   })();
+  const addProjectEntry = resolveAddProjectEntry(
+    addProjectEnvironmentOptions,
+    defaultAddProjectEnvironmentId,
+  );
+  const addProjectViewGroup = currentView?.groups[0]?.value;
+  const discoveryEnvironmentId =
+    newProjectFlow?.environmentId ??
+    addProjectCloneFlow?.environmentId ??
+    (addProjectViewGroup === ADD_PROJECT_ENTRY_GROUP && addProjectEntry.kind === "choose-source"
+      ? addProjectEntry.environmentId
+      : addProjectEnvironmentId !== null &&
+          addProjectViewGroup === `sources:${addProjectEnvironmentId}`
+        ? addProjectEnvironmentId
+        : null);
   const sourceControlDiscovery = useEnvironmentQuery(
-    browseEnvironmentId === null
+    discoveryEnvironmentId === null
       ? null
       : sourceControlEnvironment.discovery({
-          environmentId: browseEnvironmentId,
+          environmentId: discoveryEnvironmentId,
           input: {},
         }),
   );
@@ -1376,7 +1390,7 @@ function OpenCommandPaletteDialog(props: {
       groups: buildAddProjectSourceGroups(
         environmentId,
         buildPaletteRemoteSourceReadiness(
-          browseEnvironmentId === environmentId ? sourceControlDiscovery.data : null,
+          discoveryEnvironmentId === environmentId ? sourceControlDiscovery.data : null,
           messages,
         ),
       ),
@@ -1437,11 +1451,6 @@ function OpenCommandPaletteDialog(props: {
     setOpen(false);
     void navigate({ to: "/settings/connections" });
   };
-  const addProjectEntry = resolveAddProjectEntry(
-    addProjectEnvironmentOptions,
-    defaultAddProjectEnvironmentId,
-  );
-
   const openAddProjectFlow = () => {
     switch (addProjectEntry.kind) {
       case "connect-environment":
@@ -1490,7 +1499,7 @@ function OpenCommandPaletteDialog(props: {
         return buildAddProjectSourceGroups(
           addProjectEntry.environmentId,
           buildPaletteRemoteSourceReadiness(
-            browseEnvironmentId === addProjectEntry.environmentId
+            discoveryEnvironmentId === addProjectEntry.environmentId
               ? sourceControlDiscovery.data
               : null,
             messages,
@@ -2406,7 +2415,7 @@ function OpenCommandPaletteDialog(props: {
   };
 
   const newProjectPublishTargets =
-    newProjectFlow === null
+    newProjectFlow === null || sourceControlDiscovery.isPending || !sourceControlDiscovery.isSuccess
       ? []
       : getNewProjectPublishTargets(
           sourceControlDiscovery.data ?? null,
@@ -2420,6 +2429,7 @@ function OpenCommandPaletteDialog(props: {
   const canSubmitNewProject =
     newProjectFlow !== null &&
     newProjectName.length > 0 &&
+    (!newProjectPublishes || newProjectPublishTarget !== null) &&
     !isCreatingNewProject &&
     canCreateProjectInEnvironment(browseEnvironment?.connection.phase);
 
@@ -2754,6 +2764,8 @@ function OpenCommandPaletteDialog(props: {
     startAddProjectSourceSelection(environmentId);
   };
   const switchNewProjectEnvironment = (environmentId: EnvironmentId) => {
+    if (environmentId === newProjectFlow?.environmentId) return;
+    setNewProjectPublishKind(null);
     setNewProjectFlow((flow) => (flow === null ? flow : { ...flow, environmentId }));
     setAddProjectEnvironmentId(environmentId);
   };
@@ -2819,7 +2831,7 @@ function OpenCommandPaletteDialog(props: {
           ],
         };
   const newProjectOptionGroups: CommandPaletteView["groups"] =
-    newProjectPublishTarget === null || newProjectPathPreview === null
+    !newProjectPublishes && (newProjectPublishTarget === null || newProjectPathPreview === null)
       ? []
       : [
           {
@@ -2831,18 +2843,27 @@ function OpenCommandPaletteDialog(props: {
                 value: newProjectPublishToggleValue,
                 searchTerms: [],
                 title:
-                  newProjectPublishTargets.length > 1
+                  newProjectPublishTarget === null || newProjectPublishTargets.length > 1
                     ? gt`Create private repository`
                     : gt`Create private repository on ${{ host: newProjectPublishTarget.definition.label }}`,
                 description:
-                  newProjectName.length > 0
-                    ? getNewProjectRepository(newProjectPublishTarget, newProjectPathPreview)
-                    : (newProjectPublishTarget.owner ??
-                      gt`Your ${{ host: newProjectPublishTarget.definition.label }} account`),
-                icon: sourceControlHostIcon(newProjectPublishTarget.definition, ITEM_ICON_CLASS),
+                  newProjectPublishTarget === null
+                    ? sourceControlDiscovery.isPending
+                      ? gt`Checking…`
+                      : gt`Unavailable`
+                    : newProjectName.length > 0 && newProjectPathPreview !== null
+                      ? getNewProjectRepository(newProjectPublishTarget, newProjectPathPreview)
+                      : (newProjectPublishTarget.owner ??
+                        gt`Your ${{ host: newProjectPublishTarget.definition.label }} account`),
+                icon:
+                  newProjectPublishTarget === null ? (
+                    <FolderGit2Icon className={ITEM_ICON_CLASS} />
+                  ) : (
+                    sourceControlHostIcon(newProjectPublishTarget.definition, ITEM_ICON_CLASS)
+                  ),
                 titleTrailingContent: (
                   <span className="ms-auto flex items-center gap-2">
-                    {newProjectPublishTargets.length > 1 ? (
+                    {newProjectPublishTarget !== null && newProjectPublishTargets.length > 1 ? (
                       <NewProjectPublishHostPicker
                         disabled={isCreatingNewProject}
                         targets={newProjectPublishTargets}

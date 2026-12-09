@@ -96,6 +96,7 @@
       "types": "./src/agentAwareness.ts",
       "import": "./src/agentAwareness.ts"
     },
+    "./gitRepositoryCandidate": "./src/gitRepositoryCandidate.ts",
     "./git": {
       "types": "./src/git.ts",
       "import": "./src/git.ts"
@@ -140,6 +141,7 @@
       "types": "./src/appImageRuntimeEnv.ts",
       "import": "./src/appImageRuntimeEnv.ts"
     },
+    "./processAdmission": "./src/processAdmission.ts",
     "./windowsSystem": {
       "types": "./src/windowsSystem.ts",
       "import": "./src/windowsSystem.ts"

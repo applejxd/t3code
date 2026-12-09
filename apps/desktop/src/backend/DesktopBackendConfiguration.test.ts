@@ -115,6 +115,7 @@ const withHarness = <A, E, R>(
     | DesktopBackendConfiguration.DesktopBackendConfiguration
   >,
   prepared = true,
+  platform?: NodeJS.Platform,
 ) =>
   Effect.gen(function* () {
     const fileSystem = yield* FileSystem.FileSystem;
@@ -129,7 +130,9 @@ const withHarness = <A, E, R>(
           Layer.provideMerge(DesktopAppSettings.layerTest()),
           Layer.provideMerge(DesktopWslEnvironment.layerTest()),
           Layer.provideMerge(DesktopWslServerTree.layerTest()),
-          Layer.provideMerge(layerEnvironment(baseDir)),
+          Layer.provideMerge(
+            layerEnvironment(baseDir, platform === undefined ? undefined : { platform }),
+          ),
         ),
       ),
     );
@@ -228,6 +231,27 @@ const withPackagedWslHarness = <A, E, R>(
   }).pipe(Effect.scoped, Effect.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer)));
 
 describe("DesktopBackendConfiguration", () => {
+  it.effect.each([false, true])(
+    "Windows shell discovery pending follows profile opt-in: %s",
+    (loadProfile) =>
+      withHarness(
+        Effect.gen(function* () {
+          const configuration = yield* DesktopBackendConfiguration.DesktopBackendConfiguration;
+          const start = yield* configuration.resolvePrimary;
+          assert.equal(
+            start.env.T3CODE_DESKTOP_SHELL_DISCOVERY_PENDING,
+            loadProfile ? "1" : undefined,
+          );
+        }),
+        true,
+        "win32",
+      ).pipe(
+        Effect.provideService(
+          HostProcess.Environment,
+          loadProfile ? { T3CODE_LOAD_POWERSHELL_PROFILE: "1" } : {},
+        ),
+      ),
+  );
   it.effect("resolvePrimary produces a stable scoped bootstrap token", () =>
     withHarness(
       Effect.gen(function* () {

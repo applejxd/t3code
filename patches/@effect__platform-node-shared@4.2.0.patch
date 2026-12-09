@@ -35,7 +35,7 @@ diff --git a/dist/NodeChildProcessSpawner.js b/dist/NodeChildProcessSpawner.js
 index 3f8f1f1d151de7f87f23afebe74ca017d13e2fe9..4ecce2093977538686d806b58412aa53570e7ed8 100644
 --- a/dist/NodeChildProcessSpawner.js
 +++ b/dist/NodeChildProcessSpawner.js
-@@ -103,14 +103,30 @@ const isProcessAlive = (command, childProcess) => {
+@@ -103,14 +103,31 @@ const isProcessAlive = (command, childProcess) => {
      return isUnsignallableProcessGroup(error);
    }
  };
@@ -65,11 +65,12 @@ index 3f8f1f1d151de7f87f23afebe74ca017d13e2fe9..4ecce2093977538686d806b58412aa53
 -  }, onExit);
 +  }, []);
 +  killer.on("error", finish);
++  killer.on("lost", finish);
 +  killer.on("exit", code => finish(code === 0 ? null : new Error(`taskkill exited with code ${code}`)));
  };
  const spawnDirect = (command, args, options, halfOpen) => {
    const childProcess = NodeChildProcess.spawn(command, args, options);
-@@ -123,7 +139,7 @@ const spawnDirect = (command, args, options, halfOpen) => {
+@@ -123,7 +140,7 @@ const spawnDirect = (command, args, options, halfOpen) => {
  // Returns the function that launches a command. The proxy process layer waits
  // here, interruptibly, for a proxy process that is ready, since the launch
  // itself cannot be interrupted.
@@ -78,8 +79,11 @@ index 3f8f1f1d151de7f87f23afebe74ca017d13e2fe9..4ecce2093977538686d806b58412aa53
    const fs = yield* FileSystem.FileSystem;
    const path = yield* Path.Path;
    const resolveWorkingDirectory = Effect.fnUntraced(function* (options) {
-@@ -418,7 +434,7 @@ const makeWith = /*#__PURE__*/Effect.fnUntraced(function* (prepareSpawn, support
+@@ -418,7 +435,10 @@ const makeWith = /*#__PURE__*/Effect.fnUntraced(function* (prepareSpawn, support
    const killProcessGroup = (command, childProcess, signal) => {
++    if (childProcess.isReaper === true) {
++      return killProcess(command, childProcess, "SIGKILL");
++    }
      if (globalThis.process.platform === "win32") {
        return Effect.callback(resume => {
 -        taskkill(childProcess, error => {
@@ -87,7 +91,24 @@ index 3f8f1f1d151de7f87f23afebe74ca017d13e2fe9..4ecce2093977538686d806b58412aa53
            if (error) {
              resume(Effect.fail(toPlatformError("kill", toError(error), command)));
            } else {
-@@ -854,6 +870,7 @@ export class ProxyProcess extends /*#__PURE__*/Context.Service()("@effect/platfo
+@@ -562,7 +582,15 @@ const makeWith = /*#__PURE__*/Effect.fnUntraced(function* (prepareSpawn, support
+             cwd,
+             env,
+             stdio
+-          }, process.platform), halfOpen), ([childProcess, exitSignal], exit) => Effect.all([Scope.close(inputScope, exit), releaseProcess(childProcess, exitSignal)], {
++          }, process.platform), halfOpen), ([childProcess, exitSignal], exit) => Effect.all([
++            Scope.close(inputScope, exit),
++            releaseProcess(childProcess, exitSignal).pipe(Effect.ensuring(Effect.sync(() => {
++              // Disposing the PassThrough does not destroy the worker's source pipe.
++              if (killSpawn === undefined || !isReferenced) return;
++              childProcess.stdout?.destroy();
++              childProcess.stderr?.destroy();
++            })))
++          ], {
+             concurrency: "unbounded",
+             discard: true
+           }));
+@@ -854,6 +882,7 @@ export class ProxyProcess extends /*#__PURE__*/Context.Service()("@effect/platfo
   * @category layers
   * @since 4.1.6
   */

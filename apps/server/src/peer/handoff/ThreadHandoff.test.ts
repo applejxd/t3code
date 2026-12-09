@@ -164,7 +164,8 @@ const layerProjects = (projects: ReadonlyArray<Project>) =>
   );
 
 /** What each test runs on: a test HTTP server, git, and Node. */
-const layerTestHost = Layer.mergeAll(NodeHttpServer.layerTest, VcsProcess.layer).pipe(
+const layerTestHost = VcsProcess.layer.pipe(
+  Layer.provideMerge(NodeHttpServer.layerTest),
   Layer.provideMerge(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer)),
 );
 

@@ -1951,7 +1951,8 @@ it.layer(
       );
     });
 
-    it.effect("invalidates model caches only for an explicit model refresh", () =>
+    const platforms = ["linux", "win32"] as const;
+    it.effect.each(platforms)("invalidates model caches on explicit refresh (%s)", (platform) =>
       Effect.gen(function* () {
         const forceRefreshCalls = yield* Ref.make(0);
         const manifest = yield* Ref.make(ModelManifest.BUNDLED_MODEL_MANIFEST);
@@ -2177,6 +2178,8 @@ it.layer(
               Layer.provideMerge(NodeServices.layer),
             ),
           ),
+          Effect.provideService(HostProcess.Platform, platform),
+          Effect.provideService(WindowsShellEnvironment, () => Effect.succeed({})),
         );
       }),
     );

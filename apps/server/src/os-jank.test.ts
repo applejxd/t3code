@@ -155,6 +155,44 @@ effectIt.effect("adds a directory an installer wrote to the registry after launc
   }),
 );
 
+effectIt.effect.each(["unavailable", "failed"] as const)(
+  "falls back to no-profile registry PATH when Win32 FFI is %s",
+  (failure) =>
+    Effect.gen(function* () {
+      using exec = vi
+        .spyOn(NodeChildProcess, "execFile")
+        .mockImplementation((_file, _args, _options, callback) => {
+          callback?.(
+            null,
+            "__T3CODE_ENV_PATH_START__\nC:\\Program Files\\Tailscale\n__T3CODE_ENV_PATH_END__\n",
+            "",
+          );
+          return new NodeChildProcess.ChildProcess();
+        });
+      const env: NodeJS.ProcessEnv = { PATH: "C:\\Windows" };
+      const brokenNative: Win32NativeApi = {
+        readTcpListeners: () => null,
+        readProcessTable: () => null,
+        readProcessImageName: () => null,
+        readFixedDrives: () => null,
+        readEnvironmentVariables: () => null,
+      };
+      yield* fixPath({ shellEnvironmentPrepared: true }).pipe(
+        Effect.provideService(HostProcess.Platform, "win32"),
+        Effect.provideService(HostProcess.Environment, env),
+        Effect.provideService(
+          Win32Native,
+          failure === "failed" ? Option.some(brokenNative) : Option.none(),
+        ),
+        Effect.provide(NodeServices.layer),
+      );
+      assert.deepEqual(env.PATH, "C:\\Program Files\\Tailscale;C:\\Windows");
+      assert.lengthOf(exec.mock.calls, 1);
+      assert.include(exec.mock.calls[0]?.[1] ?? [], "-NoProfile");
+      assert.include(exec.mock.calls[0]?.[2], { windowsHide: true, timeout: 5000 });
+    }),
+);
+
 effectIt.effect(
   "reads Windows PATH from in-process Win32 registry without spawning PowerShell when default reader is active",
   () =>

@@ -4,6 +4,7 @@ import * as NodeVM from "node:vm";
 import { SourceControlProviderKind } from "@t3tools/contracts";
 import { assert, it, describe } from "@effect/vitest";
 import * as NodeServices from "@effect/platform-node/NodeServices";
+import * as Clock from "effect/Clock";
 import * as Deferred from "effect/Deferred";
 import * as DateTime from "effect/DateTime";
 import * as Duration from "effect/Duration";
@@ -94,17 +95,22 @@ function layerTestFor(state: {
   beforeInvalidate?: Effect.Effect<void>;
   branchRead?: () => Effect.Effect<string | null, GitCommandError>;
   fileSystem?: FileSystem.FileSystem;
+  path?: Path.Path;
   pullCurrentBranch?: GitWorkflowService.GitWorkflowService["Service"]["pullCurrentBranch"];
   headPath?: string;
+  repositoryRoot?: string;
   headPathCalls?: number;
-  beforeHeadPath?: Effect.Effect<void>;
+  beforeHeadPath?: Effect.Effect<void, GitCommandError>;
   failLocalStatus?: boolean;
   onLocalStatusFailure?: Effect.Effect<void>;
 }) {
   return VcsStatusBroadcaster.layer.pipe(
     Layer.provideMerge(
       state.fileSystem
-        ? Layer.merge(Layer.succeed(FileSystem.FileSystem, state.fileSystem), Path.layer)
+        ? Layer.merge(
+            Layer.succeed(FileSystem.FileSystem, state.fileSystem),
+            state.path ? Layer.succeed(Path.Path, state.path) : Path.layer,
+          )
         : NodeServices.layer,
     ),
     Layer.provide(layerBackgroundPolicy(() => state.backgroundWorkEnabled !== false)),
@@ -140,7 +146,10 @@ function layerTestFor(state: {
               Effect.as(includeBranchChanges ? state.currentLocalStatus : withoutBranchChanges),
             );
           }),
-        repositoryRoot: () => Effect.sync(() => (state.currentLocalStatus.isRepo ? "/repo" : null)),
+        repositoryRoot: () =>
+          Effect.sync(() =>
+            state.currentLocalStatus.isRepo ? (state.repositoryRoot ?? "/repo") : null,
+          ),
         currentBranch: () =>
           state.branchRead
             ? state.branchRead()
@@ -1346,11 +1355,24 @@ describe("VcsStatusBroadcaster", () => {
     }).pipe(Effect.provide(NodeServices.layer)),
   );
 
-  it.effect("a checkout read that fails while index.lock is held retries until it succeeds", () =>
+  it.effect.each([
+    "after check",
+    "before check",
+    "relocked on last immediate retry",
+    "unlocked during last immediate retry",
+    "unlocked during final backoff's last immediate retry",
+    "relocked after every unlock",
+  ])("reconciles index.lock removal: %s", (unlock) =>
     Effect.gen(function* () {
       const events = yield* Queue.unbounded<FileSystem.WatchEvent>();
       const headPath = "/repo/.git/HEAD";
       const failed = yield* Deferred.make<void>();
+      const retryStarted = yield* Deferred.make<void>();
+      const finishRetry = yield* Deferred.make<void>();
+      const blockedFailures = yield* Queue.unbounded<Deferred.Deferred<void>>();
+      const finalBackoff = unlock === "unlocked during final backoff's last immediate retry";
+      let indexLocked = true;
+      let lockChecks = 0;
       const state: Parameters<typeof layerTestFor>[0] = {
         currentLocalStatus: { ...baseLocalStatus, isDefaultRef: true, refName: "main" },
         currentRemoteStatus: null,
@@ -1361,12 +1383,40 @@ describe("VcsStatusBroadcaster", () => {
         headPath,
         fileSystem: FileSystem.makeNoop({
           realPath: (target) => Effect.succeed(target),
-          exists: () => Effect.succeed(true),
-          watch: (_target, options) =>
-            Stream.fromQueue(events).pipe(Stream.onStart(Effect.sync(() => options?.onReady?.()))),
+          exists: (target) =>
+            Effect.sync(() => {
+              if (target !== "/repo/.git/index.lock") return true;
+              lockChecks += 1;
+              if (unlock === "before check") {
+                state.failLocalStatus = false;
+                return false;
+              }
+              if (unlock === "unlocked during last immediate retry") return false;
+              if (finalBackoff) return indexLocked;
+              return unlock !== "relocked on last immediate retry" || lockChecks !== 4;
+            }),
+          watch: (target, options) =>
+            (target === "/repo/.git" ? Stream.fromQueue(events) : Stream.never).pipe(
+              Stream.onStart(Effect.sync(() => options?.onReady?.())),
+            ),
         }),
         failLocalStatus: false,
-        onLocalStatusFailure: Deferred.succeed(failed, undefined).pipe(Effect.asVoid),
+        onLocalStatusFailure: Effect.gen(function* () {
+          if (unlock === "unlocked during last immediate retry" && state.localStatusCalls === 3) {
+            yield* Deferred.succeed(retryStarted, undefined);
+            return yield* Deferred.await(finishRetry);
+          }
+          yield* Deferred.succeed(failed, undefined);
+          if (
+            (unlock === "relocked after every unlock" && state.localStatusCalls <= 4) ||
+            (finalBackoff && state.localStatusCalls >= 5)
+          ) {
+            const finishFailure = yield* Deferred.make<void>();
+            yield* Queue.offer(events, { _tag: "Remove", path: "index.lock" });
+            yield* Queue.offer(blockedFailures, finishFailure);
+            yield* Deferred.await(finishFailure);
+          }
+        }),
       };
 
       yield* Effect.gen(function* () {
@@ -1390,20 +1440,281 @@ describe("VcsStatusBroadcaster", () => {
         state.currentLocalStatus = { ...baseLocalStatus, isDefaultRef: false, refName: "repro" };
         yield* Queue.offer(events, { _tag: "Update", path: "HEAD" });
         yield* Deferred.await(failed);
+        if (unlock === "before check") {
+          yield* Deferred.await(checkedOut);
+          assert.strictEqual(state.localStatusCalls, 3);
+          return;
+        }
+
+        if (unlock === "unlocked during last immediate retry") {
+          yield* Deferred.await(retryStarted);
+          yield* Queue.offer(events, { _tag: "Remove", path: "index.lock" });
+          yield* TestClock.adjust(Duration.zero);
+          state.failLocalStatus = false;
+          yield* Deferred.succeed(finishRetry, undefined);
+          yield* Deferred.await(checkedOut);
+          assert.strictEqual(state.localStatusCalls, 4);
+          return;
+        }
+
+        if (finalBackoff) {
+          // The first three attempts see a held lock; only the last backoff sees unlock events.
+          yield* TestClock.adjust(Duration.seconds(7));
+          for (let call = 5; call <= 7; call++) {
+            const finishFailure = yield* Queue.take(blockedFailures);
+            assert.strictEqual(state.localStatusCalls, call);
+            yield* TestClock.adjust(Duration.zero);
+            if (call === 7) {
+              indexLocked = false;
+              state.failLocalStatus = false;
+            }
+            yield* Deferred.succeed(finishFailure, undefined);
+          }
+          yield* TestClock.adjust(Duration.zero);
+          assert.strictEqual(state.localStatusCalls, 7, "the follow-up should be delayed");
+          yield* TestClock.adjust(Duration.seconds(1));
+          assert.isTrue(
+            yield* Deferred.isDone(checkedOut),
+            "the last unlock should refresh status",
+          );
+          assert.strictEqual(state.localStatusCalls, 8);
+          yield* TestClock.adjust(Duration.minutes(1));
+          assert.strictEqual(state.localStatusCalls, 8, "the last unlock should be handled once");
+          return;
+        }
+
+        if (unlock === "relocked after every unlock") {
+          for (let attempt = 0; attempt < 3; attempt++) {
+            const finishFailure = yield* Queue.take(blockedFailures);
+            yield* TestClock.adjust(Duration.zero);
+            yield* Deferred.succeed(finishFailure, undefined);
+          }
+          yield* TestClock.adjust(Duration.zero);
+          assert.strictEqual(state.localStatusCalls, 4);
+        }
+
+        yield* TestClock.adjust(Duration.seconds(30));
+        const exhaustedCalls = state.localStatusCalls;
+        yield* TestClock.adjust(Duration.minutes(1));
+        assert.strictEqual(state.localStatusCalls, exhaustedCalls);
+        if (unlock === "relocked on last immediate retry") assert.strictEqual(lockChecks, 5);
 
         // Removing index.lock moves no HEAD, and no remote poll runs for this subscriber.
         state.failLocalStatus = false;
-        // A subscriber joining before the retry must not get the cached pre-checkout branch.
-        const joined = yield* broadcaster
-          .streamStatus({ cwd: "/repo", includeRemote: false })
-          .pipe(Stream.take(1), Stream.runCollect);
-        assert.strictEqual(joined[0]?._tag === "snapshot" && joined[0].local.refName, "repro");
         const failedCalls = state.localStatusCalls;
-        yield* TestClock.adjust(Duration.seconds(30));
+        yield* Queue.offer(events, { _tag: "Remove", path: "index.lock" });
         yield* Deferred.await(checkedOut);
         assert.strictEqual(state.localStatusCalls, failedCalls + 1);
       }).pipe(Effect.provide(layerTestFor(state)), Effect.scoped);
     }),
+  );
+
+  it.effect.each([
+    { intermediate: false, unsubscribed: false, pendingGitFailureOnProbe: 0 },
+    { intermediate: false, unsubscribed: true, pendingGitFailureOnProbe: 0 },
+    { intermediate: true, unsubscribed: false, pendingGitFailureOnProbe: 0 },
+    { intermediate: true, unsubscribed: false, pendingGitFailureOnProbe: 1 },
+    { intermediate: true, unsubscribed: false, pendingGitFailureOnProbe: 4 },
+  ])(
+    "detects nested .git without reviving stale reads after unsubscribe: %j",
+    ({ intermediate, unsubscribed, pendingGitFailureOnProbe }) =>
+      Effect.gen(function* () {
+        const partial = pendingGitFailureOnProbe !== 0;
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const scratch = yield* fs.makeTempDirectoryScoped({ prefix: "vcs-head-generation-" });
+        const root = yield* fs.realPath(scratch);
+        const nested = path.join(root, "nested");
+        const cwd = intermediate ? path.join(nested, "subdir") : nested;
+        const gitDir = path.join(root, ".git");
+        const nestedGitDir = path.join(nested, ".git");
+        yield* fs.makeDirectory(gitDir);
+        yield* fs.makeDirectory(cwd, { recursive: true });
+        if (partial) yield* fs.makeDirectory(nestedGitDir);
+        const events = yield* Queue.unbounded<FileSystem.WatchEvent>();
+        const watchingNestedHead = yield* Deferred.make<void>();
+        const state: Parameters<typeof layerTestFor>[0] = {
+          currentLocalStatus: { ...baseLocalStatus, refName: "initial" },
+          currentRemoteStatus: null,
+          localStatusCalls: 0,
+          remoteStatusCalls: 0,
+          localInvalidationCalls: 0,
+          remoteInvalidationCalls: 0,
+          headPath: path.join(gitDir, "HEAD"),
+          repositoryRoot: root,
+          path,
+          fileSystem: {
+            ...fs,
+            watch: (target, options) =>
+              (target === (partial ? nestedGitDir : nested)
+                ? Stream.fromQueue(events)
+                : Stream.never
+              ).pipe(
+                Stream.onStart(
+                  Effect.sync(() => {
+                    options?.onReady?.();
+                    if (target === nestedGitDir && state.repositoryRoot === nested) {
+                      Deferred.doneUnsafe(watchingNestedHead, Exit.void);
+                    }
+                  }),
+                ),
+              ),
+          },
+        };
+        yield* Effect.gen(function* () {
+          const broadcaster = yield* VcsStatusBroadcaster.VcsStatusBroadcaster;
+          const subscribed = yield* Deferred.make<void>();
+          const started = yield* Deferred.make<void>();
+          const releaseStale = yield* Deferred.make<void>();
+          const refreshing = yield* Deferred.make<void>();
+          const releaseFresh = yield* Deferred.make<void>();
+          const updated = yield* Deferred.make<void>();
+          const subscription = yield* Stream.runForEach(
+            broadcaster.streamStatus({ cwd, includeRemote: false }),
+            (event) =>
+              event._tag === "snapshot"
+                ? Deferred.succeed(subscribed, undefined)
+                : event._tag === "localUpdated" && event.local.refName === "fresh"
+                  ? Deferred.succeed(updated, undefined)
+                  : Effect.void,
+          ).pipe(Effect.forkScoped);
+          yield* Deferred.await(subscribed);
+          if (partial) {
+            // Queue a burst behind the registration probe while .git still resolves to the parent.
+            const probesBeforeBurst = state.headPathCalls ?? 0;
+            yield* Queue.offerAll(
+              events,
+              Array.from({ length: 20 }, (): FileSystem.WatchEvent => ({
+                _tag: "Update",
+                path: "HEAD",
+              })),
+            );
+            yield* TestClock.adjust(Duration.seconds(6));
+            const burstProbes = (state.headPathCalls ?? 0) - probesBeforeBurst;
+            assert.isAbove(burstProbes, 0);
+            assert.isAtMost(
+              burstProbes,
+              10,
+              "only the in-flight probe and latest event should retry",
+            );
+          }
+          state.branchRead = () =>
+            Deferred.succeed(started, undefined).pipe(
+              Effect.andThen(Deferred.await(releaseStale)),
+              Effect.as("stale"),
+            );
+          const oldRead = yield* broadcaster.refreshBranchStatus({ cwd }).pipe(Effect.forkScoped);
+          yield* Deferred.await(started);
+          state.branchRead = () =>
+            Deferred.succeed(refreshing, undefined).pipe(
+              Effect.andThen(Deferred.await(releaseFresh)),
+              Effect.as("fresh"),
+            );
+          const nestedHead = path.join(nestedGitDir, "HEAD");
+          if (!partial) yield* fs.makeDirectory(nestedGitDir);
+          yield* fs.writeFileString(nestedHead, "ref: refs/heads/fresh\n");
+          state.currentLocalStatus = { ...baseLocalStatus, refName: "fresh" };
+          const probeFailed = yield* Deferred.make<void>();
+          let probes = 0;
+          if (partial) {
+            const cachedFailure = new GitCommandError({
+              operation: "headPath",
+              command: "git rev-parse",
+              cwd,
+              detail: "Git could not start",
+            });
+            let firstFailureAt: number | undefined;
+            state.beforeHeadPath = Effect.gen(function* () {
+              if (++probes < pendingGitFailureOnProbe) return;
+              const now = yield* Clock.currentTimeMillis;
+              firstFailureAt ??= now;
+              if (now - firstFailureAt < 3_000) {
+                yield* Deferred.succeed(probeFailed, undefined);
+                return yield* cachedFailure;
+              }
+              state.repositoryRoot = nested;
+              state.headPath = nestedHead;
+            });
+          } else {
+            state.repositoryRoot = nested;
+            state.headPath = nestedHead;
+          }
+          yield* Queue.offer(events, { _tag: "Create", path: partial ? "HEAD" : ".git" });
+          if (partial) {
+            yield* TestClock.adjust(Duration.millis(100 * (pendingGitFailureOnProbe - 1)));
+            assert.isTrue(yield* Deferred.isDone(probeFailed));
+            const successfulProbes = state.headPathCalls ?? 0;
+            yield* TestClock.adjust("3 seconds");
+            assert.strictEqual(state.headPathCalls, successfulProbes);
+            yield* TestClock.adjust("1 second");
+            assert.isAbove(state.headPathCalls ?? 0, successfulProbes);
+          }
+          yield* Deferred.await(refreshing);
+          if (partial) assert.strictEqual(probes, pendingGitFailureOnProbe + 1);
+          if (unsubscribed) yield* Fiber.interrupt(subscription);
+          yield* Deferred.succeed(releaseStale, undefined);
+          assert.strictEqual((yield* Fiber.join(oldRead)).refName, "initial");
+          if (!unsubscribed) {
+            yield* Deferred.succeed(releaseFresh, undefined);
+            yield* Deferred.await(updated);
+            if (partial) yield* Deferred.await(watchingNestedHead);
+          }
+        }).pipe(Effect.provide(layerTestFor(state)), Effect.scoped);
+      }).pipe(Effect.provide(NodeServices.layer)),
+  );
+
+  it.effect.each(["pending .git", "intermediate directory"])(
+    "keeps the parent HEAD watch when registration throws: %s",
+    (disappearing) =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const root = yield* fs.realPath(yield* fs.makeTempDirectoryScoped());
+        const nested = path.join(root, "nested");
+        const cwd = path.join(nested, "subdir");
+        const gitDir = path.join(root, ".git");
+        const missingWatch = disappearing === "pending .git" ? path.join(nested, ".git") : nested;
+        yield* fs.makeDirectory(cwd, { recursive: true });
+        if (disappearing === "pending .git") yield* fs.makeDirectory(missingWatch);
+        const headEvents = yield* Queue.unbounded<FileSystem.WatchEvent>();
+        let failedRegistrations = 0;
+        const state: Parameters<typeof layerTestFor>[0] = {
+          currentLocalStatus: { ...baseLocalStatus, refName: "main" },
+          currentRemoteStatus: null,
+          localStatusCalls: 0,
+          remoteStatusCalls: 0,
+          localInvalidationCalls: 0,
+          remoteInvalidationCalls: 0,
+          headPath: path.join(gitDir, "HEAD"),
+          repositoryRoot: root,
+          path,
+          fileSystem: {
+            ...fs,
+            watch: (target, options) =>
+              (target === gitDir ? Stream.fromQueue(headEvents) : Stream.never).pipe(
+                Stream.onStart(
+                  Effect.sync(() => {
+                    if (target === missingWatch) {
+                      failedRegistrations++;
+                      throw new Error("ENOENT during fs.watch registration");
+                    }
+                    options?.onReady?.();
+                  }),
+                ),
+              ),
+          },
+        };
+
+        yield* Effect.gen(function* () {
+          const broadcaster = yield* VcsStatusBroadcaster.VcsStatusBroadcaster;
+          const branches = yield* Stream.toPull(broadcaster.streamBranchStatus({ cwd }));
+          assert.deepEqual(yield* branches, [{ refName: "main", isRepo: true }]);
+          assert.strictEqual(failedRegistrations, 1);
+          state.currentLocalStatus = { ...baseLocalStatus, refName: "next" };
+          yield* Queue.offer(headEvents, { _tag: "Update", path: "HEAD" });
+          assert.deepEqual(yield* branches, [{ refName: "next", isRepo: true }]);
+        }).pipe(Effect.provide(layerTestFor(state)), Effect.scoped);
+      }).pipe(Effect.provide(NodeServices.layer)),
   );
 
   it.effect("subscribers share one HEAD watch and branch check until the last leaves", () =>
@@ -1478,11 +1789,11 @@ describe("VcsStatusBroadcaster", () => {
         fileSystem: FileSystem.makeNoop({
           realPath: (target) => Effect.succeed(target),
           exists: (target) => Effect.succeed(target !== gitDir || gitDirExists),
-          watch: (_target, options) =>
-            Stream.fromQueue(events).pipe(
-              Stream.onStart(Effect.sync(() => options?.onReady?.())),
-              Stream.ensuring(Deferred.succeed(closed, undefined)),
-            ),
+          watch: (target, options) =>
+            (target === gitDir
+              ? Stream.fromQueue(events).pipe(Stream.ensuring(Deferred.succeed(closed, undefined)))
+              : Stream.never
+            ).pipe(Stream.onStart(Effect.sync(() => options?.onReady?.()))),
         }),
       };
 

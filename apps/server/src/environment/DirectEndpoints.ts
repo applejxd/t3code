@@ -26,6 +26,7 @@ import {
 
 import * as ServerConfig from "../config.ts";
 import * as ServerEnvironment from "./ServerEnvironment.ts";
+import * as TailscaleDiagnostics from "./TailscaleDiagnostics.ts";
 import {
   isLoopbackHost,
   isPrivateNetworkAddress,
@@ -172,6 +173,10 @@ const probeCloudMetadata = Effect.callback<boolean>((resume) => {
 
 /** @public */
 export const make = Effect.gen(function* () {
+  const diagnostics = yield* Effect.serviceOption(TailscaleDiagnostics.TailscaleDiagnostics);
+  const status = Option.isSome(diagnostics)
+    ? diagnostics.value.status
+    : readTailscaleStatus.pipe(Effect.orElseSucceed(() => null));
   const config = yield* ServerConfig.ServerConfig;
   const spawner = yield* ChildProcessSpawner.ChildProcessSpawner;
   const httpClient = yield* HttpClient.HttpClient;
@@ -224,8 +229,8 @@ export const make = Effect.gen(function* () {
   const resolve = Effect.gen(function* () {
     // Serve setup can fail without stopping startup; advertise only after it answers as this server.
     if (config.tailscaleServeEnabled) {
-      const servedUrl = yield* readTailscaleStatus.pipe(
-        Effect.map((status) => status.magicDnsName),
+      const servedUrl = yield* status.pipe(
+        Effect.map((result) => (result?.running === false ? null : (result?.magicDnsName ?? null))),
         Effect.flatMap((magicDnsName) => {
           if (magicDnsName === null) return Effect.succeed(null);
           const httpBaseUrl = buildTailscaleHttpsBaseUrl({

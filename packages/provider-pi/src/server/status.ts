@@ -162,6 +162,7 @@ const makePiDiscoveryConnection = Effect.fnUntraced(function* (
     shortLived: true,
   });
   const connection = yield* makePiRpcConnection({
+    probe: textGenerationLaunch ? "short-bg" : "short-fg",
     command: piSettings.binaryPath || "pi",
     args: launch.args,
     cwd,

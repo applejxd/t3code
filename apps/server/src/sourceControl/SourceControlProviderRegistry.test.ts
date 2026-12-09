@@ -129,6 +129,7 @@ function makeRegistry(input: {
           resolve: () =>
             Effect.succeed({
               kind: "git",
+              layoutToken: "",
               repository: {
                 kind: "git",
                 rootPath: "/repo",

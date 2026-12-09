@@ -2,14 +2,21 @@ import * as Cache from "effect/Cache";
 import * as Context from "effect/Context";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
-import * as Exit from "effect/Exit";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
+import * as Option from "effect/Option";
 import * as Path from "effect/Path";
+import * as Schema from "effect/Schema";
+
+const encodeLayoutToken = Schema.encodeSync(Schema.fromJsonString(Schema.Unknown));
 
 import type { VcsDriverKind, VcsError, VcsRepositoryIdentity } from "@t3tools/contracts";
 import { VcsUnsupportedOperationError } from "@t3tools/contracts";
 import * as GitVcsDriver from "./GitVcsDriver.ts";
+import {
+  foldersBelowRoot,
+  hasGitRepositoryCandidate,
+} from "@t3tools/shared/gitRepositoryCandidate";
 import * as VcsProjectConfig from "./VcsProjectConfig.ts";
 import * as VcsDriver from "./VcsDriver.ts";
 
@@ -25,6 +32,7 @@ export interface VcsDriverResolveInput {
 export interface VcsDriverHandle {
   readonly kind: VcsDriverKind;
   readonly repository: VcsRepositoryIdentity;
+  readonly layoutToken: string;
   readonly driver: VcsDriver.VcsDriver["Service"];
 }
 
@@ -33,6 +41,9 @@ export class VcsDriverRegistry extends Context.Service<
   {
     readonly get: (kind: VcsDriverKind) => Effect.Effect<VcsDriver.VcsDriver["Service"], VcsError>;
     readonly detect: (
+      input: VcsDriverResolveInput,
+    ) => Effect.Effect<VcsDriverHandle | null, VcsError>;
+    readonly detectVerified: (
       input: VcsDriverResolveInput,
     ) => Effect.Effect<VcsDriverHandle | null, VcsError>;
     readonly resolve: (input: VcsDriverResolveInput) => Effect.Effect<VcsDriverHandle, VcsError>;
@@ -81,107 +92,153 @@ export const make = Effect.gen(function* () {
     return Effect.succeed(driver);
   };
 
-  const detectWithDriver = Effect.fn("VcsDriverRegistry.detectWithDriver")(function* (
-    kind: VcsDriverKind,
-    driver: VcsDriver.VcsDriver["Service"],
+  const statToken = Effect.fnUntraced(function* (target: string) {
+    const info = yield* fileSystem.lstat(target).pipe(Effect.option);
+    if (Option.isNone(info)) return null;
+    const { type, dev, ino, mode, uid, mtime, birthtime, size } = info.value;
+    // Directory contents (HEAD/index updates) are not changes to checkout identity.
+    return `${type}:${dev}:${Option.getOrNull(ino)}:${mode}:${Option.getOrNull(uid)}:${Option.getOrNull(
+      birthtime,
+    )?.getTime()}:${type === "Directory" ? "" : `${Option.getOrNull(mtime)?.getTime()}:${size}`}`;
+  });
+
+  const readDiskToken = Effect.fnUntraced(function* (
     cwd: string,
+    repository: VcsRepositoryIdentity,
   ) {
-    // Status, review and source control show a repository Git cannot read as none at all.
-    // Checkpoints need the failure, so CheckpointStore asks the driver directly.
-    const repository = yield* driver.detectRepository(cwd).pipe(
+    const physicalCwd = yield* fileSystem.realPath(cwd).pipe(Effect.option);
+    if (Option.isNone(physicalCwd)) return null;
+    const dotGit = path.join(repository.rootPath, ".git");
+    const common =
+      repository.metadataPath === null
+        ? dotGit
+        : path.resolve(physicalCwd.value, repository.metadataPath);
+    const entries = yield* Effect.forEach(
+      foldersBelowRoot(path, physicalCwd.value, repository.rootPath),
+      (folder) => statToken(path.join(folder, ".git")),
+    );
+    const info = yield* fileSystem.stat(dotGit).pipe(Effect.option);
+    const link =
+      Option.isSome(info) && info.value.type === "File" && info.value.size <= 16_384n
+        ? yield* fileSystem.readFileString(dotGit).pipe(Effect.option)
+        : Option.none();
+    const target = Option.getOrUndefined(link)?.match(/^gitdir: (.+)\r?\n?$/u)?.[1];
+    const gitDir = target === undefined ? dotGit : path.resolve(repository.rootPath, target);
+    const commonFile = path.join(gitDir, "commondir");
+    return encodeLayoutToken([
+      physicalCwd.value,
+      entries,
+      Option.getOrNull(link),
+      yield* statToken(gitDir),
+      yield* statToken(commonFile),
+      yield* statToken(common),
+      yield* statToken(path.join(common, "config")),
+      yield* statToken(path.join(gitDir, "config.worktree")),
+    ]);
+  });
+
+  type Detection =
+    | { readonly kind: "present"; readonly handle: VcsDriverHandle }
+    | { readonly kind: "absent" | "unrecognized" }
+    | { readonly kind: "unavailable" | "rejected"; readonly error: VcsError };
+
+  const verifiedDetections = yield* Cache.makeWith<string, Detection>(
+    Effect.fnUntraced(function* (key) {
+      const { cwd, kind } = parseDetectionCacheKey(key);
+      if (kind === "git" && !(yield* hasGitRepositoryCandidate(fileSystem, path, cwd))) {
+        return { kind: "absent" };
+      }
+      return yield* get(kind).pipe(
+        Effect.flatMap((driver) =>
+          driver.detectRepository(cwd).pipe(
+            Effect.flatMap((repository) =>
+              repository === null
+                ? Effect.succeed<Detection>({ kind: "unrecognized" })
+                : readDiskToken(cwd, repository).pipe(
+                    Effect.map((layoutToken): Detection => ({
+                      kind: "present",
+                      handle: { kind, driver, repository, layoutToken: layoutToken ?? "" },
+                    })),
+                  ),
+            ),
+          ),
+        ),
+        Effect.catch((error): Effect.Effect<Detection> =>
+          Effect.succeed({
+            kind:
+              error._tag === "VcsRepositoryDetectionError" ||
+              (error._tag === "VcsProcessExitError" &&
+                error.operation === GitVcsDriver.WORK_TREE_PROBE_OPERATION)
+                ? "rejected"
+                : "unavailable",
+            error,
+          }),
+        ),
+      );
+    }),
+    { capacity: DETECTION_CACHE_CAPACITY, timeToLive: () => Duration.zero },
+  );
+  // Display can reuse a layout, but protected Git config can change without touching it.
+  const detectionCache = yield* Cache.makeWith(
+    (key: string) => Cache.get(verifiedDetections, key),
+    {
+      capacity: DETECTION_CACHE_CAPACITY,
+      timeToLive: (exit) =>
+        exit._tag === "Failure"
+          ? Duration.zero
+          : exit.value.kind === "present"
+            ? DETECTION_CACHE_TTL
+            : exit.value.kind === "unavailable"
+              ? Duration.seconds(3)
+              : Duration.millis(500),
+    },
+  );
+
+  const resolveDetectionKey = Effect.fnUntraced(function* (input: VcsDriverResolveInput) {
+    const kind = normalizeDetectionKind(yield* projectConfig.resolveKind(input));
+    return detectionCacheKey(path.resolve(input.cwd), kind);
+  });
+  const detectedHandle = (detection: Detection) => {
+    if (detection.kind === "unavailable" || detection.kind === "rejected")
+      return Effect.fail(detection.error);
+    return Effect.succeed(detection.kind === "present" ? detection.handle : null);
+  };
+  const detectVerified: VcsDriverRegistry["Service"]["detectVerified"] = Effect.fn(
+    "VcsDriverRegistry.detectVerified",
+  )(function* (input) {
+    const key = yield* resolveDetectionKey(input);
+    return yield* detectedHandle(yield* Cache.get(verifiedDetections, key));
+  });
+  const detect = Effect.fn("VcsDriverRegistry.detect")(function* (input: VcsDriverResolveInput) {
+    const key = yield* resolveDetectionKey(input);
+    let cached = yield* Cache.get(detectionCache, key);
+    const changed =
+      cached.kind === "present"
+        ? (yield* readDiskToken(input.cwd, cached.handle.repository)) !== cached.handle.layoutToken
+        : cached.kind === "absent" &&
+          (yield* hasGitRepositoryCandidate(fileSystem, path, input.cwd));
+    if (changed) {
+      yield* Cache.invalidateWhen(detectionCache, key, (entry) => entry === cached);
+      cached = yield* Cache.get(detectionCache, key);
+    }
+    return yield* detectedHandle(cached);
+  });
+
+  // A work tree Git rejects reads as none for display, but a timeout is not absence.
+  const detectOrNone: VcsDriverRegistry["Service"]["detect"] = (input) =>
+    detect(input).pipe(
       Effect.catchTags({
+        VcsRepositoryDetectionError: () => Effect.succeed(null),
         VcsProcessExitError: (error) =>
           error.operation === GitVcsDriver.WORK_TREE_PROBE_OPERATION
             ? Effect.succeed(null)
             : Effect.fail(error),
       }),
     );
-    if (!repository) {
-      return null;
-    }
-    return {
-      kind,
-      repository,
-      driver,
-    } satisfies VcsDriverHandle;
-  });
-
-  // Symlinks can put cwd outside root; then inspect cwd alone.
-  const foldersBelowRoot = (cwd: string, rootPath: string) => {
-    const relative = path.relative(path.resolve(rootPath), path.resolve(cwd));
-    if (relative === ".." || relative.startsWith(`..${path.sep}`) || path.isAbsolute(relative)) {
-      return [cwd];
-    }
-    return Array.from({ length: relative.split(path.sep).length }, (_, levelsUp) =>
-      path.resolve(cwd, ...Array<string>(levelsUp).fill("..")),
-    );
-  };
-
-  const readDiskState = (cwd: string, repository: VcsRepositoryIdentity) =>
-    Effect.all({
-      gitEntries: Effect.forEach(foldersBelowRoot(cwd, repository.rootPath), (folder) =>
-        fileSystem.exists(path.join(folder, ".git")),
-      ),
-      repositoryOnDisk: Effect.forEach(
-        repository.metadataPath === null
-          ? [cwd]
-          : [cwd, path.resolve(cwd, repository.metadataPath)],
-        (target) => fileSystem.exists(target),
-      ).pipe(Effect.map((results) => results.every(Boolean))),
-    }).pipe(Effect.orElseSucceed(() => null));
-
-  const detectionCache = yield* Cache.makeWith<
-    string,
-    { readonly handle: VcsDriverHandle; readonly gitEntries: ReadonlyArray<boolean> } | null,
-    VcsError
-  >(
-    (key) =>
-      Effect.gen(function* () {
-        const { cwd, kind } = parseDetectionCacheKey(key);
-        const driver = yield* get(kind);
-        const handle = yield* detectWithDriver(kind, driver, cwd);
-        if (handle === null) return null;
-        const disk = yield* readDiskState(cwd, handle.repository);
-        return { handle, gitEntries: disk?.gitEntries ?? [] };
-      }),
-    {
-      capacity: DETECTION_CACHE_CAPACITY,
-      timeToLive: Exit.match({
-        onSuccess: (detected) => (detected === null ? Duration.zero : DETECTION_CACHE_TTL),
-        onFailure: () => Duration.zero,
-      }),
-    },
-  );
-
-  const detect: VcsDriverRegistry["Service"]["detect"] = Effect.fn("VcsDriverRegistry.detect")(
-    function* (input) {
-      const requestedKind = yield* projectConfig.resolveKind(input);
-      // Share cached Git probes across explicit checkpoint checks ("git") and project auto-detection.
-      const key = detectionCacheKey(input.cwd, normalizeDetectionKind(requestedKind));
-      const cached = yield* Cache.get(detectionCache, key);
-      if (cached === null) return null;
-      const disk = yield* readDiskState(input.cwd, cached.handle.repository);
-      if (
-        disk?.repositoryOnDisk &&
-        disk.gitEntries.length === cached.gitEntries.length &&
-        disk.gitEntries.every((exists, index) => exists === cached.gitEntries[index])
-      ) {
-        return cached.handle;
-      }
-      yield* Cache.invalidate(detectionCache, key);
-      return (yield* Cache.get(detectionCache, key))?.handle ?? null;
-    },
-  );
-
-  // Like an unreadable one, a work tree Git redirects elsewhere reads as none; resolve says why.
-  const detectOrNone: VcsDriverRegistry["Service"]["detect"] = (input) =>
-    detect(input).pipe(
-      Effect.catchTags({ VcsRepositoryDetectionError: () => Effect.succeed(null) }),
-    );
 
   const resolve: VcsDriverRegistry["Service"]["resolve"] = Effect.fn("VcsDriverRegistry.resolve")(
     function* (input) {
-      const detected = yield* detect(input);
+      const detected = yield* detectVerified(input);
       if (detected) {
         return detected;
       }
@@ -201,6 +258,7 @@ export const make = Effect.gen(function* () {
   return VcsDriverRegistry.of({
     get,
     detect: detectOrNone,
+    detectVerified,
     resolve,
   });
 });

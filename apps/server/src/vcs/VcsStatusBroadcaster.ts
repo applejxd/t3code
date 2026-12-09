@@ -14,6 +14,7 @@ import * as Option from "effect/Option";
 import * as Path from "effect/Path";
 import * as PubSub from "effect/PubSub";
 import * as Ref from "effect/Ref";
+import * as Result from "effect/Result";
 import * as Schedule from "effect/Schedule";
 import * as Scope from "effect/Scope";
 import * as Stream from "effect/Stream";
@@ -31,6 +32,7 @@ import type {
 } from "@t3tools/contracts";
 import { DEFAULT_AUTOMATIC_GIT_FETCH_INTERVAL } from "@t3tools/contracts";
 import { mergeGitStatusParts } from "@t3tools/shared/git";
+import { foldersBelowRoot } from "@t3tools/shared/gitRepositoryCandidate";
 import * as KeyedLock from "@t3tools/shared/KeyedLock";
 import { resolveProjectSettings } from "@t3tools/shared/projectSettings";
 
@@ -46,14 +48,12 @@ const VCS_STATUS_REFRESH_FAILURE_MAX_DELAY = Duration.minutes(15);
 const VCS_STATUS_CACHE_CAPACITY = 256;
 const MAX_FAILURE_DIAGNOSTIC_VALUES = 8;
 // A held index.lock fails the read, and its removal moves no HEAD to trigger another.
-const CHECKOUT_REFRESH_RETRY = Schedule.exponential(Duration.seconds(1)).pipe(
-  Schedule.modifyDelay(({ duration }) =>
-    Effect.succeed(Duration.min(duration, Duration.seconds(30))),
-  ),
-);
+const CHECKOUT_REFRESH_RETRY = Schedule.exponential(Duration.seconds(1));
+const CHECKOUT_REFRESH_RETRIES = 3;
 const MAX_FAILURE_DIAGNOSTIC_VALUE_LENGTH = 128;
 const GIT_INIT_PROBE_INTERVAL = Duration.millis(100);
 const GIT_INIT_PROBE_RETRY = 50;
+const PENDING_GIT_PROBE_ATTEMPTS = 4;
 
 function boundedDiagnosticValue(value: string): string {
   return value.slice(0, MAX_FAILURE_DIAGNOSTIC_VALUE_LENGTH);
@@ -403,11 +403,16 @@ export const make = Effect.gen(function* () {
   let branchRevision = 0;
   // A slow detailed read must not replace a newer HEAD-only observation.
   let branchObservation = 0;
+  let nextLayoutGeneration = 0;
+  const layoutGenerations = new Map<string, number>();
+  const currentLayoutGeneration = (cwd: string) => layoutGenerations.get(cwd) ?? 0;
   const publishBranch = Effect.fn("VcsStatusBroadcaster.publishBranch")(function* (
     cwd: string,
     { refName, isRepo }: { readonly refName: string | null; readonly isRepo: boolean },
     observation: number,
+    layoutGeneration: number,
   ) {
+    if (currentLayoutGeneration(cwd) !== layoutGeneration) return;
     const previous = branches.get(cwd);
     if (previous && previous.observation > observation) return;
     if (previous?.refName === refName && previous.isRepo === isRepo) {
@@ -425,10 +430,24 @@ export const make = Effect.gen(function* () {
   // turn-end refresh and overwrite the fresh PR with its stale `pr: null`.
   const remoteWriteLocks = yield* KeyedLock.make<string>();
   const activeRemoteReads = new Map<string, number>();
+  const RemoteReadGeneration = Context.Reference<
+    { readonly cwd: string; readonly generation: number } | undefined
+  >("t3/vcs/VcsStatusBroadcaster/RemoteReadGeneration", { defaultValue: () => undefined });
   const withRemoteWriteLock = <A, E, R>(cwd: string, effect: Effect.Effect<A, E, R>) =>
     Effect.acquireUseRelease(
       Effect.sync(() => activeRemoteReads.set(cwd, (activeRemoteReads.get(cwd) ?? 0) + 1)),
-      () => remoteWriteLocks.withLock(cwd, effect),
+      () =>
+        remoteWriteLocks.withLock(
+          cwd,
+          Effect.suspend(() =>
+            effect.pipe(
+              Effect.provideService(RemoteReadGeneration, {
+                cwd,
+                generation: currentLayoutGeneration(cwd),
+              }),
+            ),
+          ),
+        ),
       () =>
         Effect.sync(() => {
           const remaining = (activeRemoteReads.get(cwd) ?? 1) - 1;
@@ -529,9 +548,13 @@ export const make = Effect.gen(function* () {
       cwd: string,
       read: { readonly local: VcsStatusLocalResult; readonly includesBranchChanges: boolean },
       observation: number,
-      options?: { publish?: boolean },
+      options: { publish?: boolean } | undefined,
+      layoutGeneration: number,
     ) {
       const { local, includesBranchChanges } = read;
+      if (currentLayoutGeneration(cwd) !== layoutGeneration) {
+        return (yield* getCachedStatus(cwd))?.local?.value ?? local;
+      }
       const nextLocal = {
         fingerprint: fingerprintStatusPart(local),
         value: local,
@@ -545,7 +568,7 @@ export const make = Effect.gen(function* () {
           retainCachedStatus(cache, cwd, { local: nextLocal, remote }),
         ] as const;
       });
-      yield* publishBranch(cwd, local, observation);
+      yield* publishBranch(cwd, local, observation, layoutGeneration);
       if (options?.publish && remoteCleared) {
         yield* publishChange(cwd, { _tag: "remoteUpdated", remote: null });
       }
@@ -558,6 +581,10 @@ export const make = Effect.gen(function* () {
 
   const updateCachedRemoteStatus = Effect.fn("VcsStatusBroadcaster.updateCachedRemoteStatus")(
     function* (cwd: string, remote: CachedRemoteStatus | null, options?: { publish?: boolean }) {
+      const observed = yield* RemoteReadGeneration;
+      if (observed?.cwd === cwd && currentLayoutGeneration(cwd) !== observed.generation) {
+        return (yield* getCachedStatus(cwd))?.remote?.value ?? null;
+      }
       upstreamReads.delete(cwd);
       const [changed, value] = yield* Ref.modify(cacheRef, (cache) => {
         const previous = cache.get(cwd) ?? { local: null, remote: null };
@@ -579,7 +606,9 @@ export const make = Effect.gen(function* () {
     options?: { publish?: boolean },
   ) {
     const observation = ++branchObservation;
-    return yield* updateCachedLocalStatus(cwd, yield* readLocalStatus(cwd), observation, options);
+    const generation = currentLayoutGeneration(cwd);
+    const read = yield* readLocalStatus(cwd);
+    return yield* updateCachedLocalStatus(cwd, read, observation, options, generation);
   });
 
   // A branch read while a HEAD watch was ready stays current for that watch's lifetime: any
@@ -681,9 +710,17 @@ export const make = Effect.gen(function* () {
           const startedAt = localRefreshRequests.get(cwd) ?? requestedAt;
           yield* workflow.invalidateLocalStatus(cwd);
           const observation = ++branchObservation;
+          const generation = currentLayoutGeneration(cwd);
           const read = yield* readLocalStatus(cwd);
-          localRefreshResults.set(cwd, { startedAt, ...read });
-          return yield* updateCachedLocalStatus(cwd, read, observation, { publish: true });
+          if (currentLayoutGeneration(cwd) === generation)
+            localRefreshResults.set(cwd, { startedAt, ...read });
+          return yield* updateCachedLocalStatus(
+            cwd,
+            read,
+            observation,
+            { publish: true },
+            generation,
+          );
         }),
       );
     },
@@ -1194,10 +1231,11 @@ export const make = Effect.gen(function* () {
 
   const readHeadBranch = Effect.fn("VcsStatusBroadcaster.readHeadBranch")(function* (cwd: string) {
     const observation = ++branchObservation;
+    const generation = currentLayoutGeneration(cwd);
     const refName = yield* workflow.currentBranch(cwd);
     // A null branch is a detached HEAD or a checkout that is gone, such as a removed worktree.
     const isRepo = refName !== null || (yield* workflow.repositoryRoot(cwd)) !== null;
-    return { observation, refName, isRepo };
+    return { observation, refName, isRepo, generation };
   });
 
   // Keep cache invalidation serialized with detailed reads and refreshes.
@@ -1212,7 +1250,10 @@ export const make = Effect.gen(function* () {
               branches.get(cwd) ?? { refName: local.refName, isRepo: local.isRepo, revision: 0 }
             );
           }
-          const { observation, refName, isRepo } = yield* readHeadBranch(cwd);
+          const { observation, refName, isRepo, generation } = yield* readHeadBranch(cwd);
+          if (currentLayoutGeneration(cwd) !== generation) {
+            return branches.get(cwd) ?? { refName: null, isRepo: false, revision: 0 };
+          }
           // HEAD cannot certify working-tree totals, even when it has not moved.
           localRefreshResults.delete(cwd);
           yield* workflow.invalidateLocalStatus(cwd);
@@ -1226,7 +1267,7 @@ export const make = Effect.gen(function* () {
               branches.get(cwd) ?? { refName: local.refName, isRepo: local.isRepo, revision: 0 }
             );
           }
-          yield* publishBranch(cwd, { refName, isRepo }, observation);
+          yield* publishBranch(cwd, { refName, isRepo }, observation, generation);
           return branches.get(cwd) ?? { refName, isRepo, revision: 0 };
         }),
       ),
@@ -1238,8 +1279,8 @@ export const make = Effect.gen(function* () {
     cwd: string,
   ) {
     if (!detailedSubscribers.has(cwd)) return yield* refreshBranchStatusCore(cwd);
-    const { observation, refName, isRepo } = yield* readHeadBranch(cwd);
-    yield* publishBranch(cwd, { refName, isRepo }, observation);
+    const { observation, refName, isRepo, generation } = yield* readHeadBranch(cwd);
+    yield* publishBranch(cwd, { refName, isRepo }, observation, generation);
   });
 
   const reconcileCheckedOutRef = Effect.fn("VcsStatusBroadcaster.reconcileCheckedOutRef")(
@@ -1253,9 +1294,14 @@ export const make = Effect.gen(function* () {
     },
   );
 
-  const retryCheckedOutRef = <E>(cwd: string, refresh: Effect.Effect<unknown, E>) =>
+  const retryCheckedOutRef = <E>(
+    cwd: string,
+    refresh: Effect.Effect<unknown, E>,
+    onExhausted: (error: E) => Effect.Effect<unknown, E> = Effect.fail,
+  ) =>
     refresh.pipe(
-      Effect.retry(CHECKOUT_REFRESH_RETRY),
+      Effect.retry({ schedule: CHECKOUT_REFRESH_RETRY, times: CHECKOUT_REFRESH_RETRIES }),
+      Effect.catch(onExhausted),
       Effect.catchCause((cause) =>
         Effect.logWarning("VCS checked-out ref refresh failed", {
           cwdLength: cwd.length,
@@ -1300,6 +1346,12 @@ export const make = Effect.gen(function* () {
             times,
             until: (headPath) => headPath !== null,
           }),
+          Effect.catch((error) =>
+            Effect.logWarning("VCS HEAD probe failed", {
+              cwdLength: cwd.length,
+              errorTag: error._tag,
+            }).pipe(Effect.as(null)),
+          ),
         ),
       ),
       Stream.filter((headPath) => headPath !== null),
@@ -1315,14 +1367,25 @@ export const make = Effect.gen(function* () {
 
   // Runs for the subscription lifetime, so tracing would leave a span open indefinitely.
   // `ready` releases subscribers; `watching` means HEAD itself is watched, so branches can be trusted.
-  const watchHead = Effect.fnUntraced(function* (
+  const watchHeadOnce = Effect.fnUntraced(function* (
     cwd: string,
     ready: Deferred.Deferred<void>,
     watching: Deferred.Deferred<void>,
   ) {
+    const root = yield* workflow.repositoryRoot(cwd).pipe(Effect.orElseSucceed(() => null));
+    const layoutDirs = foldersBelowRoot(path, cwd, root ?? cwd);
+    const existingDotGitDirs = new Set(
+      yield* Effect.filter(layoutDirs, (dir) =>
+        fs.exists(path.join(dir, ".git")).pipe(Effect.orElseSucceed(() => false)),
+      ),
+    );
     const existingHead = yield* workflow.headPath(cwd);
     const headPath = existingHead ?? (yield* awaitInitializedHead(cwd, ready));
-    if (headPath === null) return;
+    if (headPath === null) return false;
+    let layoutChanged = false;
+    let retryAfterIndexUnlock = false;
+    let indexUnlockSeq = 0;
+    let reconciling = false;
     const headDirectory = path.dirname(headPath);
     const isDir = (dir: string) =>
       fs.stat(dir).pipe(
@@ -1339,10 +1402,15 @@ export const make = Effect.gen(function* () {
       );
       if (common && common !== headReftable && (yield* isDir(common))) reftableDirs.push(common);
     }
+    const pendingGitDirs = yield* Effect.filter(
+      [...existingDotGitDirs].map((dir) => path.join(dir, ".git")),
+      (dir) => (path.relative(headDirectory, dir) === "" ? Effect.succeed(false) : isDir(dir)),
+    );
+    const watchDirs = new Set([...layoutDirs, headDirectory, ...reftableDirs, ...pendingGitDirs]);
     const readyDirs = new Set<string>();
     const markReady = (dir: string) => {
       readyDirs.add(dir);
-      if (readyDirs.size < 1 + reftableDirs.length) return;
+      if (readyDirs.size !== watchDirs.size) return;
       Deferred.doneUnsafe(watching, Exit.void);
       Deferred.doneUnsafe(ready, Exit.void);
     };
@@ -1372,6 +1440,111 @@ export const make = Effect.gen(function* () {
         ),
         Stream.ensuring(Effect.sync(() => markReady(dir))),
       );
+    const indexLock = path.join(headDirectory, "index.lock");
+    const isNewHead = (candidate: string | null) => candidate !== null && candidate !== headPath;
+    const probeInitializedHead = () =>
+      workflow.headPath(cwd).pipe(
+        Effect.orElseSucceed(() => null),
+        Effect.repeat({
+          schedule: Schedule.spaced(GIT_INIT_PROBE_INTERVAL),
+          times: GIT_INIT_PROBE_RETRY,
+          until: isNewHead,
+        }),
+      );
+    const watchLayout = (dir: string) => {
+      const dotGit = path.join(dir, ".git");
+      const layoutReady = Deferred.makeUnsafe<void>();
+      const hadDotGit = existingDotGitDirs.has(dir);
+      return fs
+        .watch(dir, {
+          onReady: () => {
+            markReady(dir);
+            Deferred.doneUnsafe(layoutReady, Exit.void);
+          },
+        })
+        .pipe(
+          Stream.takeUntilEffect((event) =>
+            event._tag === "Remove"
+              ? fs.exists(dir).pipe(Effect.map((exists) => !exists))
+              : Effect.succeed(false),
+          ),
+          Stream.filter((event) => path.basename(event.path) === ".git"),
+          Stream.catch(() => Stream.empty),
+          Stream.catchDefect(() => Stream.empty),
+          Stream.ensuring(Effect.sync(() => markReady(dir))),
+          (events) =>
+            hadDotGit || existingHead === null
+              ? events
+              : Stream.merge(
+                  events,
+                  Stream.fromEffect(
+                    Deferred.await(layoutReady).pipe(
+                      Effect.andThen(fs.exists(dotGit)),
+                      Effect.orElseSucceed(() => false),
+                    ),
+                  ).pipe(
+                    Stream.filter((exists) => exists),
+                    Stream.map((): FileSystem.WatchEvent => ({ _tag: "Create", path: dotGit })),
+                  ),
+                  { haltStrategy: "left" },
+                ),
+          Stream.mapEffect((event) =>
+            !hadDotGit && existingHead !== null && event._tag !== "Remove"
+              ? // `git init` creates the directory before Git recognizes the nested repository.
+                probeInitializedHead().pipe(Effect.as(event))
+              : Effect.succeed(event),
+          ),
+        );
+    };
+    const watchPendingGit = (dir: string) => {
+      const pendingReady = Deferred.makeUnsafe<void>();
+      return fs
+        .watch(dir, {
+          onReady: () => {
+            markReady(dir);
+            Deferred.doneUnsafe(pendingReady, Exit.void);
+          },
+        })
+        .pipe(
+          Stream.takeUntilEffect((event) =>
+            event._tag === "Remove"
+              ? fs.exists(dir).pipe(Effect.map((exists) => !exists))
+              : Effect.succeed(false),
+          ),
+          Stream.catch(() => Stream.empty),
+          Stream.catchDefect(() => Stream.empty),
+          Stream.ensuring(Effect.sync(() => markReady(dir))),
+          (events) =>
+            Stream.merge(events, Stream.fromEffect(Deferred.await(pendingReady)), {
+              haltStrategy: "left",
+            }),
+          Stream.buffer({ capacity: 1, strategy: "sliding" }),
+          Stream.filterEffect(() =>
+            Effect.gen(function* () {
+              for (let attempt = 1; ; attempt++) {
+                const probe = workflow.headPath(cwd);
+                const result = yield* Effect.result(probe);
+                if (Result.isFailure(result)) {
+                  // GitWorkflowService caches HEAD lookup failures for 3 seconds.
+                  const candidate = yield* probe.pipe(
+                    Effect.delay("3100 millis"),
+                    Effect.orElseSucceed(() => null),
+                  );
+                  return isNewHead(candidate);
+                }
+                if (isNewHead(result.success)) return true;
+                if (attempt === PENDING_GIT_PROBE_ATTEMPTS) return false;
+                yield* Effect.sleep(GIT_INIT_PROBE_INTERVAL);
+              }
+            }),
+          ),
+          Stream.map((): FileSystem.WatchEvent => ({ _tag: "Create", path: dir })),
+        );
+    };
+    const layoutEvents = Stream.mergeAll(
+      [...layoutDirs.map(watchLayout), ...pendingGitDirs.map(watchPendingGit)],
+      { concurrency: "unbounded" },
+    );
     // Git replaces HEAD by renaming HEAD.lock, which a watch on the file itself would lose.
     yield* fs
       .watch(headDirectory, {
@@ -1388,8 +1561,15 @@ export const make = Effect.gen(function* () {
         // after updating the branch ref (filtering to Remove avoids firing while the lock is held).
         Stream.filter((event) => {
           const name = path.basename(event.path);
+          if (name === "index.lock" && event._tag === "Remove") {
+            indexUnlockSeq++;
+            return retryAfterIndexUnlock && !reconciling;
+          }
           return (
-            name === "HEAD" || name === "index" || (name === "HEAD.lock" && event._tag === "Remove")
+            name === "HEAD" ||
+            name === "index" ||
+            name === "commondir" ||
+            (name === "HEAD.lock" && event._tag === "Remove")
           );
         }),
         // Reftable repos keep a static HEAD placeholder and replace tables.list (and commondir's in worktrees).
@@ -1398,6 +1578,15 @@ export const make = Effect.gen(function* () {
             (merged, dir) => Stream.merge(merged, watchReftable(dir), { haltStrategy: "left" }),
             headEvents,
           ),
+        (headEvents) => Stream.merge(headEvents, layoutEvents, { haltStrategy: "left" }),
+        Stream.takeUntil((event) => {
+          const name = path.basename(event.path);
+          if (name !== ".git" && name !== "commondir") return false;
+          layoutChanged = true;
+          layoutGenerations.set(cwd, ++nextLayoutGeneration);
+          localRefreshResults.delete(cwd);
+          return true;
+        }),
         // A new repository may have moved HEAD before its watch was ready, so it reads once then.
         (headEvents) =>
           existingHead === null
@@ -1415,9 +1604,59 @@ export const make = Effect.gen(function* () {
         Stream.mapEffect(() => retryCheckedOutRef(cwd, publishCheckedOutRef(cwd))),
         // Detailed status waits behind its own reads; the branch keeps up on the stage above.
         Stream.buffer({ capacity: 1, strategy: "sliding" }),
-        Stream.runForEach(() => retryCheckedOutRef(cwd, reconcileCheckedOutRef(cwd))),
+        Stream.runForEach(() => {
+          const reconcile = reconcileCheckedOutRef(cwd);
+          let seqAtReconcileStart = indexUnlockSeq;
+          let unreconciledUnlock = false;
+          const reconcileWithUnlockCheck = Effect.gen(function* () {
+            reconciling = true;
+            for (let immediateRetries = 0; ; immediateRetries++) {
+              seqAtReconcileStart = indexUnlockSeq;
+              const result = yield* Effect.result(reconcile);
+              if (Result.isSuccess(result)) {
+                retryAfterIndexUnlock = false;
+                return;
+              }
+              retryAfterIndexUnlock = true;
+              if (immediateRetries === 2) return yield* result.failure;
+              const locked = yield* fs.exists(indexLock).pipe(Effect.orElseSucceed(() => false));
+              if (seqAtReconcileStart === indexUnlockSeq && (locked || immediateRetries > 0)) {
+                return yield* result.failure;
+              }
+            }
+          }).pipe(
+            Effect.ensuring(
+              Effect.sync(() => {
+                unreconciledUnlock = seqAtReconcileStart !== indexUnlockSeq;
+                reconciling = false;
+              }),
+            ),
+          );
+          return retryCheckedOutRef(cwd, reconcileWithUnlockCheck, (error) =>
+            Effect.gen(function* () {
+              // The watcher suppressed this unlock while reconciling, and no retry consumed it.
+              if (!unreconciledUnlock) return yield* error;
+              yield* Effect.sleep(Duration.millis(250));
+              const locked = yield* fs.exists(indexLock).pipe(Effect.orElseSucceed(() => true));
+              if (locked) return yield* error;
+              yield* reconcile;
+              retryAfterIndexUnlock = false;
+            }),
+          );
+        }),
       );
+    return layoutChanged;
   });
+
+  const watchHead = (
+    cwd: string,
+    ready: Deferred.Deferred<void>,
+    watching: Deferred.Deferred<void>,
+  ) =>
+    watchHeadOnce(cwd, ready, watching).pipe(
+      Effect.repeat({ while: (changed) => changed }),
+      Effect.asVoid,
+    );
 
   const retainHeadWatcher = Effect.fn("VcsStatusBroadcaster.retainHeadWatcher")(function* (
     cwd: string,
@@ -1473,6 +1712,7 @@ export const make = Effect.gen(function* () {
       // In this step, so a watch that registers next for cwd cannot lose its generation.
       if (branchConfirmedUnder.get(cwd) === existing.fiber) branchConfirmedUnder.delete(cwd);
       headGenerations.delete(cwd);
+      layoutGenerations.set(cwd, ++nextLayoutGeneration);
       return [existing.fiber, nextWatchers] as const;
     });
     if (watcherToInterrupt) {
@@ -1567,8 +1807,12 @@ export const make = Effect.gen(function* () {
       const { refName, isRepo } = yield* refreshBranchStatusCore(cwd);
       return { refName, isRepo };
     }
-    const { observation, refName, isRepo } = yield* readHeadBranch(cwd);
-    yield* publishBranch(cwd, { refName, isRepo }, observation);
+    const { observation, refName, isRepo, generation } = yield* readHeadBranch(cwd);
+    if (currentLayoutGeneration(cwd) !== generation) {
+      const current = branches.get(cwd);
+      return { refName: current?.refName ?? null, isRepo: current?.isRepo ?? false };
+    }
+    yield* publishBranch(cwd, { refName, isRepo }, observation, generation);
     yield* refreshBranchStatusCore(cwd).pipe(
       Effect.catchCause((cause) =>
         Effect.logWarning("VCS branch refresh failed", {

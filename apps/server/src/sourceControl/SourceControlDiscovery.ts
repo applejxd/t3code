@@ -9,6 +9,7 @@ import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
+import * as HostProcess from "@t3tools/shared/HostProcess";
 
 import * as ServerConfig from "../config.ts";
 import { refreshPathFromLoginShell } from "../os-jank.ts";
@@ -136,35 +137,37 @@ export const make = Effect.gen(function* () {
       );
   };
 
-  return SourceControlDiscovery.of({
-    discover: Effect.andThen(
-      refreshPath,
-      Effect.all(
-        {
-          versionControlSystems: Effect.all(
-            VCS_PROBES.map((entry) =>
-              Effect.flatMap(isExecutableOnPath(entry.executable), (found) =>
-                found
-                  ? probe(entry)
-                  : Effect.succeed({
-                      kind: entry.kind,
-                      label: entry.label,
-                      executable: entry.executable,
-                      implemented: entry.implemented,
-                      status: "missing" as const,
-                      version: Option.none<string>(),
-                      installHint: entry.installHint,
-                      detail: Option.none<string>(),
-                    }),
-              ),
-            ) as ReadonlyArray<Effect.Effect<VcsDiscoveryItem>>,
-            { concurrency: "unbounded" },
-          ),
-          sourceControlProviders: sourceControlProviders.discover,
-        },
-        { concurrency: "unbounded" },
-      ),
+  const isWindows = yield* HostProcess.isWindows;
+  const discover = Effect.andThen(
+    refreshPath,
+    Effect.all(
+      {
+        versionControlSystems: Effect.all(
+          VCS_PROBES.map((entry) =>
+            Effect.flatMap(isExecutableOnPath(entry.executable), (found) =>
+              found
+                ? probe(entry)
+                : Effect.succeed({
+                    kind: entry.kind,
+                    label: entry.label,
+                    executable: entry.executable,
+                    implemented: entry.implemented,
+                    status: "missing" as const,
+                    version: Option.none<string>(),
+                    installHint: entry.installHint,
+                    detail: Option.none<string>(),
+                  }),
+            ),
+          ) as ReadonlyArray<Effect.Effect<VcsDiscoveryItem>>,
+          { concurrency: isWindows ? 1 : 4 },
+        ),
+        sourceControlProviders: sourceControlProviders.discover,
+      },
+      { concurrency: isWindows ? 1 : 2 },
     ),
+  );
+  return SourceControlDiscovery.of({
+    discover: isWindows ? yield* Effect.cachedWithTTL(discover, Duration.zero) : discover,
   });
 });
 

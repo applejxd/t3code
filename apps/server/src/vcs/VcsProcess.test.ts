@@ -1,6 +1,7 @@
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { assert, describe, expect, it } from "@effect/vitest";
 import * as HostProcess from "@t3tools/shared/HostProcess";
+import { WindowsSpawnHint } from "@t3tools/shared/processAdmission";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
@@ -40,10 +41,12 @@ const baseInput = {
   cwd: "/workspace",
 } satisfies VcsProcess.VcsProcessInput;
 
+const makeVcsProcess = VcsProcess.make.pipe(Effect.provide(NodeServices.layer));
+
 const captureProcessResult = (
   result: Effect.Effect<ProcessRunner.ProcessRunOutput, ProcessRunner.ProcessRunError>,
 ) =>
-  VcsProcess.make.pipe(
+  makeVcsProcess.pipe(
     Effect.provideService(
       ProcessRunner.ProcessRunner,
       ProcessRunner.ProcessRunner.of({ run: () => result }),
@@ -53,6 +56,85 @@ const captureProcessResult = (
   );
 
 describe("VcsProcess.run", () => {
+  it.effect("fences Windows Git writes by linked worktree, not by the caller's subdirectory", () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const root = yield* fs.makeTempDirectoryScoped();
+      const metadata = path.join(root, "metadata");
+      const checkout = path.join(root, "worktree");
+      const nested = path.join(checkout, "src");
+      yield* fs.makeDirectory(metadata);
+      yield* fs.makeDirectory(nested, { recursive: true });
+      yield* fs.writeFileString(path.join(checkout, ".git"), "gitdir: ../metadata\n");
+      const hints: Array<string | undefined> = [];
+      const service = yield* VcsProcess.make.pipe(
+        Effect.provideService(ProcessRunner.ProcessRunner, {
+          run: () =>
+            Effect.gen(function* () {
+              hints.push((yield* WindowsSpawnHint)?.checkout);
+              return {
+                code: ChildProcessSpawner.ExitCode(0),
+                stdout: "",
+                stderr: "",
+                timedOut: false,
+                stdoutTruncated: false,
+                stderrTruncated: false,
+                stdoutInvalidUtf8: false,
+                stderrInvalidUtf8: false,
+              };
+            }),
+        }),
+      );
+      yield* service.run({ ...baseInput, cwd: checkout, args: ["add", "--all"] });
+      yield* service.run({
+        ...baseInput,
+        cwd: nested,
+        args: ["-c", "core.longpaths=true", "reset", "HEAD"],
+      });
+      yield* service.run({ ...baseInput, cwd: nested, args: ["config", "--get", "core.worktree"] });
+      yield* service.run({ ...baseInput, cwd: nested, args: ["status", "--porcelain"] });
+      yield* service.run({ ...baseInput, cwd: nested, args: ["diff"] });
+      yield* service.run({
+        ...baseInput,
+        cwd: nested,
+        args: ["diff", "HEAD"],
+        env: { GIT_OPTIONAL_LOCKS: "0" },
+      });
+      yield* service.run({ ...baseInput, cwd: nested, args: ["diff", "--", "--cached"] });
+      yield* service.run({ ...baseInput, cwd: nested, args: ["diff", "--cached", "--name-only"] });
+      yield* service.run({ ...baseInput, cwd: nested, args: ["diff", "--no-index", "a", "b"] });
+      yield* service.run({ ...baseInput, cwd: nested, args: ["diff", "HEAD", "HEAD^", "--"] });
+      const key = yield* fs.realPath(metadata);
+      expect(hints).toEqual([
+        key,
+        key,
+        undefined,
+        undefined,
+        key,
+        key,
+        key,
+        undefined,
+        undefined,
+        undefined,
+      ]);
+
+      const target = path.join(root, "new-repository");
+      yield* service.run({
+        ...baseInput,
+        cwd: root,
+        args: ["init", "-b", "main", "new-repository"],
+      });
+      yield* fs.makeDirectory(path.join(target, ".git"), { recursive: true });
+      yield* service.run({ ...baseInput, cwd: target, args: ["init"] });
+      yield* service.run({ ...baseInput, cwd: target, args: ["add", "--all"] });
+      const newKey = yield* fs.realPath(path.join(target, ".git"));
+      expect(hints.slice(-3)).toEqual([newKey, newKey, newKey]);
+    }).pipe(
+      Effect.provideService(HostProcess.Platform, "win32"),
+      Effect.provide(NodeServices.layer),
+    ),
+  );
   it.effect("explains a locked Git index and allows restore after the lock is released", () =>
     Effect.gen(function* () {
       const fs = yield* FileSystem.FileSystem;
@@ -153,7 +235,7 @@ describe("VcsProcess.run", () => {
   it.effect("reads Git failures in English when Git would follow the system language", () =>
     Effect.gen(function* () {
       let attempts = 0;
-      const service = yield* VcsProcess.make.pipe(
+      const service = yield* makeVcsProcess.pipe(
         Effect.provideService(
           ProcessRunner.ProcessRunner,
           ProcessRunner.ProcessRunner.of({
@@ -243,7 +325,7 @@ describe("VcsProcess.run", () => {
     ({ stderr, fsyncMethods, ...scenario }) =>
       Effect.gen(function* () {
         const seen: Array<ReadonlyArray<string>> = [];
-        const service = yield* VcsProcess.make.pipe(
+        const service = yield* makeVcsProcess.pipe(
           Effect.provideService(
             HostProcess.Platform,
             "platform" in scenario ? scenario.platform : "darwin",
@@ -316,7 +398,7 @@ describe("VcsProcess.run", () => {
       const active = yield* Ref.make(0);
       const peak = yield* Ref.make(0);
       const total = yield* Ref.make(0);
-      const service = yield* VcsProcess.make.pipe(
+      const service = yield* makeVcsProcess.pipe(
         Effect.provideService(
           ProcessRunner.ProcessRunner,
           ProcessRunner.ProcessRunner.of({
@@ -370,7 +452,7 @@ describe("VcsProcess.run", () => {
   it.effect("leaves git a slot while slow forge CLI processes are running", () =>
     Effect.gen(function* () {
       const gate = yield* Deferred.make<void>();
-      const service = yield* VcsProcess.make.pipe(
+      const service = yield* makeVcsProcess.pipe(
         Effect.provideService(
           ProcessRunner.ProcessRunner,
           ProcessRunner.ProcessRunner.of({

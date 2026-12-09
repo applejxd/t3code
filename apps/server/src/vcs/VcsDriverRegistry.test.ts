@@ -5,6 +5,9 @@ import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Path from "effect/Path";
+import * as Result from "effect/Result";
+import * as TestClock from "effect/testing/TestClock";
+import { VcsProcessExitError, VcsProcessTimeoutError } from "@t3tools/contracts";
 import { ChildProcessSpawner } from "effect/process";
 
 import * as VcsProcess from "./VcsProcess.ts";
@@ -25,7 +28,11 @@ const normalizeGitArgs = (args: ReadonlyArray<string>): ReadonlyArray<string> =>
 const DETECT_COMMAND = "rev-parse --is-inside-work-tree --show-toplevel --git-common-dir";
 
 describe("VcsDriverRegistry", () => {
-  const makeDiskBackedLayer = (rootDir: string, calls: string[]) =>
+  const makeDiskBackedLayer = (
+    rootDir: string,
+    calls: string[],
+    onProbe?: () => VcsProcessTimeoutError | VcsProcessExitError | undefined,
+  ) =>
     Layer.effect(VcsDriverRegistry.VcsDriverRegistry, VcsDriverRegistry.make).pipe(
       Layer.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer)),
       Layer.provide(
@@ -42,7 +49,10 @@ describe("VcsDriverRegistry", () => {
               const command = normalizeGitArgs(input.args).join(" ");
               calls.push(command);
               let repoDir: string | null = input.cwd;
-              while (repoDir !== null && !(yield* fs.exists(path.join(repoDir, ".git")))) {
+              while (
+                repoDir !== null &&
+                !(yield* fs.exists(path.join(repoDir, ".git")).pipe(Effect.orDie))
+              ) {
                 repoDir = repoDir === rootDir ? null : path.dirname(repoDir);
               }
               if (repoDir === null) {
@@ -53,18 +63,86 @@ describe("VcsDriverRegistry", () => {
                 };
               }
               if (command === DETECT_COMMAND) {
+                const failed = onProbe?.();
+                if (failed) return yield* failed;
                 return processOutput(
                   `true\n${repoDir}\n${path.relative(input.cwd, path.join(repoDir, ".git"))}\n`,
                 );
               }
               return processOutput("");
-            }).pipe(
-              Effect.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer)),
-              Effect.orDie,
-            ),
+            }).pipe(Effect.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))),
         }),
       ),
     );
+
+  it.effect("shares a timed-out probe without reporting a checkpoint as non-Git", () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const cwd = yield* fs.makeTempDirectoryScoped({ prefix: "t3-vcs-backoff-" });
+      yield* fs.makeDirectory(path.join(cwd, ".git"));
+      const calls: string[] = [];
+      const timeout = new VcsProcessTimeoutError({
+        operation: "GitVcsDriver.detectRepository",
+        command: "git",
+        cwd,
+        timeoutMs: 5_000,
+      });
+      let failing = true;
+      yield* Effect.gen(function* () {
+        const registry = yield* VcsDriverRegistry.VcsDriverRegistry;
+        const [display, checkpoint] = yield* Effect.all(
+          [
+            registry.detect({ cwd }).pipe(Effect.result),
+            registry.detectVerified({ cwd, requestedKind: "git" }).pipe(Effect.result),
+          ],
+          { concurrency: 2 },
+        );
+        assert.deepEqual(display, Result.fail(timeout));
+        assert.deepEqual(checkpoint, Result.fail(timeout));
+        assert.equal(calls.length, 1);
+        failing = false;
+        yield* TestClock.adjust("4 seconds");
+        assert.equal((yield* registry.detectVerified({ cwd }))?.repository.rootPath, cwd);
+        assert.equal(calls.length, 2);
+      }).pipe(
+        Effect.provide(makeDiskBackedLayer(cwd, calls, () => (failing ? timeout : undefined))),
+      );
+    }).pipe(Effect.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))),
+  );
+
+  it.effect("rechecks Git trust after a successful display lookup without a layout change", () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const cwd = yield* fs.makeTempDirectoryScoped({ prefix: "t3-vcs-trust-" });
+      yield* fs.makeDirectory(path.join(cwd, ".git"));
+      const calls: string[] = [];
+      let trustFailure: VcsProcessExitError | undefined;
+      yield* Effect.gen(function* () {
+        const registry = yield* VcsDriverRegistry.VcsDriverRegistry;
+        assert.equal((yield* registry.detect({ cwd }))?.repository.rootPath, cwd);
+        assert.equal((yield* registry.detectVerified({ cwd }))?.repository.rootPath, cwd);
+        trustFailure = new VcsProcessExitError({
+          operation: "GitVcsDriver.probeWorkTree",
+          command: "git rev-parse",
+          cwd,
+          exitCode: 128,
+          detail: "fatal: detected dubious ownership",
+        });
+        assert.equal((yield* registry.detect({ cwd }))?.repository.rootPath, cwd);
+        assert.deepEqual(
+          yield* registry.detectVerified({ cwd }).pipe(Effect.result),
+          Result.fail(trustFailure),
+        );
+        assert.deepEqual(
+          yield* registry.resolve({ cwd }).pipe(Effect.result),
+          Result.fail(trustFailure),
+        );
+        assert.equal(calls.length, 4);
+      }).pipe(Effect.provide(makeDiskBackedLayer(cwd, calls, () => trustFailure)));
+    }).pipe(Effect.provide(NodeServices.layer)),
+  );
 
   it.effect("detects a repository created after a negative lookup", () =>
     Effect.gen(function* () {
@@ -84,8 +162,9 @@ describe("VcsDriverRegistry", () => {
           (yield* registry.detect({ cwd: repoDir, requestedKind: "git" }))?.repository.rootPath,
           repoDir,
         );
-        assert.equal((yield* registry.resolve({ cwd: repoDir })).repository.rootPath, repoDir);
         assert.equal(calls.filter((call) => call === DETECT_COMMAND).length, 1);
+        assert.equal((yield* registry.resolve({ cwd: repoDir })).repository.rootPath, repoDir);
+        assert.equal(calls.filter((call) => call === DETECT_COMMAND).length, 2);
       }).pipe(Effect.provide(makeDiskBackedLayer(repoDir, calls)));
     }).pipe(Effect.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))),
   );

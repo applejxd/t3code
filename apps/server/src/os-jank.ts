@@ -46,7 +46,7 @@ const makeServerWindowsShellEnvironmentReader = (
                 return Effect.succeed(values);
               }
             }
-            return configuredReader(names, options);
+            return configuredReader(names, { loadProfile: false });
           }),
         );
 };
@@ -174,6 +174,8 @@ function hydratePosixHome(
   }
 }
 
+const lastWindowsRegistryPath = new WeakMap<NodeJS.ProcessEnv, string>();
+
 export const fixPath = Effect.fn("fixPath")(function* (options?: {
   readonly shellEnvironmentPrepared?: boolean | undefined;
 }): Effect.fn.Return<void, never, FileSystem.FileSystem | Path.Path> {
@@ -181,13 +183,21 @@ export const fixPath = Effect.fn("fixPath")(function* (options?: {
   const env = yield* HostProcess.Environment;
 
   if (platform === "win32") {
-    // Desktop already populated the child env; repeating PowerShell probes costs seconds.
-    if (options?.shellEnvironmentPrepared === true) return;
     const configuredReader = yield* WindowsShellEnvironment;
-    const repairedEnvironment = yield* resolveWindowsEnvironment(env).pipe(
-      Effect.provideService(
-        WindowsShellEnvironment,
-        makeServerWindowsShellEnvironmentReader(configuredReader, env),
+    const readEnvironment = makeServerWindowsShellEnvironmentReader(configuredReader, env);
+    const repairedEnvironment = yield* resolveWindowsEnvironment(env, {
+      loadProfile:
+        options?.shellEnvironmentPrepared !== true && env.T3CODE_LOAD_POWERSHELL_PROFILE === "1",
+    }).pipe(
+      Effect.provideService(WindowsShellEnvironment, (names, options) =>
+        readEnvironment(names, options).pipe(
+          Effect.tap((values) =>
+            Effect.sync(() => {
+              if (values.PATH !== undefined && !options?.loadProfile)
+                lastWindowsRegistryPath.set(env, values.PATH);
+            }),
+          ),
+        ),
       ),
       Effect.catchDefect((defect) =>
         Effect.sync(() => {
@@ -316,8 +326,22 @@ export const refreshWindowsPath = Effect.fn("refreshWindowsPath")(function* () {
   );
   const { PATH: registryPath } = yield* readEnvironment(["PATH"], { loadProfile: false });
   const currentPath = env.PATH ?? env.Path ?? env.path;
-  const mergedPath = mergePathValues(currentPath, registryPath, "win32");
-  if (!mergedPath || mergedPath === currentPath) return false;
+  if (registryPath === undefined) return false;
+  const normalizeEntry = (entry: string) => entry.trim().toLowerCase();
+  const oldRegistryEntries = new Set(
+    lastWindowsRegistryPath.get(env)?.split(";").map(normalizeEntry),
+  );
+  const nextRegistryEntries = new Set(registryPath.split(";").map(normalizeEntry));
+  const retained = currentPath
+    ?.split(";")
+    .filter((entry) => {
+      const normalized = normalizeEntry(entry);
+      return !oldRegistryEntries.has(normalized) || nextRegistryEntries.has(normalized);
+    })
+    .join(";");
+  const mergedPath = mergePathValues(retained, registryPath, "win32") ?? "";
+  lastWindowsRegistryPath.set(env, registryPath);
+  if (mergedPath === (currentPath ?? "")) return false;
   setWindowsPath(env, mergedPath);
   return true;
 });

@@ -3615,7 +3615,7 @@ export const layerWsRpc = (
                     (project) => project.workspaceRoot,
                   ),
                 ));
-          if (cwd !== undefined) {
+          if (cwd !== undefined && (yield* HostProcess.Platform) !== "win32") {
             const scanCwd = yield* projectService.workspaceScanDirectory(cwd);
             yield* Effect.forEach(
               (yield* providerRegistry.getProviders).filter((provider) => provider.enabled),
