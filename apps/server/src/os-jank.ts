@@ -7,10 +7,12 @@ import {
   mergePathEntries,
   mergePathValues,
   readEnvironmentFromLoginShell,
+  readEnvironmentFromWindowsShell,
   readPathFromLaunchctl,
   resolveWindowsEnvironment,
   setWindowsPath,
   WindowsShellEnvironment,
+  type WindowsShellEnvironmentReader,
 } from "@t3tools/shared/shell";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
@@ -23,6 +25,31 @@ import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
 // @effect-diagnostics-next-line nodeBuiltinImport:off -- the shared login shell probe runs synchronously through execFileSync.
 import * as NodeChildProcess from "node:child_process";
 import * as NodeOS from "node:os";
+
+import { resolveWin32NativeApi } from "./process/win32Native.ts";
+
+const makeServerWindowsShellEnvironmentReader = (
+  configuredReader: WindowsShellEnvironmentReader,
+  env: NodeJS.ProcessEnv,
+): WindowsShellEnvironmentReader => {
+  if (configuredReader !== readEnvironmentFromWindowsShell) {
+    return configuredReader;
+  }
+  return (names, options) =>
+    options?.loadProfile
+      ? configuredReader(names, options)
+      : resolveWin32NativeApi.pipe(
+          Effect.flatMap((nativeApi) => {
+            if (Option.isSome(nativeApi)) {
+              const values = nativeApi.value.readEnvironmentVariables(names, env);
+              if (values !== null) {
+                return Effect.succeed(values);
+              }
+            }
+            return configuredReader(names, options);
+          }),
+        );
+};
 
 function logPathHydrationWarning(message: string, error?: unknown): void {
   process.stderr.write(
@@ -156,7 +183,12 @@ export const fixPath = Effect.fn("fixPath")(function* (options?: {
   if (platform === "win32") {
     // Desktop already populated the child env; repeating PowerShell probes costs seconds.
     if (options?.shellEnvironmentPrepared === true) return;
+    const configuredReader = yield* WindowsShellEnvironment;
     const repairedEnvironment = yield* resolveWindowsEnvironment(env).pipe(
+      Effect.provideService(
+        WindowsShellEnvironment,
+        makeServerWindowsShellEnvironmentReader(configuredReader, env),
+      ),
       Effect.catchDefect((defect) =>
         Effect.sync(() => {
           logPathHydrationWarning("Failed to hydrate PATH from the user environment.", defect);
@@ -278,7 +310,10 @@ export const readLoginShellVariables = Effect.fn("readLoginShellVariables")(func
 export const refreshWindowsPath = Effect.fn("refreshWindowsPath")(function* () {
   if ((yield* HostProcess.Platform) !== "win32") return false;
   const env = yield* HostProcess.Environment;
-  const readEnvironment = yield* WindowsShellEnvironment;
+  const readEnvironment = makeServerWindowsShellEnvironmentReader(
+    yield* WindowsShellEnvironment,
+    env,
+  );
   const { PATH: registryPath } = yield* readEnvironment(["PATH"], { loadProfile: false });
   const currentPath = env.PATH ?? env.Path ?? env.path;
   const mergedPath = mergePathValues(currentPath, registryPath, "win32");

@@ -2,7 +2,10 @@
 import * as NodeFS from "node:fs";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { expect, it } from "@effect/vitest";
+import * as HostProcess from "@t3tools/shared/HostProcess";
+import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
+import * as Fiber from "effect/Fiber";
 import * as FileSystem from "effect/FileSystem";
 import * as Path from "effect/Path";
 import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
@@ -190,6 +193,8 @@ it.layer(NodeServices.layer)("RepositoryIdentityResolverLive", (it) => {
         expect(runs).toEqual([]);
 
         expect(yield* resolver.resolve(nonGitDir)).toBeNull();
+        // Precheck skips spawning `git` altogether for directories with no `.git` or bare `HEAD`.
+        expect(runs).toEqual([]);
         expect(bareProbes()).toEqual([]);
 
         expect(yield* resolver.resolve(gitDir)).toBeNull();
@@ -297,5 +302,87 @@ it.layer(NodeServices.layer)("RepositoryIdentityResolverLive", (it) => {
       expect(identity?.owner).toBe("T3Tools");
       expect(identity?.name).toBe("t3code");
     }).pipe(Effect.provide(RepositoryIdentityResolver.layer)),
+  );
+
+  it.effect(
+    "coalesces concurrent refresh calls, survives caller cancellation, and caps Windows git concurrency",
+    () =>
+      Effect.gen(function* () {
+        const fileSystem = yield* FileSystem.FileSystem;
+        const runner = yield* ProcessRunner.ProcessRunner;
+        const repos = yield* Effect.forEach(
+          Array.from({ length: 6 }, (_, index) => index),
+          (index) =>
+            Effect.gen(function* () {
+              const dir = yield* fileSystem.makeTempDirectoryScoped({
+                prefix: `t3-repository-identity-storm-${index}-`,
+              });
+              yield* git(dir, ["init"]);
+              yield* git(dir, [
+                "remote",
+                "add",
+                "origin",
+                `https://github.com/T3Tools/repo-${index}.git`,
+              ]);
+              return dir;
+            }),
+        );
+
+        const gate = yield* Deferred.make<void>();
+        let activeGit = 0;
+        let peakConcurrentGit = 0;
+        let rootProbesForFirstRepo = 0;
+
+        const resolver = yield* RepositoryIdentityResolver.make().pipe(
+          Effect.provideService(HostProcess.Platform, "win32"),
+          Effect.provideService(ProcessRunner.ProcessRunner, {
+            run: (input) =>
+              Effect.gen(function* () {
+                if (input.command === "git") {
+                  activeGit += 1;
+                  peakConcurrentGit = Math.max(peakConcurrentGit, activeGit);
+                  if (
+                    input.args.includes("--show-toplevel") &&
+                    input.args[1]?.toLowerCase() === repos[0]!.toLowerCase()
+                  ) {
+                    rootProbesForFirstRepo += 1;
+                  }
+                }
+                return yield* Deferred.await(gate).pipe(
+                  Effect.andThen(runner.run(input)),
+                  Effect.ensuring(
+                    Effect.sync(() => {
+                      if (input.command === "git") activeGit -= 1;
+                    }),
+                  ),
+                );
+              }),
+          }),
+        );
+
+        const cancelled = yield* Effect.forkChild(resolver.resolve(repos[0]!, { refresh: true }), {
+          startImmediately: true,
+        });
+        const burst = yield* Effect.forkChild(
+          Effect.all(
+            [
+              ...Array.from({ length: 5 }, () => resolver.resolve(repos[0]!, { refresh: true })),
+              ...repos.map((dir) => resolver.resolve(dir)),
+            ],
+            { concurrency: "unbounded" },
+          ),
+          { startImmediately: true },
+        );
+
+        yield* Fiber.interrupt(cancelled);
+        yield* Deferred.succeed(gate, undefined);
+
+        const results = yield* Fiber.join(burst);
+        expect(results.every((identity) => identity !== null)).toBe(true);
+        // Refresh callers coalesced into a single root probe for repos[0].
+        expect(rootProbesForFirstRepo).toBe(1);
+        // Windows git concurrency is capped at 4.
+        expect(peakConcurrentGit).toBeLessThanOrEqual(4);
+      }).pipe(Effect.provide(ProcessRunner.layer)),
   );
 });

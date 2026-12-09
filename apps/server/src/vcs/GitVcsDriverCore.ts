@@ -114,7 +114,8 @@ const legacyBranchBaseConfigKey = (branch: string) => `branch.${branch}.gh-merge
 const isAliasOfUpstreamHead = (branch: string, upstreamBranch: string, upstreamRef: string) =>
   branch === upstreamBranch ||
   (branch.endsWith(`/${upstreamBranch}`) && upstreamRef.endsWith(`/${branch}`));
-const gitProcesses = Semaphore.makeUnsafe(8);
+const gitProcessesPosix = Semaphore.makeUnsafe(8);
+const gitProcessesWindows = Semaphore.makeUnsafe(4);
 const backgroundGitProcesses = Semaphore.makeUnsafe(2);
 // The fetch before `git worktree add` downloads everything the remote gained since
 // the last fetch; on busy repositories that alone outlasts the 30s default.
@@ -1342,7 +1343,7 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
       fiber: Fiber.Fiber<void, GitCommandError>;
     }
   >();
-  const statusFetchProcesses = yield* Semaphore.make(4);
+  const statusFetchProcesses = yield* Semaphore.make(hostPlatform === "win32" ? 2 : 4);
   const remoteHeadRefreshedAt = new Map<string, number>();
   const fetchedObjectsRepackNotBefore = new Map<string, number>();
   const fetchedObjectsRepacks = yield* Semaphore.make(1);
@@ -1818,7 +1819,9 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
           : Effect.gen(function* () {
               const lane = (yield* GitVcsDriver.BackgroundGitWork)
                 ? backgroundGitProcesses
-                : gitProcesses;
+                : hostPlatform === "win32"
+                  ? gitProcessesWindows
+                  : gitProcessesPosix;
               return yield* lane.withPermits(1)(execution);
             }),
       Effect.withSpan(input.operation, {
@@ -2604,8 +2607,11 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
     } satisfies GitRepositoryPaths;
   });
 
+  const maybeUninterruptibleOnWindows = <A, E, R>(effect: Effect.Effect<A, E, R>) =>
+    hostPlatform === "win32" ? Effect.uninterruptible(effect) : effect;
+
   const repositoryPathsCache = yield* Cache.makeWith(
-    (cwd: string) => resolveRepositoryPathsUncached(cwd),
+    (cwd: string) => maybeUninterruptibleOnWindows(resolveRepositoryPathsUncached(cwd)),
     {
       capacity: REPOSITORY_PATHS_CACHE_CAPACITY,
       timeToLive: Exit.match({
@@ -2659,12 +2665,14 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
 
   const defaultBranchCache = yield* Cache.makeWith(
     (gitCommonDir: string) =>
-      Effect.gen(function* () {
-        const path = yield* Path.Path;
-        const fetchCwd =
-          path.basename(gitCommonDir) === ".git" ? path.dirname(gitCommonDir) : gitCommonDir;
-        return yield* resolvePrimaryDefaultBranchName(fetchCwd, ["--git-dir", gitCommonDir]);
-      }),
+      maybeUninterruptibleOnWindows(
+        Effect.gen(function* () {
+          const path = yield* Path.Path;
+          const fetchCwd =
+            path.basename(gitCommonDir) === ".git" ? path.dirname(gitCommonDir) : gitCommonDir;
+          return yield* resolvePrimaryDefaultBranchName(fetchCwd, ["--git-dir", gitCommonDir]);
+        }),
+      ),
     {
       capacity: 2_048,
       timeToLive: Exit.match({
@@ -2675,17 +2683,19 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
   );
   const primaryRemoteExistsCache = yield* Cache.makeWith(
     (gitCommonDir: string) =>
-      Effect.gen(function* () {
-        const path = yield* Path.Path;
-        const fetchCwd =
-          path.basename(gitCommonDir) === ".git" ? path.dirname(gitCommonDir) : gitCommonDir;
-        return yield* executeGit(
-          "GitVcsDriver.statusDetails.primaryRemoteExists",
-          fetchCwd,
-          ["--git-dir", gitCommonDir, "remote"],
-          { allowNonZeroExit: true },
-        ).pipe(Effect.map((result) => result.exitCode === 0 && result.stdout.length > 0));
-      }),
+      maybeUninterruptibleOnWindows(
+        Effect.gen(function* () {
+          const path = yield* Path.Path;
+          const fetchCwd =
+            path.basename(gitCommonDir) === ".git" ? path.dirname(gitCommonDir) : gitCommonDir;
+          return yield* executeGit(
+            "GitVcsDriver.statusDetails.primaryRemoteExists",
+            fetchCwd,
+            ["--git-dir", gitCommonDir, "remote"],
+            { allowNonZeroExit: true },
+          ).pipe(Effect.map((result) => result.exitCode === 0 && result.stdout.length > 0));
+        }),
+      ),
     {
       capacity: 2_048,
       // A remote added outside T3 Code must show on the next status read, so only a hit is kept.

@@ -90,6 +90,7 @@ import * as ServerSettings from "../serverSettings.ts";
 import { increment, terminalSessionsTotal } from "../observability/Metrics.ts";
 import { expandHomeVariable } from "@t3tools/provider-core/server/pathExpansion";
 import * as ProcessRunner from "../processRunner.ts";
+import { resolveWin32NativeApi, Win32Native } from "../process/win32Native.ts";
 import * as PortScanner from "../preview/PortScanner.ts";
 import * as NativeTelemetryClient from "../resourceTelemetry/NativeTelemetryClient.ts";
 import { terminalOutputStream } from "./OutputProtocol.ts";
@@ -1102,6 +1103,13 @@ const windowsProcessTableSnapshot = Effect.fn("terminal.windowsProcessTableSnaps
   TerminalSubprocessCheckError,
   ProcessRunner.ProcessRunner
 > {
+  const nativeApi = yield* resolveWin32NativeApi;
+  if (Option.isSome(nativeApi)) {
+    const nativeProcesses = nativeApi.value.readProcessTable();
+    if (nativeProcesses !== null) {
+      return processTableSnapshotFromProcesses(nativeProcesses);
+    }
+  }
   const processRunner = yield* ProcessRunner.ProcessRunner;
   const powershell = windowsPowerShellPath(yield* HostProcess.Environment);
   const command =
@@ -2106,6 +2114,7 @@ export const makeWithOptions = Effect.fn("TerminalManager.makeWithOptions")(func
   const historyByteLimit = options.historyByteLimit ?? DEFAULT_HISTORY_BYTE_LIMIT;
   const platform = yield* HostProcess.Platform;
   const architecture = yield* HostProcess.Architecture;
+  const win32Native = yield* Win32Native;
   const agentScope = yield* AgentScope;
   const resolveExecutable = yield* SpawnExecutableResolution;
   // Inherit the full environment minus createTerminalSpawnEnv's blocklist; allowlists silently drop user tooling variables.
@@ -2134,19 +2143,111 @@ export const makeWithOptions = Effect.fn("TerminalManager.makeWithOptions")(func
   // Share one process table per poll; per-terminal scans can exhaust PIDs on busy hosts.
   // Timed on success and failure so the poll loop can pace the next query.
   const posixPsCommand = platform === "win32" ? undefined : yield* resolvePosixPsCommand();
-  const fallbackProcessTableSnapshot = (timeout: Duration.Input) =>
-    (posixPsCommand === undefined
-      ? windowsProcessTableSnapshot(timeout)
-      : posixProcessTableSnapshot(posixPsCommand, timeout)
-    ).pipe(
-      Effect.provideService(ProcessRunner.ProcessRunner, processRunner),
-      Effect.result,
-      Effect.timed,
-      Effect.map(([elapsed, snapshot]) => ({
-        snapshot,
-        queryElapsedMs: Duration.toMillis(elapsed),
-      })),
+  interface FallbackSnapshotOutcome {
+    readonly snapshot: Result.Result<TerminalProcessTableSnapshot, TerminalSubprocessCheckError>;
+    readonly queryElapsedMs: number;
+  }
+  let windowsFallbackSnapshotInFlight: Deferred.Deferred<FallbackSnapshotOutcome> | undefined;
+  // Inner helper: `windowsProcessTableSnapshot` / `posixProcessTableSnapshot` already own the probe span.
+  const fallbackProcessTableSnapshot = Effect.fnUntraced(function* (timeout: Duration.Input) {
+    if (posixPsCommand !== undefined) {
+      return yield* posixProcessTableSnapshot(posixPsCommand, timeout).pipe(
+        Effect.provideService(ProcessRunner.ProcessRunner, processRunner),
+        Effect.result,
+        Effect.timed,
+        Effect.map(([elapsed, snapshot]) => ({
+          snapshot,
+          queryElapsedMs: Duration.toMillis(elapsed),
+        })),
+      );
+    }
+
+    const nativeApi = yield* Effect.provideService(
+      Effect.provideService(resolveWin32NativeApi, HostProcess.Platform, platform),
+      Win32Native,
+      win32Native,
     );
+    if (Option.isSome(nativeApi)) {
+      const started = yield* Clock.currentTimeMillis;
+      const nativeProcesses = nativeApi.value.readProcessTable();
+      if (nativeProcesses !== null) {
+        const completed = yield* Clock.currentTimeMillis;
+        return {
+          snapshot: Result.succeed(processTableSnapshotFromProcesses(nativeProcesses)),
+          queryElapsedMs: Math.max(0, completed - started),
+        };
+      }
+    }
+
+    const timeoutMs = Duration.toMillis(Duration.fromInputUnsafe(timeout));
+    const sharedTimeout = Duration.millis(
+      Math.max(timeoutMs, Duration.toMillis(Duration.fromInputUnsafe(PROCESS_TABLE_QUERY_TIMEOUT))),
+    );
+    const completion = yield* Effect.uninterruptible(
+      Effect.gen(function* () {
+        if (windowsFallbackSnapshotInFlight !== undefined) {
+          return windowsFallbackSnapshotInFlight;
+        }
+        const created = yield* Deferred.make<FallbackSnapshotOutcome>();
+        windowsFallbackSnapshotInFlight = created;
+        // Coalesce concurrent Windows PowerShell fallbacks (`pollSubprocessActivity`, `closeIdle`,
+        // `hasActiveSubprocess`) into one subprocess, cleaning up on every exit path (including defects).
+        yield* Effect.uninterruptible(
+          windowsProcessTableSnapshot(sharedTimeout).pipe(
+            Effect.provideService(ProcessRunner.ProcessRunner, processRunner),
+            Effect.provideService(HostProcess.Platform, platform),
+            Effect.provideService(Win32Native, Option.none()),
+            Effect.catchDefect((cause) =>
+              Effect.fail(new TerminalSubprocessCheckError({ cause, command: "powershell" })),
+            ),
+            Effect.result,
+            Effect.timed,
+            Effect.map(([elapsed, snapshot]): FallbackSnapshotOutcome => ({
+              snapshot,
+              queryElapsedMs: Duration.toMillis(elapsed),
+            })),
+            Effect.onExit((exit) =>
+              Effect.sync(() => {
+                if (windowsFallbackSnapshotInFlight === created) {
+                  windowsFallbackSnapshotInFlight = undefined;
+                }
+              }).pipe(
+                Effect.andThen(
+                  Exit.isSuccess(exit)
+                    ? Deferred.succeed(created, exit.value)
+                    : Deferred.succeed(created, {
+                        snapshot: Result.fail(
+                          new TerminalSubprocessCheckError({
+                            cause: exit.cause,
+                            command: "powershell",
+                          }),
+                        ),
+                        queryElapsedMs: timeoutMs,
+                      }),
+                ),
+              ),
+            ),
+          ),
+        ).pipe(Effect.forkDetach);
+        return created;
+      }),
+    );
+
+    return yield* Deferred.await(completion).pipe(
+      Effect.timeoutOption(timeout),
+      Effect.map(
+        Option.getOrElse((): FallbackSnapshotOutcome => ({
+          snapshot: Result.fail(
+            new TerminalSubprocessCheckError({
+              command: "powershell",
+              timedOut: true,
+            }),
+          ),
+          queryElapsedMs: timeoutMs,
+        })),
+      ),
+    );
+  });
   // `fallbackTimeout` only bounds the ps/WMI fallback; a native process table
   // or custom inspector is unaffected.
   const fetchProcessTableSnapshot = (

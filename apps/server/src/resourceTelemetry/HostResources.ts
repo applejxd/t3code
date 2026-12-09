@@ -22,12 +22,14 @@ import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
+import * as Option from "effect/Option";
 import * as Ref from "effect/Ref";
 import * as Schedule from "effect/Schedule";
 import * as Stream from "effect/Stream";
 import { ChildProcess, ChildProcessSpawner } from "effect/process";
 
 import * as Config from "../config.ts";
+import { resolveWin32NativeApi } from "../process/win32Native.ts";
 import * as NativeTelemetryClient from "./NativeTelemetryClient.ts";
 
 export class HostResources extends Context.Service<
@@ -829,6 +831,22 @@ const make = Effect.fn("makeHostResources")(function* () {
       return parseDarwinMounts(output, resolvedDirs);
     }
     if (platform === "win32") {
+      const nativeApi = yield* resolveWin32NativeApi;
+      if (Option.isSome(nativeApi)) {
+        const nativeDrives = nativeApi.value.readFixedDrives();
+        if (nativeDrives !== null) {
+          const t3Letters = new Set<string>();
+          for (const dir of resolvedDirs) {
+            const letter = windowsDriveLetter(dir);
+            if (letter) t3Letters.add(letter);
+          }
+          return nativeDrives.map((drive) => ({
+            mount: drive.mount,
+            ...(drive.label ? { label: drive.label } : {}),
+            isT3Storage: t3Letters.has(drive.mount[0]!.toUpperCase()),
+          }));
+        }
+      }
       const output = yield* spawner
         .string(
           ChildProcess.make(
