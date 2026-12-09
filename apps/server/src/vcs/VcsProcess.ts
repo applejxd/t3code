@@ -1,8 +1,10 @@
 import * as Context from "effect/Context";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
+import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Match from "effect/Match";
+import * as Path from "effect/Path";
 import * as Schedule from "effect/Schedule";
 import * as Semaphore from "effect/Semaphore";
 import { ChildProcessSpawner } from "effect/process";
@@ -24,6 +26,8 @@ import type { SourceControlProcessInput } from "@t3tools/source-control-core/ser
 
 import { gitCommandDuration, gitCommandsTotal, withMetrics } from "../observability/Metrics.ts";
 import * as ProcessRunner from "../processRunner.ts";
+import { WindowsSpawnHint } from "@t3tools/shared/processAdmission";
+import { windowsGitCheckout } from "./WindowsGitCheckout.ts";
 
 export interface VcsProcessInput {
   readonly operation: string;
@@ -238,6 +242,8 @@ const canRetryFullFsync = (stderr: string) =>
 
 export const make = Effect.gen(function* () {
   const processRunner = yield* ProcessRunner.ProcessRunner;
+  const fileSystem = yield* FileSystem.FileSystem;
+  const path = yield* Path.Path;
   const hostPlatform = yield* HostProcess.Platform;
   const vcsConcurrency =
     hostPlatform === "win32" ? VCS_PROCESS_CONCURRENCY.win32 : VCS_PROCESS_CONCURRENCY.posix;
@@ -263,6 +269,20 @@ export const make = Effect.gen(function* () {
     baseError: VcsProcessErrorContext,
   ) {
     let failedExit = false;
+    const isGit = input.command === "git";
+    const background = yield* Background;
+    const command = isGit && input.args[0] === "-C" ? input.args[2] : input.args[0];
+    const longWrite = isGit && (command === "clone" || command === "pull" || command === "fetch");
+    const checkout =
+      isGit && hostPlatform === "win32"
+        ? yield* windowsGitCheckout(
+            fileSystem,
+            path,
+            input.spawnCwd ?? input.cwd,
+            input.args,
+            input.env,
+          )
+        : undefined;
     const execution = processRunner
       .run({
         command: input.command,
@@ -278,7 +298,7 @@ export const make = Effect.gen(function* () {
             : {}),
           // Failures are read by English patterns; without LANG, macOS Git follows the system language.
           // LANGUAGE leaves LC_CTYPE, which hooks inherit, alone.
-          ...(input.command === "git" ? { LANGUAGE: "C" } : {}),
+          ...(isGit ? { LANGUAGE: "C", GIT_OPTIONAL_LOCKS: "0" } : {}),
           ...input.env,
           ...serverGitConfigEnv({ ...process.env, ...input.env }, hostPlatform),
         },
@@ -289,6 +309,10 @@ export const make = Effect.gen(function* () {
         timeoutBehavior: "error",
       })
       .pipe(
+        Effect.provideService(WindowsSpawnHint, {
+          kind: longWrite ? "long-write" : background ? "short-bg" : "short-fg",
+          ...(checkout === undefined ? {} : { checkout }),
+        }),
         Effect.tap((result) => {
           failedExit = result.code === null || (!input.allowNonZeroExit && result.code !== 0);
           return Effect.void;

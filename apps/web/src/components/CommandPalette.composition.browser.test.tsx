@@ -2,13 +2,20 @@ import { expect, it, vi } from "vite-plus/test";
 import { page, userEvent } from "vite-plus/test/browser";
 import { DEFAULT_RESOLVED_KEYBINDINGS } from "@t3tools/shared/keybindings";
 import { DEFAULT_CLIENT_SETTINGS } from "@t3tools/contracts/settings";
-import { EnvironmentId, ProjectId } from "@t3tools/contracts";
+import {
+  EnvironmentId,
+  ProjectId,
+  SourceControlProviderKind,
+  type SourceControlDiscoveryResult,
+} from "@t3tools/contracts";
+import * as Option from "effect/Option";
 import { scopeProjectRef } from "@t3tools/client-runtime/environment";
 import type { EnvironmentProject } from "@t3tools/client-runtime/state/shell";
 import { act, render } from "../../test/render";
 import { CommandPalette } from "./CommandPalette";
 import { openCommandPalette } from "../commandPaletteBus";
 import { DraftId } from "../composerDraftStore";
+import { isMacPlatform } from "../lib/utils";
 import { primaryServerKeybindingsAtom } from "../state/server";
 import { filesystemEnvironment } from "../state/filesystem";
 import { projectEnvironment } from "../state/projects";
@@ -22,6 +29,7 @@ const createdProject = {
 const scopes = vi.hoisted(() => ({
   denied: undefined as string | undefined,
   sourceControl: undefined as unknown,
+  remoteDiscoveryPending: false,
   isBrowsePending: false,
   lookupRepository: vi.fn(),
   hasRemote: false,
@@ -41,6 +49,7 @@ const scopes = vi.hoisted(() => ({
 const setup = (deniedScope?: string, sourceControl?: unknown, isBrowsePending = false) => {
   scopes.denied = deniedScope;
   scopes.sourceControl = sourceControl;
+  scopes.remoteDiscoveryPending = false;
   scopes.hasRemote = false;
   scopes.browse.mockClear();
   scopes.moveWorkspace.mockClear();
@@ -125,6 +134,7 @@ vi.mock("../state/environments", async (original) => ({
               serverConfig: {
                 environment: { platform: { os: "linux" }, capabilities: {} },
                 settings: { addProjectBaseDirectory: "/remote/" },
+                newProjectsRoot: "/remote/",
               },
             },
           ]
@@ -172,13 +182,26 @@ vi.mock("../state/query", async (original) => ({
         environmentId: EnvironmentId.make("remote"),
         input: { partialPath },
       });
-    const data =
-      scopes.hasRemote && atom === remoteBrowse("/remote/")
+    const pendingDiscovery =
+      scopes.remoteDiscoveryPending &&
+      atom ===
+        sourceControlEnvironment.discovery({
+          environmentId: EnvironmentId.make("remote"),
+          input: {},
+        });
+    const data = pendingDiscovery
+      ? null
+      : scopes.hasRemote && atom === remoteBrowse("/remote/")
         ? { parentPath: "/remote", entries: [{ name: "app", fullPath: "/remote/app" }] }
         : scopes.hasRemote && atom === remoteBrowse("/remote/app/")
           ? { parentPath: "/remote/app", entries: [] }
           : scopes.sourceControl;
-    return { data, isLoading: false, isPending: scopes.isBrowsePending };
+    return {
+      data,
+      isSuccess: data != null,
+      isLoading: false,
+      isPending: pendingDiscovery || scopes.isBrowsePending,
+    };
   },
 }));
 vi.mock("./settings/useAvailableSettingsSearchItems", () => ({
@@ -193,6 +216,58 @@ async function submitProjectAdd(source: string, input: string, draftId?: DraftId
 }
 
 const environmentId = EnvironmentId.make("local");
+
+it("preserves private repository intent while the new environment is checking its publish targets", async () => {
+  setup(undefined, {
+    versionControlSystems: [],
+    sourceControlProviders: [
+      {
+        kind: SourceControlProviderKind.make("github"),
+        label: "GitHub",
+        status: "available",
+        version: Option.none(),
+        installHint: "Install gh",
+        detail: Option.none(),
+        auth: {
+          status: "authenticated",
+          account: Option.some("local-account"),
+          host: Option.none(),
+          detail: Option.none(),
+        },
+      },
+    ],
+  } satisfies SourceControlDiscoveryResult);
+  scopes.hasRemote = true;
+  scopes.remoteDiscoveryPending = true;
+  await using _screen = await render(<CommandPalette>{null}</CommandPalette>);
+  await act(() => openCommandPalette({ query: "New project" }));
+  await page.getByRole("option", { name: "New project", exact: true }).click();
+  await page.getByRole("combobox").fill("New repo");
+  await page.getByRole("option", { name: /Create private repository on GitHub/ }).click();
+  await page.getByRole("option", { name: /Build machine/ }).click();
+
+  const publish = page.getByRole("option", { name: /Create private repository/ });
+  const create = page.getByRole("button", { name: /^Create \(/ });
+  await expect.element(publish).toHaveAttribute("aria-checked", "true");
+  await expect.element(publish).toMatchTextContent("Checking…");
+  await expect.element(create).toBeDisabled();
+  const shortcut = isMacPlatform(navigator.platform)
+    ? "{Meta>}{Enter}{/Meta}"
+    : "{Control>}{Enter}{/Control}";
+  const input = page.getByRole("combobox");
+  await act(() => (input.element() as HTMLInputElement).focus());
+  await userEvent.keyboard(shortcut);
+  expect(scopes.createNewProject).not.toHaveBeenCalled();
+
+  await publish.click();
+  await expect.element(create).toBeEnabled();
+  await act(() => (input.element() as HTMLInputElement).focus());
+  await userEvent.keyboard(shortcut);
+  expect(scopes.createNewProject).toHaveBeenCalledWith({
+    environmentId: "remote",
+    input: { name: "New repo" },
+  });
+});
 
 it.each([
   {

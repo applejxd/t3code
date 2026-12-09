@@ -42,6 +42,7 @@ const MIB_TCPROW_OWNER_PID_BYTES = 24;
 const MIB_TCP6ROW_OWNER_PID_BYTES = 56;
 
 const TH32CS_SNAPPROCESS = 0x00000002;
+const ERROR_NO_MORE_FILES = 18;
 const INVALID_HANDLE_VALUE = -1n;
 const PROCESSENTRY32W_64_BYTES = 568;
 const PROCESSENTRY32W_64_PPID_OFFSET = 32;
@@ -268,7 +269,14 @@ function getOrLoadWin32NativeApi(): Win32NativeApi | null {
               paramsValue: [snapshot, entry],
             });
           }
-          return processes.length > 0 ? processes : null;
+          const lastError = load({
+            library: kernel32,
+            funcName: "GetLastError",
+            retType: DataType.U32,
+            paramsType: [],
+            paramsValue: [],
+          });
+          return lastError === ERROR_NO_MORE_FILES && processes.length > 0 ? processes : null;
         } finally {
           load({
             library: kernel32,
@@ -453,11 +461,10 @@ function getOrLoadWin32NativeApi(): Win32NativeApi | null {
         for (const name of names) {
           if (name.toUpperCase() === "PATH") {
             const parts = [
-              readProcessEnvValue(processEnv, "PATH"),
               readExpandedScope("machine", "Path"),
               readExpandedScope("user", "Path"),
             ].filter((part): part is string => Boolean(part && part.length > 0));
-            if (parts.length > 0) output[name] = parts.join(";");
+            output[name] = parts.join(";");
           } else {
             const first =
               readProcessEnvValue(processEnv, name) ??

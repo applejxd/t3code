@@ -1148,7 +1148,7 @@ const wslServiceRegistered = Effect.scoped(
             Effect.flatMap((handle) => handle.exitCode),
             Effect.map((exitCode) => (exitCode as unknown as number) === 0),
           ),
-      { concurrency: "unbounded" },
+      { concurrency: 1 },
     );
     return rootReadable === false || servicesFound.includes(true);
   }),
@@ -1161,6 +1161,7 @@ const wslServiceRegistered = Effect.scoped(
 export const makeIsAvailable = Effect.fn("DesktopWslEnvironment.makeIsAvailable")(function* (
   platform: NodeJS.Platform,
   windir: string,
+  serviceProbe = wslServiceRegistered,
 ): Effect.fn.Return<
   boolean,
   never,
@@ -1170,6 +1171,12 @@ export const makeIsAvailable = Effect.fn("DesktopWslEnvironment.makeIsAvailable"
   | ChildProcessSpawner.ChildProcessSpawner
 > {
   if (platform !== "win32") return false;
+  // WSL 側は Windows のポリシーを読まない。判定に失敗しても WSL を起動しない。
+  const permitted = yield* (yield* DesktopManagedPolicy.DesktopManagedPolicy).read.pipe(
+    Effect.map((found) => found === undefined),
+    Effect.orElseSucceed(() => false),
+  );
+  if (!permitted) return false;
   const path = yield* Path.Path;
   const fileSystem = yield* FileSystem.FileSystem;
   const wslExePath = path.join(windir, "System32", "wsl.exe");
@@ -1177,12 +1184,7 @@ export const makeIsAvailable = Effect.fn("DesktopWslEnvironment.makeIsAvailable"
     return false;
   }
   // System32\wsl.exe is also an install stub on Windows without WSL, so check for its service.
-  if (!(yield* wslServiceRegistered)) return false;
-  // A server in WSL reads Linux's policy, never this machine's, so a managed machine runs none.
-  return yield* (yield* DesktopManagedPolicy.DesktopManagedPolicy).read.pipe(
-    Effect.map((found) => found === undefined),
-    Effect.orElseSucceed(() => false),
-  );
+  return yield* serviceProbe;
 });
 
 export interface DesktopWslEnvironmentTestStub {
@@ -1286,8 +1288,10 @@ export const layer = Layer.effect(
     ): Effect.Effect<A, E> =>
       effect.pipe(Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, spawner));
 
-    // Cache availability so synchronous IPC bootstrap can read it without yielding to filesystem I/O.
-    const wslAvailable = yield* makeIsAvailable(environment.platform, windir).pipe(
+    const serviceProbe = yield* provideSpawner(wslServiceRegistered).pipe(
+      Effect.cachedWithTTL("10 seconds"),
+    );
+    const isAvailable = makeIsAvailable(environment.platform, windir, serviceProbe).pipe(
       Effect.provideService(FileSystem.FileSystem, fileSystem),
       Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, spawner),
       Effect.provideService(Path.Path, environment.path),
@@ -1297,7 +1301,6 @@ export const layer = Layer.effect(
       ),
       Effect.withSpan("desktop.wsl.isAvailable"),
     );
-    const isAvailable = Effect.succeed(wslAvailable);
 
     const windowsToWslPath = (distro: string | null, windowsPath: string) =>
       provideSpawner(windowsToWslPathImpl(distro, windowsPath)).pipe(

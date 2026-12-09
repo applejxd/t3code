@@ -461,7 +461,7 @@ function PublishRepositoryDialog(props: PublishRepositoryDialogProps) {
   const openLink = useOpenLink(props.threadRef);
   const navigate = useNavigate();
   const sourceControlDiscovery = useEnvironmentQuery(
-    props.environmentId === null
+    !props.open || props.environmentId === null
       ? null
       : sourceControlEnvironment.discovery({
           environmentId: props.environmentId,
@@ -673,26 +673,40 @@ function PublishRepositoryDialog(props: PublishRepositoryDialogProps) {
                       <span className="min-w-0 flex-1 truncate text-sm font-medium text-foreground">
                         {option.label}
                       </span>
-                      <SharedTooltipTrigger
-                        render={
-                          <Button
-                            variant="warning-outline"
-                            size="micro"
-                            onClick={(event) => {
-                              event.preventDefault();
-                              event.stopPropagation();
-                              openSourceControlSettings();
-                            }}
-                          >
-                            <T>Setup Required</T>
-                          </Button>
-                        }
-                        label={
-                          readiness.hint ??
-                          gt`Open Settings -> Source control & issues to configure this provider.`
-                        }
-                        align="end"
-                      />
+                      {sourceControlDiscovery.data == null && sourceControlDiscovery.isPending ? (
+                        <span className="text-xs text-muted-foreground" role="status">
+                          {gt`Checking…`}
+                        </span>
+                      ) : sourceControlDiscovery.data == null && sourceControlDiscovery.error ? (
+                        <Button
+                          variant="outline"
+                          size="micro"
+                          onClick={() => sourceControlDiscovery.refresh()}
+                        >
+                          <T>Retry</T>
+                        </Button>
+                      ) : (
+                        <SharedTooltipTrigger
+                          render={
+                            <Button
+                              variant="warning-outline"
+                              size="micro"
+                              onClick={(event) => {
+                                event.preventDefault();
+                                event.stopPropagation();
+                                openSourceControlSettings();
+                              }}
+                            >
+                              <T>Setup Required</T>
+                            </Button>
+                          }
+                          label={
+                            readiness.hint ??
+                            gt`Open Settings -> Source control & issues to configure this provider.`
+                          }
+                          align="end"
+                        />
+                      )}
                     </div>
                   );
                 }

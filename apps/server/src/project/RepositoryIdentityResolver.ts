@@ -20,7 +20,7 @@ import * as Semaphore from "effect/Semaphore";
 
 import * as ProcessRunner from "../processRunner.ts";
 import { sourceControlDefinitions } from "../sourceControl/sourceControlDefinitions.ts";
-import { hasGitRepositoryCandidate } from "../vcs/GitVcsDriverCore.ts";
+import { hasGitRepositoryCandidate } from "@t3tools/shared/gitRepositoryCandidate";
 import { explicitBareRepositoryEnv, unsetInheritedRepositoryEnv } from "../vcs/VcsProcess.ts";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 

@@ -349,6 +349,31 @@ fork の重複を消します。意図が反映されていなければ、新し
   - テスト: `windowsTcpListeners.test.ts`、`os-jank.test.ts`、`RepositoryIdentityResolver.test.ts`、`Manager.test.ts`
 - 取り込み時: upstream が各箇所をネイティブ API（または `t3-resource-monitor` 等）へ置き換えたら upstream を優先し、重複分を整理する。
 
+### 21. Windows の起動時プローブ・子プロセス入場・Git 検出の負荷を抑える
+
+- 意図: Windows で監視ソフトがプロセス生成を遅らせても、バックグラウンドの検出や終了処理を無制限に積まない。
+- 場所:
+  - Desktop 起動・WSL: `apps/desktop/src/shell/DesktopShellEnvironment.ts`、`apps/desktop/src/wsl/DesktopWslEnvironment.ts`、
+    `apps/desktop/src/backend/DesktopBackend{Configuration,Manager}.ts`。既定では Windows の profile を読まず、バックエンドが
+    `os-jank.ts` / `win32Native.ts` でレジストリ分を補う。FFI が使えないか読み取りに失敗した場合は、期限付きの
+    PowerShell `-NoProfile` にフォールバックする。旧 profile 読み込みは `T3CODE_LOAD_POWERSHELL_PROFILE=1` で明示する。
+    既定経路はサーバーをシェル探索待ちにしない。
+  - 入場制御: `apps/server/src/process/{SpawnWorker,WindowsSpawnAdmission}.ts`。全 Worker プールで単一の `windowsSpawnLock` を共有する。
+    ACK 期限切れでは Worker の終了を要求し、その Worker がロックを保持しなくなってから起動チケットを返す。Windows で破棄を
+    要求された出力のうち FD 1/2 だけはネイティブ EOF まで読み捨て、ローカルの破棄を停止確認に使わない。`taskkill` 自体の停止は
+    再入場させず元のハンドルで行う。停止未確認の子は short/reaper 専用枠を占有せず総数にのみ算入する。PID 消失で `reclaim-slot` が
+    総数の枠を返しても、変更系 Git の checkout 隔離フェンスは停止確認まで残す。
+  - Git と検索: `apps/server/src/vcs/{WindowsGitCheckout,VcsDriverRegistry,VcsStatusBroadcaster}.ts`、`apps/server/src/git/GitWorkflowService.ts`、
+    `packages/shared/src/gitRepositoryCandidate.ts`、`apps/server/src/workspace/WorkspaceSearchIndex.ts`。`WindowsGitCheckout` は `.git` の
+    gitfile もたどり、変更系 Git の隔離キーを正規化した Git ディレクトリで揃える。表示用のレイアウトはキャッシュ可、信頼判定は Git の
+    実行結果を再確認する。`VcsStatusBroadcaster` は HEAD を Git で解決し、作業ディレクトリや途中の `.git`（初期化途中を含む）を監視する。
+    レイアウトの単調増加世代で古い結果の反映を防ぎ、`index.lock` の解放時も必要に応じて再試行する。
+  - 検出: `apps/server/src/sourceControl/` と Web／モバイルの discovery 購読、`apps/server/src/environment/TailscaleDiagnostics.ts`。
+    `apps/server/src/provider/ProviderRegistry.ts` はモデルカタログ更新時に CLI 版キャッシュを失効させ、Windows ではプロバイダーを直列で再プローブする。
+- 取り込み時: 単一の spawn ロックと起動チケット、ACK と終了の区別、総数の枠を返した後も残る checkout 隔離を一緒に検証する。
+  実 Worker 回帰テストと有限入場モデルは Win32 実機での停止確認に代わらない。診断用 Tailscale キャッシュを
+  `policy/managedLimits.ts` の Serve 検査（fail-closed）へ流用しない。
+
 ## upstream の取り込み手順
 
 定期実行（T3 の scheduled task）は、この手順に従います。束縛したスレッドへ、実行ごとに新しいセッションで投稿されます。

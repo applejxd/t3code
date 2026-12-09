@@ -110,6 +110,7 @@ function withProcessEnv<A, E, R>(
 function runShellEnvironment(input: {
   readonly env: NodeJS.ProcessEnv;
   readonly platform: NodeJS.Platform;
+  readonly loadWindowsProfile?: boolean;
   readonly userShell?: string;
   readonly stateDir?: string;
   readonly use?: (
@@ -168,7 +169,24 @@ function runShellEnvironment(input: {
         shell: input.userShell ?? null,
       }),
     ),
-    () => withProcessEnv(input.env, program),
+    () =>
+      withProcessEnv(
+        input.env,
+        Effect.acquireUseRelease(
+          Effect.sync(() => {
+            const previous = input.env.T3CODE_LOAD_POWERSHELL_PROFILE;
+            if (input.platform === "win32" && input.loadWindowsProfile !== false)
+              input.env.T3CODE_LOAD_POWERSHELL_PROFILE = "1";
+            return previous;
+          }),
+          () => program,
+          (previous) =>
+            Effect.sync(() => {
+              if (previous === undefined) delete input.env.T3CODE_LOAD_POWERSHELL_PROFILE;
+              else input.env.T3CODE_LOAD_POWERSHELL_PROFILE = previous;
+            }),
+        ),
+      ),
     (spy) => Effect.sync(() => spy.mockRestore()),
   );
 }
@@ -776,6 +794,23 @@ describe("DesktopShellEnvironment", () => {
           assert.equal(env.PATH, testCase.expected(home));
         }
       }).pipe(Effect.scoped, Effect.provide(NodeServices.layer)),
+  );
+
+  it.effect("accepts inherited Windows PATH without running a shell by default", () =>
+    Effect.gen(function* () {
+      const env: NodeJS.ProcessEnv = { PATH: "C:\\Windows\\System32" };
+      assert.isTrue(
+        yield* runShellEnvironment({
+          platform: "win32",
+          env,
+          loadWindowsProfile: false,
+          handler: () => {
+            throw new Error("unexpected shell launch");
+          },
+        }),
+      );
+      assert.deepEqual(env, { PATH: "C:\\Windows\\System32" });
+    }),
   );
 
   it.effect("loads PowerShell profile environment on Windows", () =>

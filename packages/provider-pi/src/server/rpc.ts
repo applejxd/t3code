@@ -17,6 +17,7 @@ import * as Stream from "effect/Stream";
 import * as ChildProcess from "effect/process/ChildProcess";
 import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
 import * as HostProcess from "@t3tools/shared/HostProcess";
+import { WindowsSpawnHint } from "@t3tools/shared/processAdmission";
 import { resolveSpawnCommand, SpawnExecutableResolution } from "@t3tools/shared/shell";
 import {
   MAX_TOOL_OUTPUT_IMAGES,
@@ -128,6 +129,7 @@ export function resolvePiModelSlug(
 }
 
 export interface PiRpcSpawnOptions {
+  readonly probe?: "short-fg" | "short-bg";
   readonly command: string;
   readonly args: ReadonlyArray<string>;
   readonly cwd: string | undefined;
@@ -473,11 +475,13 @@ export const makePiRpcConnection = Effect.fnUntraced(function* (options: PiRpcSp
         extendEnv: false,
         shell: spawnCommand.shell,
         detached: platform !== "win32",
+        windowsHide: true,
         // On stdin EOF Pi quits without its SIGTERM handler, so the later SIGTERM kills it mid-cleanup.
         stdin: { stream: "pipe", endOnDone: false },
       }),
     )
     .pipe(
+      Effect.provideService(WindowsSpawnHint, { kind: options.probe ?? "live-session" }),
       Effect.mapError((cause) => new PiRpcError({ operation: "spawn", cause })),
       // Register teardown right after spawn so LIFO runs bounded teardown ahead of Effect's kill.
       Effect.tap((handle) =>

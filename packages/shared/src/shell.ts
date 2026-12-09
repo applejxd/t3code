@@ -1441,6 +1441,7 @@ function mergeWindowsEnv(
 
 export const resolveWindowsEnvironment = Effect.fn("shell.resolveWindowsEnvironment")(function* (
   env: NodeJS.ProcessEnv,
+  options?: { readonly loadProfile?: boolean },
 ): Effect.fn.Return<Partial<NodeJS.ProcessEnv>, never, FileSystem.FileSystem | Path.Path> {
   const readEnvironment = yield* WindowsShellEnvironment;
   const commandAvailable = yield* CommandAvailability;
@@ -1452,7 +1453,7 @@ export const resolveWindowsEnvironment = Effect.fn("shell.resolveWindowsEnvironm
   const baselinePatch: Partial<NodeJS.ProcessEnv> = baselinePath ? { PATH: baselinePath } : {};
   const baselineEnv = mergeWindowsEnv(env, baselinePatch);
 
-  if (yield* commandAvailable("node", { env: baselineEnv })) {
+  if (options?.loadProfile === false || (yield* commandAvailable("node", { env: baselineEnv }))) {
     return baselinePatch;
   }
 

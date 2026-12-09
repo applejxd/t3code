@@ -284,7 +284,7 @@ const makeRegistry = Effect.fn("makeSourceControlProviderRegistry")(function* (i
     {
       capacity: UNKNOWN_REMOTE_CACHE_CAPACITY,
       timeToLive: (exit) =>
-        Exit.isSuccess(exit) && exit.value.settled ? UNKNOWN_REMOTE_CACHE_TTL : Duration.zero,
+        Exit.isSuccess(exit) && exit.value.settled ? UNKNOWN_REMOTE_CACHE_TTL : Duration.seconds(3),
     },
   );
   const settingsChanges = yield* serverSettings.subscribeChanges;
@@ -397,7 +397,7 @@ const makeRegistry = Effect.fn("makeSourceControlProviderRegistry")(function* (i
               process,
               cwd: config.cwd,
             }),
-          { concurrency: "unbounded" },
+          { concurrency: 1 },
         ),
       ),
       // A CLI installed or signed in since the last check may claim a remote no forge claimed.

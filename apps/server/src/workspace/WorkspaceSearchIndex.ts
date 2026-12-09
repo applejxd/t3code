@@ -39,6 +39,7 @@ import { PROJECT_FAVICON_EXTENSIONS, isProjectFaviconPath } from "@t3tools/share
 import { scoreSubsequenceMatch } from "@t3tools/shared/searchRanking";
 
 import * as VcsProcess from "../vcs/VcsProcess.ts";
+import { hasGitRepositoryCandidate } from "@t3tools/shared/gitRepositoryCandidate";
 import { type IgnoreDecision, type IgnoreFile, parseIgnoreFile } from "./IgnorePatterns.ts";
 
 // fff-node's native library stays external; single-executables require disk packages instead of importing them.
@@ -956,6 +957,7 @@ function isIgnoredPath(
 const createFinder = Effect.fn("WorkspaceSearchIndex.createFinder")(function* (
   cwd: string,
   variant: WorkspaceSearchIndexVariant,
+  hostIsWindows: boolean,
 ) {
   const result = yield* Effect.try({
     try: () =>
@@ -963,7 +965,7 @@ const createFinder = Effect.fn("WorkspaceSearchIndex.createFinder")(function* (
         basePath: cwd,
         disableMmapCache: true,
         // Content indexing costs CPU/memory; path-only consumers use the lightweight index.
-        disableContentIndexing: variant !== "content",
+        disableContentIndexing: variant !== "content" || hostIsWindows,
         aiMode: false,
       }),
     catch: (cause) =>
@@ -1011,7 +1013,7 @@ export const make = Effect.fn("WorkspaceSearchIndex.make")(function* (
   const hostIsWindows = yield* HostProcess.isWindows;
   const fileSystem = yield* FileSystem.FileSystem;
   const path = yield* Path.Path;
-  const finder = yield* Effect.acquireRelease(createFinder(cwd, variant), (finder) =>
+  const finder = yield* Effect.acquireRelease(createFinder(cwd, variant, hostIsWindows), (finder) =>
     Effect.try({
       try: () => finder.destroy(),
       catch: (cause) => new WorkspaceSearchIndexDestroyFailed({ cwd, cause }),
@@ -1020,7 +1022,8 @@ export const make = Effect.fn("WorkspaceSearchIndex.make")(function* (
   let initialScanTimedOut = false;
   // The content index reads every file, which takes minutes where antivirus scans each open,
   // so content searches do not wait for it; git grep answers until it is ready.
-  let contentIndexPending = variant === "content";
+  let contentIndexPending = variant === "content" && !hostIsWindows;
+  const contentReads = yield* Semaphore.make(1);
   const vcsProcess = yield* VcsProcess.VcsProcess;
 
   /** The nearest `.ignore` with a pattern matching `relativePath` itself decides. */
@@ -1060,7 +1063,10 @@ export const make = Effect.fn("WorkspaceSearchIndex.make")(function* (
     const decide = makeIgnoreFileDecider();
     const ignored = new Set<string>();
     const reincluded: string[] = [];
-    for (const entry of yield* listGitIgnoredPaths(vcsProcess, cwd, hostIsWindows)) {
+    const entries = (yield* hasGitRepositoryCandidate(fileSystem, path, cwd))
+      ? yield* listGitIgnoredPaths(vcsProcess, cwd, hostIsWindows)
+      : [];
+    for (const entry of entries) {
       const relativePath = trimDirectorySeparator(entry);
       if ((yield* decide(relativePath, entry.endsWith("/"))) !== "included") {
         ignored.add(relativePath);
@@ -1142,6 +1148,7 @@ export const make = Effect.fn("WorkspaceSearchIndex.make")(function* (
       readonly wholeWord: boolean;
     },
   ) {
+    if (!(yield* hasGitRepositoryCandidate(fileSystem, path, cwd))) return Option.none();
     const grep = (extraArgs: ReadonlyArray<string>, pathspecs: ReadonlyArray<string>) =>
       vcsProcess.run({
         operation: "WorkspaceSearchIndex.gitGrep",
@@ -1341,7 +1348,7 @@ export const make = Effect.fn("WorkspaceSearchIndex.make")(function* (
     execute: () => Promise<Result<A>>,
   ): Effect.fn.Return<A, WorkspaceSearchIndexSearchFailed> {
     // fff's searches wait on its picker lock, which its watcher can hold for minutes.
-    const result = yield* Effect.tryPromise({
+    const call = Effect.tryPromise({
       try: execute,
       catch: (cause) =>
         new WorkspaceSearchIndexSearchFailed({
@@ -1352,6 +1359,10 @@ export const make = Effect.fn("WorkspaceSearchIndex.make")(function* (
           cause,
         }),
     });
+    // ネイティブ走査は JS 側で中断しても止まらないため、完了まで物理枠を保持する。
+    const result = yield* hostIsWindows && operation === "grep"
+      ? contentReads.withPermit(Effect.uninterruptible(call))
+      : call;
     if (!result.ok) {
       return yield* new WorkspaceSearchIndexSearchFailed({
         cwd,
@@ -1399,6 +1410,7 @@ export const make = Effect.fn("WorkspaceSearchIndex.make")(function* (
       (entry) => `./${repository ? entry.path.slice(repository.length + 1) : entry.path}`,
     );
     const repositoryCwd = path.join(cwd, repository);
+    if (!(yield* hasGitRepositoryCandidate(fileSystem, path, repositoryCwd))) return [];
     const result = yield* vcsProcess
       .run({
         operation: "WorkspaceSearchIndex.listGitIgnored",

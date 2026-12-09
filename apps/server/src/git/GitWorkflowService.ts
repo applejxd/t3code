@@ -1,9 +1,8 @@
+import * as Cache from "effect/Cache";
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
-import * as Option from "effect/Option";
 import * as FileSystem from "effect/FileSystem";
-import * as Path from "effect/Path";
 
 import {
   GitManagerError,
@@ -35,7 +34,6 @@ import {
 import { trimAsciiWhitespace } from "@t3tools/contracts";
 import * as GitManager from "./GitManager.ts";
 import * as GitVcsDriver from "../vcs/GitVcsDriver.ts";
-import { hasGitRepositoryCandidate } from "../vcs/GitVcsDriverCore.ts";
 import * as VcsDriverRegistry from "../vcs/VcsDriverRegistry.ts";
 import { withWorkspaceLease } from "../workspace/workspaceLease.ts";
 
@@ -79,7 +77,7 @@ export class GitWorkflowService extends Context.Service<
     readonly readRefSnapshot: GitVcsDriver.GitVcsDriver["Service"]["readRefSnapshot"];
     readonly invalidateStatus: (cwd: string) => Effect.Effect<void, never>;
     /** The checkout's own HEAD file, inside a linked worktree's admin directory when there is one. */
-    readonly headPath: (cwd: string) => Effect.Effect<string | null, never>;
+    readonly headPath: (cwd: string) => Effect.Effect<string | null, GitManagerServiceError>;
     readonly pullCurrentBranch: (cwd: string) => Effect.Effect<VcsPullResult, GitCommandError>;
     readonly runStackedAction: (
       input: GitRunStackedActionInput,
@@ -212,7 +210,43 @@ export const make = Effect.gen(function* () {
   const git = yield* GitVcsDriver.GitVcsDriver;
   const gitManager = yield* GitManager.GitManager;
   const fileSystem = yield* FileSystem.FileSystem;
-  const pathOption = yield* Effect.serviceOption(Path.Path);
+  const readHeadPath = Effect.fn("GitWorkflowService.readHeadPath")(function* (cwd: string) {
+    const operation = "GitWorkflowService.headPath";
+    const result = yield* git.execute({
+      operation,
+      cwd,
+      args: ["rev-parse", "--path-format=absolute", "--git-path", "HEAD"],
+      timeoutMs: 5_000,
+    });
+    const path = result.stdout.replace(/\r?\n$/u, "");
+    if (!path)
+      return yield* new GitCommandError({
+        operation,
+        cwd,
+        command: "git rev-parse",
+        detail: "Git did not report the checkout's HEAD path.",
+      });
+    return path;
+  });
+  const headPaths = yield* Cache.makeWith(
+    (key: string) => readHeadPath(key.slice(0, key.indexOf("\0"))),
+    { capacity: 512, timeToLive: (exit) => (exit._tag === "Success" ? "5 minutes" : "3 seconds") },
+  );
+  const getHeadPath = Effect.fn("GitWorkflowService.getHeadPath")(function* (cwd: string) {
+    const handle = yield* registry.detectVerified({ cwd }).pipe(
+      Effect.mapError(
+        (cause) =>
+          new GitManagerError({
+            operation: "GitWorkflowService.headPath",
+            cwd,
+            detail: "Failed to verify the repository before reading HEAD.",
+            cause,
+          }),
+      ),
+    );
+    if (handle === null) return null;
+    return yield* Cache.get(headPaths, `${cwd}\0${handle.layoutToken}`);
+  });
 
   // Nested projects and path aliases must share the checkout's branch-mutation lease.
   const withCheckoutLease = <A, E, R>(rootPath: string, effect: Effect.Effect<A, E, R>) =>
@@ -378,9 +412,9 @@ export const make = Effect.gen(function* () {
       );
     }),
     currentBranch: Effect.fn("GitWorkflowService.currentBranch")(function* (cwd) {
-      if (!(yield* detectGitRepositoryForStatus("GitWorkflowService.currentBranch", cwd))) {
+      if (!(yield* detectGitRepositoryForStatus("GitWorkflowService.currentBranch", cwd)))
         return null;
-      }
+      // Git rechecks protected config such as safe.directory before interpreting HEAD.
       const result = yield* git.execute({
         operation: "GitWorkflowService.currentBranch",
         cwd,
@@ -427,29 +461,7 @@ export const make = Effect.gen(function* () {
     readStatusPoll: git.readStatusPoll,
     readRefSnapshot: git.readRefSnapshot,
     invalidateStatus: gitManager.invalidateStatus,
-    headPath: Effect.fn("GitWorkflowService.headPath")(function* (cwd) {
-      // Clients keep watching threads whose worktree was removed; spawning there fails noisily.
-      if (!(yield* fileSystem.exists(cwd).pipe(Effect.orElseSucceed(() => true)))) return null;
-      if (
-        Option.isSome(pathOption) &&
-        !(yield* hasGitRepositoryCandidate(fileSystem, pathOption.value, cwd).pipe(
-          Effect.orElseSucceed(() => true),
-        ))
-      ) {
-        return null;
-      }
-      return yield* git
-        .execute({
-          operation: "GitWorkflowService.headPath",
-          cwd,
-          args: ["rev-parse", "--path-format=absolute", "--git-path", "HEAD"],
-          allowNonZeroExit: true,
-        })
-        .pipe(
-          Effect.map((result) => (result.exitCode === 0 ? result.stdout.trim() || null : null)),
-          Effect.orElseSucceed(() => null),
-        );
-    }),
+    headPath: getHeadPath,
     pullCurrentBranch: Effect.fn("GitWorkflowService.pullCurrentBranch")(function (cwd) {
       return ensureGitCommand("GitWorkflowService.pullCurrentBranch", cwd).pipe(
         Effect.andThen(git.pullCurrentBranch(cwd)),

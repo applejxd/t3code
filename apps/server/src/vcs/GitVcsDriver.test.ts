@@ -24,7 +24,7 @@ import { gitCommandDuration, gitCommandsTotal } from "../observability/Metrics.t
 import * as ProcessLauncher from "../process/ProcessLauncher.ts";
 import * as ProcessRunner from "../processRunner.ts";
 import * as GitVcsDriver from "./GitVcsDriver.ts";
-import { hasGitRepositoryCandidate } from "./GitVcsDriverCore.ts";
+import { hasGitRepositoryCandidate } from "@t3tools/shared/gitRepositoryCandidate";
 import * as VcsProcess from "./VcsProcess.ts";
 import { runVcsDriverContractSuite } from "./testing/VcsDriverContractHarness.ts";
 

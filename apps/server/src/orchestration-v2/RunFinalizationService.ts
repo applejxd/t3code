@@ -122,6 +122,7 @@ export const layerObserver = Layer.effect(
     const pullRequestLookups = yield* FiberMap.make<string>();
     const repositoryRefreshes = yield* FiberMap.make<ThreadId>();
     const identityRefreshes = yield* FiberMap.make<ProjectId>();
+    const passiveRefreshes = yield* FiberMap.make<string>();
     // A turn can add the first remote (`git remote add`, `gh repo create --push`), which the
     // enrichment and resolver caches would otherwise keep reporting as missing for a minute.
     const refreshMissingRepositoryIdentity = Effect.fn(
@@ -169,10 +170,8 @@ export const layerObserver = Layer.effect(
       }),
       refresh: Effect.fn("RunFinalizationService.refresh")(
         function* ({ cwd, threadId, runId }) {
-          const [, local] = yield* Effect.all(
-            [workspaceEntries.refresh(cwd, "passive"), vcsStatus.refreshLocalStatus(cwd)],
-            { concurrency: "unbounded" },
-          );
+          yield* workspaceEntries.refresh(cwd, "passive").pipe(FiberMap.run(passiveRefreshes, cwd));
+          const local = yield* vcsStatus.refreshLocalStatus(cwd);
           const thread = yield* projections.getThreadShell(threadId);
           if (!thread) return;
           // Forge discovery probes can take seconds; like the PR lookup, the next turn must not wait.

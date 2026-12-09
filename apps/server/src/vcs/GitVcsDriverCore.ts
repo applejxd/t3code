@@ -68,6 +68,9 @@ import {
   unsetInheritedRepositoryEnv,
   WORKSPACE_GIT_HARDENED_CONFIG_ARGS,
 } from "./VcsProcess.ts";
+import { WindowsSpawnHint } from "@t3tools/shared/processAdmission";
+import { windowsGitCheckout } from "./WindowsGitCheckout.ts";
+import { hasGitRepositoryCandidate } from "@t3tools/shared/gitRepositoryCandidate";
 import { makeWorktreeCheckoutCache } from "./worktreeCheckoutCache.ts";
 import { removeLinkedWorktree, WORKTREE_REMOVE_TIMEOUT_MS } from "./worktreeRemoval.ts";
 import { resolveWorktreesDirectory } from "../worktreesDirectory.ts";
@@ -775,99 +778,6 @@ export function isNonRepositoryGitStderr(stderr: string): boolean {
   return NON_REPOSITORY_STDERR_PHRASES.some((phrase) => normalized.includes(phrase));
 }
 
-const GIT_REPOSITORY_ENV_OVERRIDES = new Set([
-  "GIT_DIR",
-  "GIT_WORK_TREE",
-  "GIT_COMMON_DIR",
-  "GIT_INDEX_FILE",
-  "GIT_OBJECT_DIRECTORY",
-  "GIT_ALTERNATE_OBJECT_DIRECTORIES",
-]);
-
-const BARE_REPOSITORY_MARKERS = ["objects", "refs", "reftable", "commondir", "config"] as const;
-
-function hasExplicitGitRepositoryEnv(
-  env: NodeJS.ProcessEnv | undefined,
-  platform: NodeJS.Platform,
-): boolean {
-  if (!env) return false;
-  for (const [key, value] of Object.entries(env)) {
-    if (value === undefined || value === "") continue;
-    const normalized = platform === "win32" ? key.toUpperCase() : key;
-    if (GIT_REPOSITORY_ENV_OVERRIDES.has(normalized)) return true;
-  }
-  return false;
-}
-
-/**
- * Conservative filesystem precheck so non-Git directories (such as `.t3/scratch/...`) skip
- * repeated `git` spawns. Both `VcsProcess` and `GitVcsDriverCore` strip ambient `GIT_DIR` /
- * `GIT_WORK_TREE` via `unsetInheritedRepositoryEnv`, so only explicit per-call `env` overrides,
- * ancestor `.git` entries (dir, file, or symlink), or bare/gitdir `HEAD` markers can select a repo.
- */
-export const hasGitRepositoryCandidate = Effect.fnUntraced(function* (
-  fileSystem: FileSystem.FileSystem,
-  path: Path.Path,
-  cwd: string,
-  env?: NodeJS.ProcessEnv,
-): Effect.fn.Return<boolean> {
-  const hostPlatform = yield* HostProcess.Platform;
-  if (hasExplicitGitRepositoryEnv(env, hostPlatform)) return true;
-
-  const entryPresentOrUnreadable = (target: string) =>
-    fileSystem.lstat(target).pipe(
-      Effect.as(true),
-      Effect.catchCause((cause) => {
-        const failure = Cause.squash(cause);
-        return Effect.succeed(
-          !PlatformError.isPlatformError(failure) || failure.reason._tag !== "NotFound",
-        );
-      }),
-    );
-
-  const cwdInfo = yield* fileSystem.stat(cwd).pipe(
-    Effect.map((info) => ({ present: true as const, isDir: info.type === "Directory" })),
-    Effect.catchCause((cause) => {
-      const failure = Cause.squash(cause);
-      return Effect.succeed(
-        PlatformError.isPlatformError(failure) && failure.reason._tag === "NotFound"
-          ? { present: false as const, isDir: false }
-          : { present: true as const, isDir: true },
-      );
-    }),
-  );
-  if (!cwdInfo.present) return false;
-  if (!cwdInfo.isDir) return true;
-
-  const resolvedCwd = path.resolve(cwd);
-  const physicalCwd = yield* fileSystem
-    .realPath(resolvedCwd)
-    .pipe(Effect.orElseSucceed(() => resolvedCwd));
-  const rootsToWalk = physicalCwd === resolvedCwd ? [physicalCwd] : [physicalCwd, resolvedCwd];
-  const checked = new Set<string>();
-
-  for (const startDir of rootsToWalk) {
-    let current = startDir;
-    while (!checked.has(current)) {
-      checked.add(current);
-      if (yield* entryPresentOrUnreadable(path.join(current, ".git"))) {
-        return true;
-      }
-      if (yield* entryPresentOrUnreadable(path.join(current, "HEAD"))) {
-        for (const marker of BARE_REPOSITORY_MARKERS) {
-          if (yield* entryPresentOrUnreadable(path.join(current, marker))) {
-            return true;
-          }
-        }
-      }
-      const parent = path.dirname(current);
-      if (parent === current) break;
-      current = parent;
-    }
-  }
-
-  return false;
-});
 const UNTRACKED_FILES_SHOWN_CONFIG_VALUES = new Set(["normal", "all", "true", "yes", "on", "1"]);
 function untrackedFilesHiddenByConfig(value: string | null): boolean {
   return value !== null && !UNTRACKED_FILES_SHOWN_CONFIG_VALUES.has(value.toLowerCase());
@@ -1676,6 +1586,16 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
         // cmd wrappers truncate multiline commits; leave git.cmd handling to Node lookup.
         const executable = resolved.shell ? "git" : resolved.command;
         const postExitDrain = yield* makePostExitStreamDrain();
+        const background = yield* GitVcsDriver.BackgroundGitWork;
+        const longWrite =
+          timeoutMs === null ||
+          timeoutMs > DEFAULT_TIMEOUT_MS ||
+          input.pushes === true ||
+          ["clone", "pull", "fetch", "push"].includes(input.args[0] ?? "");
+        const checkout =
+          hostPlatform === "win32"
+            ? yield* windowsGitCheckout(fileSystem, path, commandInput.cwd, spawnArgs, spawnEnv)
+            : undefined;
         const child = yield* commandSpawner
           .spawn(
             ChildProcess.make(executable, spawnArgs, {
@@ -1689,6 +1609,10 @@ export const makeGitVcsDriverCore = Effect.fn("makeGitVcsDriverCore")(function* 
             }),
           )
           .pipe(
+            Effect.provideService(WindowsSpawnHint, {
+              kind: longWrite ? "long-write" : background ? "short-bg" : "short-fg",
+              ...(checkout === undefined ? {} : { checkout }),
+            }),
             Effect.mapError(spawnError),
             // Synchronous spawn throws (such as E2BIG) arrive as defects.
             Effect.catchDefect((cause) => Effect.fail(spawnError(cause))),

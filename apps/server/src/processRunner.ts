@@ -18,6 +18,9 @@ import {
   type CollectedUint8StreamText,
   type PostExitStreamDrain,
 } from "@t3tools/provider-core/server/collectStreamText";
+import * as HostProcess from "@t3tools/shared/HostProcess";
+
+import { WindowsSpawnHint } from "@t3tools/shared/processAdmission";
 
 export interface ProcessRunInput {
   readonly command: string;
@@ -294,6 +297,14 @@ const runProcessCore = Effect.fn("processRunner.runProcessCore")(function* (
     });
 
   const postExitDrain = yield* makePostExitStreamDrain(input.postExitDrainGrace);
+  const platform = yield* HostProcess.Platform;
+  const hint = (yield* WindowsSpawnHint) ?? { kind: "short-fg" as const };
+  let dispatched = false;
+  const notifyStart = () => {
+    if (dispatched) return;
+    dispatched = true;
+    input.onSpawn?.();
+  };
   const spawn = spawner
     .spawn(
       ChildProcess.make(spawnCommand.command, spawnCommand.args, {
@@ -309,6 +320,10 @@ const runProcessCore = Effect.fn("processRunner.runProcessCore")(function* (
       }),
     )
     .pipe(
+      Effect.provideService(WindowsSpawnHint, {
+        ...hint,
+        ...(input.onSpawn !== undefined ? { onDispatch: notifyStart } : {}),
+      }),
       Effect.mapError(toSpawnError),
       // Synchronous spawn throws arrive as defects; recover them too so callers see typed spawn failures.
       Effect.catchDefect((cause) => Effect.fail(toSpawnError(cause))),
@@ -316,8 +331,8 @@ const runProcessCore = Effect.fn("processRunner.runProcessCore")(function* (
   const child = yield* input.onSpawn === undefined
     ? spawn
     : spawn.pipe(
-        Effect.tap(() => Effect.sync(() => input.onSpawn?.())),
-        Effect.uninterruptible,
+        Effect.tap(() => Effect.sync(notifyStart)),
+        platform === "win32" ? (effect) => effect : Effect.uninterruptible,
       );
 
   const stdin = input.stdin;

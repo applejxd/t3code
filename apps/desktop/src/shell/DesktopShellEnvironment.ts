@@ -763,6 +763,8 @@ export const make = Effect.gen(function* () {
   };
   stripAppImagePaths(env);
   const inherited = { ...env };
+  const windowsInheritedOnly =
+    environment.platform === "win32" && env.T3CODE_LOAD_POWERSHELL_PROFILE !== "1";
   const key = encodeCacheKey([
     environment.platform,
     environment.homeDirectory,
@@ -889,6 +891,12 @@ export const make = Effect.gen(function* () {
   );
   const installIntoProcess = yield* Effect.cached(
     Effect.gen(function* () {
+      if (windowsInheritedOnly) {
+        // Windows レジストリ分はサーバーが Win32 API で補う。旧 profile キャッシュは適用しない。
+        yield* Deferred.succeed(discovered, { prepared: true, fromUserShell: false });
+        yield* Deferred.succeed(settledDiscovery, undefined);
+        return true;
+      }
       const cache = yield* fileSystem
         .readFileString(cachePath)
         .pipe(Effect.flatMap(decodeCache), Effect.option);

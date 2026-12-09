@@ -5,6 +5,8 @@ import { readTailscaleSshEnabled, readTailscaleStatus } from "@t3tools/tailscale
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
+import * as Option from "effect/Option";
+import * as TailscaleDiagnostics from "./TailscaleDiagnostics.ts";
 import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
 
 import { makeStaleWhileRevalidate } from "./staleWhileRevalidate.ts";
@@ -25,6 +27,10 @@ export class RemoteOpenTargets extends Context.Service<
 export const make = Effect.gen(function* () {
   const spawner = yield* ChildProcessSpawner.ChildProcessSpawner;
   const net = yield* NetService.NetService;
+  const diagnostics = yield* Effect.serviceOption(TailscaleDiagnostics.TailscaleDiagnostics);
+  const status = Option.isSome(diagnostics)
+    ? diagnostics.value.status
+    : readTailscaleStatus.pipe(Effect.orElseSucceed(() => null));
 
   const discoverTargets = Effect.gen(function* () {
     // Check both loopback families: sshd can be bound IPv6-only.
@@ -35,8 +41,7 @@ export const make = Effect.gen(function* () {
     );
     const username = yield* HostProcess.Username;
 
-    const tailscaleStatus = yield* readTailscaleStatus.pipe(
-      Effect.orElseSucceed(() => null),
+    const tailscaleStatus = yield* status.pipe(
       Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, spawner),
     );
     const magicDnsName =

@@ -21,7 +21,12 @@ export function useSettingsSectionPrefetch() {
   const peerLinkHosts = usePeerLinkHosts();
   return (to: SettingsPath) => {
     void router.preloadRoute({ to });
-    if (to === "/settings/source-control" && environment?.connection.phase === "connected") {
+    if (
+      to === "/settings/source-control" &&
+      environment?.connection.phase === "connected" &&
+      environment.serverConfig !== null &&
+      environment.serverConfig.environment.platform.os !== "windows"
+    ) {
       const input = { environmentId: environment.environmentId, input: {} };
       registry.mount(sourceControlEnvironment.discovery(input))();
     }

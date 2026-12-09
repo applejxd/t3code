@@ -18,9 +18,11 @@ import * as Sink from "effect/Sink";
 import * as Stream from "effect/Stream";
 import { ChildProcess, ChildProcessSpawner } from "effect/process";
 import * as HostProcess from "@t3tools/shared/HostProcess";
+import { WindowsSpawnHint } from "@t3tools/shared/processAdmission";
 import { SpawnExecutableResolution } from "@t3tools/shared/shell";
 
 import * as ProcessLauncher from "./process/ProcessLauncher.ts";
+import * as SpawnWorker from "./process/SpawnWorker.ts";
 import * as ProcessRunner from "./processRunner.ts";
 
 type ChildProcessCommand = {
@@ -241,6 +243,66 @@ const expectHelperPid = (stdout: string) => {
 };
 
 describe("ProcessRunner.layer", () => {
+  it.live(
+    "returns the Windows background lane after draining a leader whose descendant holds stdio",
+    () =>
+      Effect.gen(function* () {
+        const runner = yield* ProcessRunner.ProcessRunner;
+        let grandchildPid = 0;
+        yield* Effect.addFinalizer(() =>
+          Effect.sync(() => {
+            if (grandchildPid > 0) {
+              try {
+                process.kill(grandchildPid, "SIGKILL");
+              } catch {}
+            }
+          }),
+        );
+        const result = yield* runner.run({
+          command: process.execPath,
+          args: [
+            "-e",
+            `const {spawn} = require('node:child_process');
+          const fs = require('node:fs');
+          const child = spawn(process.execPath, ['-e', 'setInterval(() => {}, 1000)'], {
+            detached: true,
+            stdio: ['ignore', 1, 2],
+          });
+          child.unref();
+          fs.writeSync(1, String(child.pid));
+          fs.writeSync(2, 'leader stderr');
+          process.exit(0);`,
+          ],
+          onStdoutChunk: (bytes) => {
+            grandchildPid = Number(new TextDecoder().decode(bytes));
+          },
+          postExitDrainGrace: "10 millis",
+        });
+        expect(grandchildPid).toBeGreaterThan(0);
+        expect(result).toMatchObject({
+          code: 0,
+          stdout: String(grandchildPid),
+          stderr: "leader stderr",
+        });
+        expect(process.kill(grandchildPid, 0)).toBe(true);
+        const next = yield* runner.run({
+          command: process.execPath,
+          args: ["-e", "process.stdout.write('next')"],
+        });
+        expect(next).toMatchObject({ code: 0, stdout: "next" });
+      }).pipe(
+        Effect.scoped,
+        Effect.provide(
+          ProcessRunner.layer.pipe(
+            Layer.provide(SpawnWorker.layer),
+            Layer.provide(NodeServices.layer),
+          ),
+        ),
+        Effect.provideService(HostProcess.Platform, "win32"),
+        Effect.provideService(WindowsSpawnHint, { kind: "short-bg" }),
+      ),
+  );
+
   // Forking the server for every git call stalls its event loop in proportion to its RSS.
   it.live.skipIf(HostProcess.Platform.defaultValue() !== "linux")(
     "launches commands from a helper process instead of forking the server",

@@ -5,6 +5,7 @@ import * as Clock from "effect/Clock";
 import * as Context from "effect/Context";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
+import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Path from "effect/Path";
@@ -30,6 +31,7 @@ import { normalizeSearchQuery, PATH_QUERY_PREFIX_PATTERN } from "@t3tools/shared
 
 import { expandHomePath } from "@t3tools/provider-core/server/pathExpansion";
 import * as VcsProcess from "../vcs/VcsProcess.ts";
+import { hasGitRepositoryCandidate } from "@t3tools/shared/gitRepositoryCandidate";
 import * as WorkspacePaths from "./WorkspacePaths.ts";
 import * as WorkspaceSearchIndex from "./WorkspaceSearchIndex.ts";
 
@@ -164,6 +166,7 @@ const MAX_PENDING_SYMLINK_TARGET_STATS = 2;
 /** @public */
 export const make = Effect.gen(function* () {
   const path = yield* Path.Path;
+  const fileSystem = yield* FileSystem.FileSystem;
   const workspacePaths = yield* WorkspacePaths.WorkspacePaths;
   const workspaceSearchIndexes = yield* WorkspaceSearchIndex.WorkspaceSearchIndexMap;
   let pendingSymlinkTargetStats = 0;
@@ -368,6 +371,7 @@ export const make = Effect.gen(function* () {
     ) {
       return [];
     }
+    if (!(yield* hasGitRepositoryCandidate(fileSystem, path, cwd))) return [];
     const listWorktrees = (args: ReadonlyArray<string>) =>
       vcsProcess
         .run({
@@ -541,8 +545,15 @@ export const make = Effect.gen(function* () {
           },
           catch: toError,
         });
-        let gitRoot = "";
-        let gitPrefix = "";
+        const parentHasCandidate = yield* hasGitRepositoryCandidate(
+          fileSystem,
+          path,
+          normalizedCwd,
+        );
+        if (!parentHasCandidate && nestedGitRoots.length === 0)
+          return { entries, truncated: false };
+        let gitRoot = parentHasCandidate ? "" : nestedGitRoots.at(-1)!;
+        let gitPrefix = gitRoot === "" ? "" : `${gitRoot}/`;
         // stdin avoids argument limits; ignore classification is optional without git/repositories.
         // ./ avoids leading : pathspec magic; check-ignore rejects --literal-pathspecs.
         const checkIgnore = (paths: ReadonlyArray<string>) =>
@@ -559,7 +570,7 @@ export const make = Effect.gen(function* () {
             })
             .pipe(Effect.orElseSucceed(() => undefined));
         // Git refuses paths inside a submodule (128) but still answers for nested clones.
-        for (const nestedGitRoot of nestedGitRoots) {
+        for (const nestedGitRoot of parentHasCandidate ? nestedGitRoots : []) {
           if ((yield* checkIgnore([`${nestedGitRoot}/.git`]))?.exitCode !== 128) continue;
           gitRoot = nestedGitRoot;
           gitPrefix = `${gitRoot}/`;
@@ -691,6 +702,9 @@ export const make = Effect.gen(function* () {
     "WorkspaceEntries.listIgnoredFiles",
   )(function* (input) {
     const normalizedCwd = yield* normalizeWorkspaceRoot(input.cwd);
+    if (!(yield* hasGitRepositoryCandidate(fileSystem, path, normalizedCwd))) {
+      return { files: [], truncated: false };
+    }
     // Filter while streaming so files past any output size stay reachable by search,
     // and keep only the first paths in sort order to bound memory.
     const query = input.query?.toLowerCase() ?? "";
