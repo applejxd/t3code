@@ -27,6 +27,7 @@ import { FetchHttpClient, HttpClient } from "effect/http";
 
 import * as BackgroundPolicy from "../background/BackgroundPolicy.ts";
 import * as ProcessLauncher from "../process/ProcessLauncher.ts";
+import { resolveWin32NativeApi } from "../process/win32Native.ts";
 import * as WindowsTcpListeners from "../process/windowsTcpListeners.ts";
 import * as ProcessRunner from "../processRunner.ts";
 import { withoutParentSpan } from "../serverActivation.ts";
@@ -892,11 +893,33 @@ export const make = Effect.gen(function* PortDiscoveryMake() {
     );
     const cachedPids = new Set(cached.map(([pid]) => pid));
     const expiresAtMillis = nowMillis + WINDOWS_PROCESS_NAME_TTL_MS;
+    const nativeApi = yield* resolveWin32NativeApi;
+    let toolhelpNamesByPid: Map<number, string> | null | undefined;
+    const lookupToolhelpName = (pid: number): string | null => {
+      if (Option.isNone(nativeApi)) return null;
+      if (toolhelpNamesByPid === undefined) {
+        const table = nativeApi.value.readProcessTable();
+        toolhelpNamesByPid =
+          table === null
+            ? null
+            : new Map(
+                table.map((entry) => [entry.pid, entry.name.replace(/\.exe$/i, "") || entry.name]),
+              );
+      }
+      return toolhelpNamesByPid?.get(pid) ?? null;
+    };
     const tasklist = windowsSystem32Path(yield* HostProcess.Environment, "tasklist.exe");
     const fetched = yield* Effect.forEach(
       [...pids].filter((pid) => !cachedPids.has(pid)),
-      (pid) =>
-        processRunner
+      (pid) => {
+        if (Option.isSome(nativeApi)) {
+          // Fall back to Toolhelp's process table for protected PIDs where `OpenProcess` is denied,
+          // and cache the result either way so `tasklist.exe` is never spawned on every poll tick.
+          const nativeName =
+            nativeApi.value.readProcessImageName(pid) ?? lookupToolhelpName(pid) ?? null;
+          return Effect.succeed([[pid, { name: nativeName, expiresAtMillis }] as const]);
+        }
+        return processRunner
           .run({
             command: tasklist,
             args: ["/FO", "CSV", "/NH", "/FI", `PID eq ${pid}`],
@@ -915,7 +938,8 @@ export const make = Effect.gen(function* PortDiscoveryMake() {
                   ],
             ),
             Effect.orElseSucceed(() => []),
-          ),
+          );
+      },
       { concurrency: WINDOWS_PROCESS_NAME_CONCURRENCY },
     );
     const names = new Map([...cached, ...fetched.flat()]);
@@ -1015,9 +1039,10 @@ export const make = Effect.gen(function* PortDiscoveryMake() {
       agentsPossible ? withAgentOwners(terminalOwners, pids) : Effect.succeed(terminalOwners);
     if (hostPlatform === "win32") {
       const recoverWindowsProbeFailure = recoverProcessProbeFailure("windows-listeners");
+      const netstat = windowsSystem32Path(yield* HostProcess.Environment, "netstat.exe");
       const listeners = yield* WindowsTcpListeners.queryWindowsTcpListeners(
         processRunner,
-        "netstat.exe",
+        netstat,
       ).pipe(
         Effect.map((snapshot) =>
           snapshot === null ? null : discoveredWindowsListeners(snapshot, terminalOwners),

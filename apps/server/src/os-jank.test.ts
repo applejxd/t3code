@@ -4,11 +4,13 @@ import * as HostProcess from "@t3tools/shared/HostProcess";
 import { CommandAvailability, WindowsShellEnvironment } from "@t3tools/shared/shell";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
+import * as Option from "effect/Option";
 // @effect-diagnostics-next-line nodeBuiltinImport:off -- Observe the existing synchronous shell probe without launching the user's login shell.
 import * as NodeChildProcess from "node:child_process";
 import { assert, vi } from "vite-plus/test";
 
 import { fixPath, refreshWindowsPath } from "./os-jank.ts";
+import { Win32Native, type Win32NativeApi } from "./process/win32Native.ts";
 
 vi.mock("node:child_process", { spy: true });
 
@@ -151,4 +153,39 @@ effectIt.effect("adds a directory an installer wrote to the registry after launc
 
     assert.deepEqual(env, { PATH: `C:\\Tools;C:\\Windows;${installed}` });
   }),
+);
+
+effectIt.effect(
+  "reads Windows PATH from in-process Win32 registry without spawning PowerShell when default reader is active",
+  () =>
+    Effect.acquireUseRelease(
+      Effect.sync(() => vi.spyOn(NodeChildProcess, "execFile")),
+      (execSpy) =>
+        Effect.gen(function* () {
+          const env: NodeJS.ProcessEnv = { Path: "C:\\Windows\\System32" };
+          const mockNative: Win32NativeApi = {
+            readTcpListeners: () => null,
+            readProcessTable: () => null,
+            readProcessImageName: () => null,
+            readFixedDrives: () => null,
+            readEnvironmentVariables: (names) =>
+              names.includes("PATH")
+                ? { PATH: "C:\\Windows\\System32;C:\\Users\\alice\\.local\\bin" }
+                : {},
+          };
+
+          const refreshed = yield* refreshWindowsPath().pipe(
+            Effect.provideService(HostProcess.Platform, "win32"),
+            Effect.provideService(HostProcess.Environment, env),
+            Effect.provideService(Win32Native, Option.some(mockNative)),
+          );
+
+          assert.isTrue(refreshed);
+          assert.deepEqual(env, {
+            PATH: "C:\\Windows\\System32;C:\\Users\\alice\\.local\\bin",
+          });
+          assert.equal(execSpy.mock.calls.length, 0);
+        }),
+      (execSpy) => Effect.sync(() => execSpy.mockRestore()),
+    ),
 );

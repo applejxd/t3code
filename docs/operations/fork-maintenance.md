@@ -322,6 +322,33 @@ fork の重複を消します。意図が反映されていなければ、新し
   - テスト: `ForgejoPullRequestProvider.test.ts`、`ForgejoSourceControlProvider.test.ts`
 - 取り込み時: upstream が `ForgejoPullRequestProvider` に `getCheckLogs` / `rerunChecks` を実装したら upstream を優先して統合判断する。
 
+### 20. Windows でのサブプロセス嵐・PowerShell / netstat 定期起動の Win32 API 化と並列抑制
+
+- 意図: 企業エンドポイントのファイルフック（`ISMCCFHook64.exe` 等）が入る Windows PC で、Pi スレッド起動時や常駐ポーリング中に
+  `git.exe` / `netstat.exe` / `powershell.exe` / `tasklist.exe` が並列多重起動・中断・ブロックして UI が固まるのを防ぐ。
+  1. **インプロセス Win32 API 化**（`apps/server/src/process/win32Native.ts`、既存外部依存 `ffi-rs` を利用）:
+     - `windowsTcpListeners.query`: `iphlpapi.dll` `GetExtendedTcpTable`（IPv4/IPv6）でリスナーを取得し、`netstat.exe` spawn を廃止
+       （フォールバック時も single-flight・直列化・短 TTL キャッシュを適用）。
+     - `terminal.windowsProcessTableSnapshot`: `kernel32.dll` `CreateToolhelp32Snapshot` / `Process32FirstW` / `Process32NextW` で
+       プロセステーブルを取得し、20 秒級タイムアウトを起こす `powershell.exe (Get-CimInstance Win32_Process)` 定期起動を排除
+       （Windows フォールバック時も defect 耐性つき single-flight を適用）。
+     - `refreshWindowsPath` / `fixPath`（`loadProfile: false`）: `advapi32.dll` `RegOpenKeyExW` / `RegQueryValueExW` で
+       `HKLM`・`HKCU` の `Environment`（`REG_EXPAND_SZ` 展開対応）を直接読み、最大 98 秒ブロックしていた PowerShell 起動を回避。
+     - `PortScanner.withWindowsProcessNames`・`HostResources.discoverSubprocessMounts`: それぞれ `QueryFullProcessImageNameW`
+       （保護プロセスも `null` として TTL キャッシュ）と `GetLogicalDrives` / `GetDriveTypeW` / `GetVolumeInformationW` で `tasklist.exe`・`powershell.exe` spawn を回避。
+  2. **Git 解決の single-flight 保護と Windows 並列数抑制**:
+     - `RepositoryIdentityResolver`: `hasGitRepositoryCandidate` による非 Git フォルダ先行スキップ、`refresh: true` 時の in-flight 合流キャッシュ
+       （`Duration.zero` で完了後は残留させない）、タイムアウト結果のネガティブキャッシュ抑止、Windows 限定の `Effect.uninterruptible` 保護・10 秒タイムアウト・git 同時実行数上限（4）・`remote`/`config` 直列化を追加。
+     - `GitVcsDriverCore`・`VcsProcess`: Windows 限定で foreground git 同時実行数を `8 → 4`、`statusFetchProcesses` を `4 → 2` に抑え、
+       共有キャッシュ lookup を `Effect.uninterruptible` で保護（POSIX の挙動は無変更）。
+- 場所:
+  - Win32 helper: `apps/server/src/process/win32Native.ts`、`apps/server/src/process/windowsTcpListeners.ts`
+  - 呼び出し側: `apps/server/src/os-jank.ts`、`apps/server/src/preview/PortScanner.ts`、`apps/server/src/terminal/Manager.ts`、
+    `apps/server/src/resourceTelemetry/HostResources.ts`、`apps/server/src/project/RepositoryIdentityResolver.ts`、
+    `apps/server/src/vcs/{GitVcsDriverCore,VcsProcess}.ts`
+  - テスト: `windowsTcpListeners.test.ts`、`os-jank.test.ts`、`RepositoryIdentityResolver.test.ts`、`Manager.test.ts`
+- 取り込み時: upstream が各箇所をネイティブ API（または `t3-resource-monitor` 等）へ置き換えたら upstream を優先し、重複分を整理する。
+
 ## upstream の取り込み手順
 
 定期実行（T3 の scheduled task）は、この手順に従います。束縛したスレッドへ、実行ごとに新しいセッションで投稿されます。

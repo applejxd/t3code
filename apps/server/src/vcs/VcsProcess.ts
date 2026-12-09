@@ -65,9 +65,9 @@ export class VcsProcess extends Context.Service<
 const DEFAULT_TIMEOUT_MS = 30_000;
 const DEFAULT_MAX_OUTPUT_BYTES = 1_000_000;
 const OUTPUT_TRUNCATED_MARKER = "\n\n[truncated]";
-const VCS_PROCESS_CONCURRENCY = 8;
+const VCS_PROCESS_CONCURRENCY = { posix: 8, win32: 4 } as const;
 // Forge CLIs can take seconds per call; cap them together so git, checkpoints included, keeps slots.
-const NON_GIT_PROCESS_CONCURRENCY = VCS_PROCESS_CONCURRENCY / 2;
+const NON_GIT_PROCESS_CONCURRENCY = { posix: 4, win32: 2 } as const;
 
 /**
  * Background non-git calls, such as the pull request sync sweep's, get slots of their own and take
@@ -239,9 +239,15 @@ const canRetryFullFsync = (stderr: string) =>
 export const make = Effect.gen(function* () {
   const processRunner = yield* ProcessRunner.ProcessRunner;
   const hostPlatform = yield* HostProcess.Platform;
-  const vcsProcesses = yield* Semaphore.make(VCS_PROCESS_CONCURRENCY);
-  const nonGitProcesses = yield* Semaphore.make(NON_GIT_PROCESS_CONCURRENCY);
-  const backgroundProcesses = yield* Semaphore.make(NON_GIT_PROCESS_CONCURRENCY - 1);
+  const vcsConcurrency =
+    hostPlatform === "win32" ? VCS_PROCESS_CONCURRENCY.win32 : VCS_PROCESS_CONCURRENCY.posix;
+  const nonGitConcurrency =
+    hostPlatform === "win32"
+      ? NON_GIT_PROCESS_CONCURRENCY.win32
+      : NON_GIT_PROCESS_CONCURRENCY.posix;
+  const vcsProcesses = yield* Semaphore.make(vcsConcurrency);
+  const nonGitProcesses = yield* Semaphore.make(nonGitConcurrency);
+  const backgroundProcesses = yield* Semaphore.make(Math.max(1, nonGitConcurrency - 1));
   const keyedProcesses = new Map<string, Semaphore.Semaphore>();
   const keyedPermit = (concurrency: NonNullable<VcsProcessInput["concurrency"]>) => {
     let semaphore = keyedProcesses.get(concurrency.key);

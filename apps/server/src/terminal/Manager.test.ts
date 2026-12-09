@@ -49,6 +49,7 @@ import { expect, vi } from "vite-plus/test";
 
 import * as ServerConfig from "../config.ts";
 import * as ProjectionStore from "../orchestration-v2/ProjectionStore.ts";
+import { Win32Native, type Win32NativeApi } from "../process/win32Native.ts";
 import * as ProcessRunner from "../processRunner.ts";
 import * as ServerSettings from "../serverSettings.ts";
 import * as ProjectService from "../project/ProjectService.ts";
@@ -1336,6 +1337,101 @@ it.layer(
         expect(ptyAdapter.processes[0]!.killed).toBe(false);
         yield* manager.close({ threadId: "thread-1" });
       }).pipe(Effect.provide(TestClock.layer())),
+  );
+
+  it.effect("uses in-process Win32 Toolhelp snapshot on Windows without spawning PowerShell", () =>
+    Effect.gen(function* () {
+      let spawns = 0;
+      const runner: ProcessRunner.ProcessRunner["Service"] = {
+        run: () =>
+          Effect.sync(() => {
+            spawns += 1;
+            return {
+              stdout: "",
+              stderr: "",
+              code: ChildProcessSpawner.ExitCode(1),
+              timedOut: false,
+              stdoutTruncated: false,
+              stderrTruncated: false,
+              stdoutInvalidUtf8: false,
+              stderrInvalidUtf8: false,
+            };
+          }),
+      };
+      const mockNative: Win32NativeApi = {
+        readTcpListeners: () => null,
+        readProcessImageName: () => null,
+        readEnvironmentVariables: () => null,
+        readFixedDrives: () => null,
+        readProcessTable: () => [
+          { pid: 9000, ppid: 1, name: "pwsh.exe" },
+          { pid: 9001, ppid: 9000, name: "node.exe" },
+        ],
+      };
+
+      const { manager } = yield* createFallbackManager("win32", runner).pipe(
+        Effect.provideService(Win32Native, Option.some(mockNative)),
+      );
+      yield* manager.open(openInput());
+      expect(yield* manager.hasActiveSubprocess({ threadId: "thread-1" })).toBe(true);
+      expect(spawns).toBe(0);
+      yield* manager.close({ threadId: "thread-1" });
+    }),
+  );
+
+  it.effect(
+    "recovers Windows fallback single-flight after a defect and shares one PowerShell call",
+    () =>
+      Effect.gen(function* () {
+        let calls = 0;
+        const gate = yield* Deferred.make<void>();
+        const runner: ProcessRunner.ProcessRunner["Service"] = {
+          run: () =>
+            Effect.gen(function* () {
+              calls += 1;
+              if (calls === 1) {
+                return yield* Effect.die(new Error("simulated spawn defect"));
+              }
+              yield* Deferred.await(gate);
+              return {
+                stdout: "9000|1|pwsh.exe\n9001|9000|node.exe\n",
+                stderr: "",
+                code: ChildProcessSpawner.ExitCode(0),
+                timedOut: false,
+                stdoutTruncated: false,
+                stderrTruncated: false,
+                stdoutInvalidUtf8: false,
+                stderrInvalidUtf8: false,
+              };
+            }),
+        };
+
+        const { manager } = yield* createFallbackManager("win32", runner).pipe(
+          Effect.provideService(Win32Native, Option.none()),
+        );
+        yield* manager.open(openInput());
+
+        // First call dies inside the runner; single-flight must release and fall back cleanly.
+        expect(yield* manager.hasActiveSubprocess({ threadId: "thread-1" })).toBe(false);
+        expect(calls).toBe(1);
+
+        // Next concurrent calls share a single PowerShell run and succeed once released.
+        const concurrent = yield* Effect.forkChild(
+          Effect.all(
+            [
+              manager.hasActiveSubprocess({ threadId: "thread-1" }),
+              manager.hasActiveSubprocess({ threadId: "thread-1" }),
+            ],
+            { concurrency: "unbounded" },
+          ),
+          { startImmediately: true },
+        );
+        yield* Deferred.succeed(gate, undefined);
+        expect(yield* Fiber.join(concurrent)).toEqual([true, true]);
+        expect(calls).toBe(2);
+
+        yield* manager.close({ threadId: "thread-1" });
+      }),
   );
 
   it.effect.each([
