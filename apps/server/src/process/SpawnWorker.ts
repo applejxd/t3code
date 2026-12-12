@@ -1,4 +1,4 @@
-// @effect-diagnostics nodeBuiltinImport:off globalTimers:off - ワーカーと IPC の回収期限はランタイムと独立させる。
+// oxlint-disable effecttsgo/node-builtin-import, effecttsgo/global-timers -- worker threads, Node streams, and IPC reap deadlines implement the platform spawner boundary.
 import * as NodeEvents from "node:events";
 import type * as NodeChildProcess from "node:child_process";
 import * as NodeStream from "node:stream";

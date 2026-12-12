@@ -136,6 +136,7 @@ function layerExecutorFor(input: {
             refreshedProviders: false,
           }),
         forgetLoadedProviderThread: () => Effect.void,
+        holdForTurnStart: (_input, effect) => effect,
         subscribePromptSuggestion: () => Stream.empty,
       }),
     ),
