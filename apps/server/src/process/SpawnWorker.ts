@@ -924,7 +924,7 @@ export const layer = Layer.unwrap(
         return ChildProcessSpawner.make((command) =>
           Effect.uninterruptibleMask((restore) =>
             Effect.gen(function* () {
-              // @effect-diagnostics-next-line abortControllerInEffect:off -- Node の ACK 待ちとは別に割り込みを渡す。
+              // oxlint-disable-next-line effecttsgo/abort-controller-in-effect -- Node の ACK 待ちとは別に割り込みを渡す。
               const controller = new AbortController();
               // Node spawner masks interruption through the ACK. Cancel at the worker boundary instead.
               const launch = yield* spawner

@@ -7,11 +7,24 @@ import * as ElectronWindow from "../../electron/ElectronWindow.ts";
 import { downloadFile } from "./fileDownload.ts";
 
 const makeWindowLayer = (downloadURL: (url: string) => void, senderId = 7) =>
-  Layer.mock(ElectronWindow.ElectronWindow)({
-    main: Effect.succeedSome({
-      webContents: { id: senderId, downloadURL },
-    } as never),
-  });
+  Layer.succeed(
+    ElectronWindow.ElectronWindow,
+    ElectronWindow.ElectronWindow.of({
+      create: () => Effect.die("unused"),
+      main: Effect.succeedSome({
+        webContents: { id: senderId, downloadURL },
+      } as never),
+      currentMainOrFirst: Effect.succeedNone,
+      focusedMainOrFirst: Effect.succeedNone,
+      setMain: () => Effect.void,
+      clearMain: () => Effect.void,
+      prepareReveal: () => Effect.succeed(false),
+      reveal: () => Effect.void,
+      sendAll: () => Effect.void,
+      destroyAll: Effect.void,
+      syncAllAppearance: () => Effect.void,
+    }),
+  );
 
 describe("desktop.ipc.fileDownload", () => {
   it.effect("triggers Electron native downloadURL for signed asset URLs from the main window", () =>

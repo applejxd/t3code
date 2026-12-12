@@ -877,6 +877,7 @@ describe("VcsStatusBroadcaster", () => {
           kind: "git" as const,
           repository: repositories.get(cwd)!,
           driver: vcsDriver,
+          layoutToken: repositories.get(cwd)!.rootPath,
         });
       const layerWorkflow = GitWorkflowService.layer.pipe(
         Layer.provide(driverLayerGated),

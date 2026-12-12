@@ -1,4 +1,4 @@
-// @effect-diagnostics nodeBuiltinImport:off
+// oxlint-disable effecttsgo/node-builtin-import -- Windows Pi binary resolution stats native paths directly before Effect spawner setup.
 // Pi frames are LF-delimited with trailing CR stripped; readline also splits U+2028/U+2029 and corrupts them.
 import * as NodeFS from "node:fs";
 import * as NodePath from "node:path";
@@ -548,24 +548,24 @@ export const makePiRpcConnection = Effect.fnUntraced(function* (options: PiRpcSp
     if (diagnosingStdoutClose || Deferred.isDoneUnsafe(transportDown)) return;
     // Claim stdout-close diagnosis before waiting so broken stdin cannot replace the exit error.
     diagnosingStdoutClose = true;
-    const exitCode =
-      knownExitCode !== undefined
-        ? knownExitCode
-        : yield* Effect.gen(function* () {
-            const polled = yield* Deferred.poll(exitDeferred);
-            const maybeExitCode = Option.isSome(polled)
-              ? yield* polled.value.pipe(
-                  Effect.asSome,
-                  Effect.orElseSucceed(() => Option.none<number>()),
-                )
-              : yield* Deferred.await(exitDeferred).pipe(
-                  Effect.timeoutOption(Duration.millis(250)),
-                  // Stdout-close waits need wall time; TestClock would strand Stop-with-restart without an exit.
-                  Effect.provideService(Clock.Clock, wallClock),
-                  Effect.orElseSucceed(() => Option.none<number>()),
-                );
-            return Option.isSome(maybeExitCode) ? maybeExitCode.value : undefined;
-          });
+    let exitCode: number | undefined;
+    if (knownExitCode !== undefined) {
+      exitCode = knownExitCode;
+    } else {
+      const polled = yield* Deferred.poll(exitDeferred);
+      const maybeExitCode = Option.isSome(polled)
+        ? yield* polled.value.pipe(
+            Effect.asSome,
+            Effect.orElseSucceed(() => Option.none<number>()),
+          )
+        : yield* Deferred.await(exitDeferred).pipe(
+            Effect.timeoutOption(Duration.millis(250)),
+            // Stdout-close waits need wall time; TestClock would strand Stop-with-restart without an exit.
+            Effect.provideService(Clock.Clock, wallClock),
+            Effect.orElseSucceed(() => Option.none<number>()),
+          );
+      exitCode = Option.isSome(maybeExitCode) ? maybeExitCode.value : undefined;
+    }
     let startupExit: PiStartupExitError | undefined;
     if (
       !receivedValidRecord &&
