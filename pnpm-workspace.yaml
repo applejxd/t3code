@@ -344,6 +344,8 @@ peerDependencyRules:
     "ws@7>utf-8-validate": "6"
     # blume 2.2.7 pins oxc-transform-react 0.145 beside a plugin-react that asks for 0.152+.
     "@vitejs/plugin-react>oxc-transform-react": "0.145"
+    # blume 2.2.7 pins @astrojs/markdown-satteri 0.4.10 beside an @astrojs/mdx that asks for 0.5+.
+    "@astrojs/mdx>@astrojs/markdown-satteri": "0.4"
 
 # pnpm 12 links agent skills that dependencies ship into .claude/skills once
 # approved. We curate our own skills, so deny these to keep installs quiet.
