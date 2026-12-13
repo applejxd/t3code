@@ -4096,6 +4096,11 @@ export const makePiAdapterV2 = Effect.fn("makePiAdapterV2")(function* (
               for (const messageId of droppedSteerIds) {
                 yield* emitSteerStatus(turn, messageId, "cancelled");
               }
+              piAsyncRuns.clear();
+              asyncCompletionWakeHolds.clear();
+              openTools.clear();
+              openSubagentTasks.clear();
+              latestAsyncSnapshotRuns = [];
               yield* endBackgroundJobs();
               yield* clearExtensionStatuses();
               yield* cancelPendingPrompts(yield* DateTime.now);

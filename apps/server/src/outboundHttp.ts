@@ -77,7 +77,7 @@ export function makeHttp1Dispatcher(
   // Node's agent comes from its internal undici copy, so `instanceof` against the npm class is false.
   proxy: Undici.EnvHttpProxyAgent.Options | undefined = undici.getGlobalDispatcher().constructor
     .name === "EnvHttpProxyAgent"
-    ? {}
+    ? (resolveAutoEnvProxyConfig(process.env) ?? {})
     : undefined,
 ): Undici.Dispatcher {
   return proxy === undefined

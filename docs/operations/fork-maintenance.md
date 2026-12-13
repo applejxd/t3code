@@ -177,9 +177,10 @@ fork の重複を消します。意図が反映されていなければ、新し
   `apps/server/src/mcp/McpHttpServer.ts`（`layerEnvironmentToolkit` export）、
   `packages/shared/src/t3McpToolPresentation.ts`、`apps/server/src/cli/environment.ts`（`t3 environment recycle-idle`）、
   `apps/server/src/provider/agentContextBudget.json`。テストは各ファイルの隣と `PeerForwarding.test.ts`。
-- 取り込み時: `ProviderSessionManager` の `idleThreadUnloads` や `releaseForLinkedEnvironments` の安全条件が変わったら、
-  `recycleIdleSessions` も同じ流儀へ追従する。`agentContextBudget.json` の `mcpToolListJsonBytes` は上流の基準値に新ツール分（+400 bytes）を足す。
-  v0.1.14 では、上流の 63544 に 400 を足した 63944 から始め、`AgentContextBudget.test.ts` の実測に合わせました。
+- 取り込み時: `ProviderSessionManager` の `unloadIdleThread` や `releaseIfStillIdle` の安全条件が変わったら、
+  `recycleIdleSessions` も同じ流儀へ追従する（v0.1.16 で linked environments は設定フラグから常時有効／managed policy 管理に変わり、
+  `releaseForLinkedEnvironments` は廃止された）。`agentContextBudget.json` の `mcpToolListJsonBytes` は上流の基準値に新ツール分（+400 bytes）を足す。
+  v0.1.16 では上流の 64165 に 400 を足した 64565 で `AgentContextBudget.test.ts` の実測と一致する。
 
 ### 11. Pi の project trust をチャット内から選択・保存・自動再起動できるようにする
 
@@ -195,7 +196,8 @@ fork の重複を消します。意図が反映されていなければ、新し
   `docs/user/providers-pi.md`（トラブルシューティング更新）。テストは各ファイルの隣。
 - 取り込み時: upstream が Pi の project trust UI や RPC reload 対応を入れたら upstream を優先し、重複する fork 変更を削る。
   `mcpExtensionSource.ts` の `input` フックや `adapter.ts` の `extension_ui_request` / `prompt` 応答処理が変わった場合は、
-  `t3-project-trust-restart` の消費と `restartSessionForTrust` の接続入れ替え・`restartingForTrust` ガードを維持する。
+  `t3-project-trust-restart` の消費と `restartSessionForTrust` の接続入れ替え・`restartingForTrust` ガード・セッション単位の状態リセット
+  （`compactionPoint` / `preparedMayBeInstalled` / `compactionPointReporting` / `piAsyncRuns` / `backgroundJobs` 等と `syncBackgroundCompaction(false)`）を維持する。
   `mcpExtensionSource.test.ts` の `loadHooks` は、v0.1.14 で upstream が 3 番目の引数 `toolPolicy` を足したので、fork の `options`（`trustStore` など）を 4 番目にしました。
 
 ### 12. 環境変数プロキシ自動適用・システム CA 自動統合・`t3 update` エラー詳細表示
@@ -348,6 +350,8 @@ fork の重複を消します。意図が反映されていなければ、新し
     `apps/server/src/vcs/{GitVcsDriverCore,VcsProcess}.ts`
   - テスト: `windowsTcpListeners.test.ts`、`os-jank.test.ts`、`RepositoryIdentityResolver.test.ts`、`Manager.test.ts`
 - 取り込み時: upstream が各箇所をネイティブ API（または `t3-resource-monitor` 等）へ置き換えたら upstream を優先し、重複分を整理する。
+  なお v0.1.16 で追加された `apps/server/src/process/windowsProcessEnvironment.ts`（`PortScanner.hasAgentServerForThreads` がエージェント所有リスナー判定で使用）は
+  PowerShell `Add-Type` を呼ぶため、ファイルフック環境の実機で遅延が見られた場合は `win32Native.ts` 化またはキャッシュを検討する。
 
 ### 21. Windows の起動時プローブ・子プロセス入場・Git 検出の負荷を抑える
 

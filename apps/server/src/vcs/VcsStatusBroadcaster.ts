@@ -51,7 +51,7 @@ const VCS_STATUS_REFRESH_FAILURE_MAX_DELAY = Duration.minutes(15);
 const VCS_STATUS_IDLE_POLL_MAX_DELAY = Duration.minutes(5);
 const VCS_STATUS_CACHE_CAPACITY = 256;
 const MAX_FAILURE_DIAGNOSTIC_VALUES = 8;
-// A held index.lock fails the read, and its removal moves no HEAD to trigger another.
+// Bound transient index.lock retries; index.lock removal also re-triggers when needed.
 const CHECKOUT_REFRESH_RETRY = Schedule.exponential(Duration.seconds(1));
 const CHECKOUT_REFRESH_RETRIES = 3;
 const MAX_FAILURE_DIAGNOSTIC_VALUE_LENGTH = 128;
