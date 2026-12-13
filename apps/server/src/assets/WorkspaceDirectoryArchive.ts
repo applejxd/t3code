@@ -1,4 +1,4 @@
-// @effect-diagnostics nodeBuiltinImport:off -- streaming directory traversal and raw DEFLATE/CRC32 ZIP assembly require Node fs and zlib primitives.
+// oxlint-disable effecttsgo/node-builtin-import -- streaming directory traversal and raw DEFLATE/CRC32 ZIP assembly require Node fs and zlib primitives.
 import * as NodeFS from "node:fs";
 import * as NodeFSP from "node:fs/promises";
 import * as NodePath from "node:path";

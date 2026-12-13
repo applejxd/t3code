@@ -1,6 +1,6 @@
 > **This is a fork.** [applejxd](https://github.com/applejxd)'s fork of [pingdotgg/t3code](https://github.com/pingdotgg/t3code). It keeps Pi's `pi-background` (`bg_run`) jobs alive instead of letting the idle release stop them. Everything below this notice is the upstream README, and its install commands install the **upstream** build.
 >
-> Based on upstream **v0.1.15**. The fork's patches and the upstream merge procedure are in [docs/operations/fork-maintenance.md](./docs/operations/fork-maintenance.md).
+> Based on upstream **v0.1.16**. The fork's patches and the upstream merge procedure are in [docs/operations/fork-maintenance.md](./docs/operations/fork-maintenance.md).
 >
 > **Install this fork (CLI):**
 >
@@ -70,6 +70,8 @@ It works with Claude Code, Codex, OpenCode, Grok Build, Antigravity, Kiro, Pi, M
 | Arch Linux     | `yay -S t3code-bin`                                                  |
 | Nix            | `nix profile add github:NixOS/nixpkgs/nixos-unstable#t3code`         |
 | Debian, Ubuntu | `.deb` from [Releases](https://github.com/pingdotgg/t3code/releases) |
+
+If you haven't added the Extras bucket, run `scoop bucket add extras` before installing with Scoop.
 
 ### Command line
 

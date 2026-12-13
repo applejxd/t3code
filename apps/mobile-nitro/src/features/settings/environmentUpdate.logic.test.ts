@@ -16,21 +16,24 @@ describe("releasesFromFeed", () => {
 });
 
 describe("newerRelease", () => {
-  it("offers a newer release on the same channel", () => {
-    expect(newerRelease("0.0.28", [{ tag_name: "v0.0.29" }])).toBe("0.0.29");
-  });
-
-  it("ranks a fork release above the plain release of its base", () => {
-    expect(newerRelease("0.0.29", [{ tag_name: "v0.0.29-fork.1" }])).toBe("0.0.29-fork.1");
-    expect(newerRelease("0.0.29-fork.1", [{ tag_name: "v0.0.29" }])).toBeNull();
-  });
-
-  it("is null when the environment already runs the newest release", () => {
-    expect(newerRelease("0.0.29", [{ tag_name: "v0.0.29" }])).toBeNull();
-  });
-
-  it("is undefined when no release on the channel is listed", () => {
-    expect(newerRelease("0.0.28", [{ tag_name: "v0.0.30-nightly.20261126.1" }])).toBeUndefined();
-    expect(newerRelease("0.0.28", [{ tag_name: "v0.0.29", draft: true }])).toBeUndefined();
+  it.each([
+    ["offers a newer release on the same channel", "0.0.28", [{ tag_name: "v0.0.29" }], "0.0.29"],
+    [
+      "ranks a fork release above the plain release of its base",
+      "0.0.29",
+      [{ tag_name: "v0.0.29-fork.1" }],
+      "0.0.29-fork.1",
+    ],
+    [
+      "keeps a fork release above the plain release of its base",
+      "0.0.29-fork.1",
+      [{ tag_name: "v0.0.29" }],
+      null,
+    ],
+    ["is null when already on the newest release", "0.0.29", [{ tag_name: "v0.0.29" }], null],
+    ["skips other channels", "0.0.28", [{ tag_name: "v0.0.30-nightly.20261126.1" }], undefined],
+    ["skips drafts", "0.0.28", [{ tag_name: "v0.0.29", draft: true }], undefined],
+  ])("%s", (_name, current, releases, expected) => {
+    expect(newerRelease(current, releases)).toBe(expected);
   });
 });
