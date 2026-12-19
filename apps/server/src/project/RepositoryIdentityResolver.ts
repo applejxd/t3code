@@ -10,17 +10,19 @@ import * as Data from "effect/Data";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
 import * as Equal from "effect/Equal";
+import * as Hash from "effect/Hash";
 import * as Exit from "effect/Exit";
 import * as FileSystem from "effect/FileSystem";
-import * as Hash from "effect/Hash";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Path from "effect/Path";
+import * as Schema from "effect/Schema";
 import * as Semaphore from "effect/Semaphore";
 
 import * as ProcessRunner from "../processRunner.ts";
 import { sourceControlDefinitions } from "../sourceControl/sourceControlDefinitions.ts";
 import { hasGitRepositoryCandidate } from "@t3tools/shared/gitRepositoryCandidate";
+import { gitVersionAtLeast } from "../vcs/GitVcsDriverCore.ts";
 import { explicitBareRepositoryEnv, unsetInheritedRepositoryEnv } from "../vcs/VcsProcess.ts";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 
@@ -28,8 +30,30 @@ const DEFAULT_REPOSITORY_IDENTITY_CACHE_CAPACITY = 512;
 // Minute-by-minute sweeps need cached hits; clone, publish and PR discovery force refresh.
 const DEFAULT_POSITIVE_CACHE_TTL = Duration.minutes(15);
 const DEFAULT_NEGATIVE_CACHE_TTL = Duration.minutes(1);
+// Pull request reads resolve every project and tracked folder at once, and entries filled
+// together expire together; uncapped, that started hundreds of Git processes in one burst.
+const GIT_PROCESS_CONCURRENCY = 4;
 const WINDOWS_GIT_PROBE_TIMEOUT = Duration.seconds(10);
-const WINDOWS_REPOSITORY_IDENTITY_GIT_CONCURRENCY = 4;
+
+// A repository without a usable remote. With a stamp of the config files that said so, the miss
+// keeps the positive TTL until one of them changes, so sweeps stop re-running Git for it.
+class Unresolved extends Data.Class<{ readonly stamp: string | undefined }> {}
+
+const REMOTE_CONFIG_PATTERN = "^(remote\\..*\\.(url|gh-resolved)|include(if\\..*)?\\.path)$";
+const INCLUDE_CONFIG_LINE = /^include(?:if\..*)?\.path(?: |$)/u;
+
+// Git did not answer (a stalled disk or FUSE mount), so the repository is unknown, not missing.
+export class RepositoryIdentityUnavailableError extends Schema.TaggedError<RepositoryIdentityUnavailableError>()(
+  "RepositoryIdentityUnavailableError",
+  {
+    cwd: Schema.String,
+    cause: Schema.optional(Schema.Defect()),
+  },
+) {
+  override get message(): string {
+    return "Git did not answer while reading the repository identity.";
+  }
+}
 
 export interface RepositoryIdentityResolverOptions {
   readonly cacheCapacity?: number;
@@ -44,7 +68,7 @@ export class RepositoryIdentityResolver extends Context.Service<
     readonly resolve: (
       cwd: string,
       options?: { readonly refresh?: boolean },
-    ) => Effect.Effect<RepositoryIdentity | null>;
+    ) => Effect.Effect<RepositoryIdentity | null, RepositoryIdentityUnavailableError>;
   }
 >()("t3/project/RepositoryIdentityResolver") {}
 
@@ -72,12 +96,18 @@ const isRecognizedRemote = (url: string) =>
 
 // `git remote -v` applies url.*.insteadOf, which can point a GitHub remote at a proxy or mirror.
 // A recognized configured URL wins unless it is a shorthand like `github:` rewritten to a forge.
-function parseConfiguredRemoteUrls(config: string): Map<string, string> {
+function parseConfiguredRemoteUrls(config: string, emptyClears: boolean): Map<string, string> {
   const urls = new Map<string, string>();
   for (const line of config.split("\n")) {
-    const match = /^remote\.([^ ]+)\.url (.+)$/u.exec(line);
-    // Git fetches from the first of several configured URLs.
-    if (match?.[1] && match[2] && !urls.has(match[1])) urls.set(match[1], match[2]);
+    const match = /^remote\.([^ ]+)\.url(?: (.*))?$/u.exec(line);
+    if (!match?.[1]) continue;
+    // Git fetches from the first of several configured URLs; from Git 2.46 an empty value clears
+    // the ones before it.
+    if (!match[2]) {
+      if (emptyClears) urls.delete(match[1]);
+    } else if (!urls.has(match[1])) {
+      urls.set(match[1], match[2]);
+    }
   }
   return urls;
 }
@@ -284,35 +314,40 @@ class RepositoryCwdLookupKey implements Equal.Equal {
   }
 }
 
-type TimedOutGitResult = {
-  readonly code: number | null;
-  readonly stdout: string;
-  readonly stderr: string;
-  readonly timedOut: boolean;
-};
-
 const gitEnv = (platform: NodeJS.Platform): NodeJS.ProcessEnv => ({
   ...unsetInheritedRepositoryEnv(process.env, platform),
   ...explicitBareRepositoryEnv(process.env, platform),
 });
 
-type CacheKeyResolution<T> = {
-  readonly value: T | null;
-  readonly cacheable: boolean;
-};
+const runGitProbe = (
+  processRunner: ProcessRunner.ProcessRunner["Service"],
+  cwd: string,
+  input: ProcessRunner.ProcessRunInput,
+) =>
+  processRunner.run({ ...input, timeoutBehavior: "timedOutResult" }).pipe(
+    Effect.mapError((cause) => new RepositoryIdentityUnavailableError({ cwd, cause })),
+    Effect.filterOrFail(
+      (result) => !result.timedOut,
+      () => new RepositoryIdentityUnavailableError({ cwd }),
+    ),
+  );
+
+// Git replaces a config file on every write, sometimes within one filesystem clock tick.
+const statStamp = (fileSystem: FileSystem.FileSystem, target: string) =>
+  fileSystem.stat(target).pipe(
+    Effect.map(({ type, mtime, size, ino }) =>
+      Option.match(mtime, {
+        onNone: () => undefined,
+        onSome: (date) => `${type}:${date.getTime()}:${size}:${Option.getOrUndefined(ino)}`,
+      }),
+    ),
+    Effect.catchReason("PlatformError", "NotFound", () => Effect.succeed("missing")),
+    Effect.orElseSucceed(() => undefined),
+  );
 
 const resolveRepositoryIdentityCacheKey = Effect.fn("RepositoryIdentityResolver.resolveCacheKey")(
-  function* (
-    cwd: string,
-    runGitBounded: (
-      args: ReadonlyArray<string>,
-      env: NodeJS.ProcessEnv,
-    ) => Effect.Effect<Option.Option<TimedOutGitResult>>,
-  ): Effect.fn.Return<
-    CacheKeyResolution<RepositoryIdentityCacheKey>,
-    never,
-    FileSystem.FileSystem | Path.Path
-  > {
+  function* (cwd: string) {
+    const processRunner = yield* ProcessRunner.ProcessRunner;
     const fileSystem = yield* FileSystem.FileSystem;
     const path = yield* Path.Path;
     const env = gitEnv(yield* HostProcess.Platform);
@@ -323,27 +358,20 @@ const resolveRepositoryIdentityCacheKey = Effect.fn("RepositoryIdentityResolver.
       Effect.catchReason("PlatformError", "NotFound", () => Effect.succeed(false)),
       Effect.orElseSucceed(() => true),
     );
-    if (!isFolder) return { value: null, cacheable: true };
-
-    // Non-Git directories (such as `.t3/scratch/...` or multi-repo parent folders) have no
-    // `.git` or bare `HEAD` markers in `cwd` or its ancestors; skip spawning `git.exe` for them.
-    if (!(yield* hasGitRepositoryCandidate(fileSystem, path, cwd))) {
-      return { value: null, cacheable: true };
-    }
+    if (!isFolder || !(yield* hasGitRepositoryCandidate(fileSystem, path, cwd))) return null;
 
     // git is always a real executable; cmd shell mode would split spaced paths on re-tokenization.
-    const topLevelResult = yield* runGitBounded(["-C", cwd, "rev-parse", "--show-toplevel"], env);
-    if (topLevelResult._tag === "None" || topLevelResult.value.timedOut) {
-      return { value: null, cacheable: false };
-    }
-    if (topLevelResult.value.code === 0) {
+    const topLevelResult = yield* runGitProbe(processRunner, cwd, {
+      command: "git",
+      args: ["-C", cwd, "rev-parse", "--show-toplevel"],
+      env,
+    });
+    if (topLevelResult.code === 0) {
       // Git appends LF on every platform; a preceding CR belongs to the path.
-      const rootPath = topLevelResult.value.stdout.replace(/\n$/, "");
-      return {
-        value:
-          rootPath.length > 0 ? new RepositoryIdentityCacheKey({ rootPath, isBare: false }) : null,
-        cacheable: true,
-      };
+      const rootPath = topLevelResult.stdout.replace(/\n$/, "");
+      return rootPath.length > 0
+        ? new RepositoryIdentityCacheKey({ rootPath, isBare: false })
+        : null;
     }
 
     // Explicit Git directories preserve safe.bareRepository=explicit for both layouts.
@@ -366,8 +394,9 @@ const resolveRepositoryIdentityCacheKey = Effect.fn("RepositoryIdentityResolver.
         Effect.orElseSucceed(() => true),
       );
       if (!hasEntry) continue;
-      const bareResult = yield* runGitBounded(
-        [
+      const bareResult = yield* runGitProbe(processRunner, cwd, {
+        command: "git",
+        args: [
           "-C",
           cwd,
           `--git-dir=${gitDir}`,
@@ -376,24 +405,17 @@ const resolveRepositoryIdentityCacheKey = Effect.fn("RepositoryIdentityResolver.
           "--absolute-git-dir",
         ],
         env,
-      );
-      if (bareResult._tag === "None" || bareResult.value.timedOut) {
-        return { value: null, cacheable: false };
-      }
-      if (bareResult.value.code !== 0) continue;
+      });
+      if (bareResult.code !== 0) continue;
 
-      const [isBare, ...rootLines] = bareResult.value.stdout.split("\n");
+      const [isBare, ...rootLines] = bareResult.stdout.split("\n");
       const rootPath = rootLines.join("\n").replace(/\n$/, "");
       // A checkout's .git directory contains remotes but is not a project root.
-      return {
-        value:
-          isBare === "true" && rootPath.length > 0
-            ? new RepositoryIdentityCacheKey({ rootPath, isBare: true })
-            : null,
-        cacheable: true,
-      };
+      return isBare === "true" && rootPath.length > 0
+        ? new RepositoryIdentityCacheKey({ rootPath, isBare: true })
+        : null;
     }
-    return { value: null, cacheable: true };
+    return null;
   },
 );
 
@@ -401,114 +423,114 @@ const resolveRepositoryIdentityFromCacheKey = Effect.fn(
   "RepositoryIdentityResolver.resolveFromCacheKey",
 )(function* (
   cacheKey: RepositoryIdentityCacheKey,
-  runGitBounded: (
-    args: ReadonlyArray<string>,
-    env: NodeJS.ProcessEnv,
-  ) => Effect.Effect<Option.Option<TimedOutGitResult>>,
-): Effect.fn.Return<CacheKeyResolution<RepositoryIdentity>, never, ProcessRunner.ProcessRunner> {
+  configStamp: string | undefined,
+): Effect.fn.Return<
+  RepositoryIdentity | Unresolved,
+  RepositoryIdentityUnavailableError,
+  ProcessRunner.ProcessRunner
+> {
+  const processRunner = yield* ProcessRunner.ProcessRunner;
   const platform = yield* HostProcess.Platform;
   const env = gitEnv(platform);
+  const gitInput = (args: ReadonlyArray<string>) => ({
+    command: "git",
+    args: ["-C", cacheKey.rootPath, ...(cacheKey.isBare ? ["--git-dir=."] : []), ...args],
+    env,
+  });
   const runGit = (args: ReadonlyArray<string>) =>
-    runGitBounded(
-      ["-C", cacheKey.rootPath, ...(cacheKey.isBare ? ["--git-dir=."] : []), ...args],
-      env,
-    );
+    processRunner.run({ ...gitInput(args), timeoutBehavior: "timedOutResult" }).pipe(Effect.option);
   const [remoteResult, configResult] = yield* Effect.all(
     [
-      runGit(["remote", "-v"]),
-      runGit(["config", "--get-regexp", "^remote\\..*\\.(url|gh-resolved)$"]),
+      runGitProbe(processRunner, cacheKey.rootPath, gitInput(["remote", "-v"])),
+      runGit(["config", "--get-regexp", REMOTE_CONFIG_PATTERN]),
     ],
-    // Avoid doubling concurrent `git.exe` spawns per repository on Windows endpoint hooks.
     { concurrency: platform === "win32" ? 1 : "unbounded" },
   );
-  if (remoteResult._tag === "None" || remoteResult.value.timedOut) {
-    return { value: null, cacheable: false };
+  if (remoteResult.code !== 0) {
+    return new Unresolved({ stamp: undefined });
   }
-  if (remoteResult.value.code !== 0) {
-    return { value: null, cacheable: true };
-  }
-  const configTimedOut = configResult._tag === "None" || configResult.value.timedOut;
 
-  // Exits 1 when no key matches; a transient config failure falls back to `remote -v` without caching.
-  const resolved =
-    !configTimedOut && configResult.value.code === 0 ? configResult.value.stdout : "";
+  // Exits 1 when no key matches.
+  if (Option.isNone(configResult) || configResult.value.timedOut) {
+    return yield* new RepositoryIdentityUnavailableError({ cwd: cacheKey.rootPath });
+  }
+  const resolved = configResult.value.code === 0 ? configResult.value.stdout : "";
+  const version = resolved.split("\n").some((line) => /^remote\.[^ ]+\.url ?$/u.test(line))
+    ? yield* runGit(["version"])
+    : Option.none();
+  const emptyClears = version._tag === "Some" && gitVersionAtLeast(version.value.stdout, 46);
   const remotes = parseRemoteFetchUrls(
-    remoteResult.value.stdout,
-    parseConfiguredRemoteUrls(resolved),
+    remoteResult.stdout,
+    parseConfiguredRemoteUrls(resolved, emptyClears),
   );
   const remote = pickPrimaryRemote(remotes, resolved);
-  if (!remote) return { value: null, cacheable: !configTimedOut };
+  if (!remote) {
+    // The stamp cannot see a file that an include pulls in, so a config with one keeps retrying.
+    const stampCoversConfig =
+      configResult._tag === "Some" &&
+      (configResult.value.code === 0 || configResult.value.code === 1) &&
+      !resolved.split("\n").some((line) => INCLUDE_CONFIG_LINE.test(line));
+    return new Unresolved({ stamp: stampCoversConfig ? configStamp : undefined });
+  }
   const originUrl = remotes.get("origin");
   const keyUrl = yield* sshResolvedRemoteUrl(remote.remoteUrl);
   const originKeyUrl =
     originUrl === undefined || originUrl === remote.remoteUrl
       ? keyUrl
       : yield* sshResolvedRemoteUrl(originUrl);
-  return {
-    value: buildRepositoryIdentity({
-      ...remote,
-      keyUrl,
-      originUrl,
-      originKeyUrl,
-      rootPath: cacheKey.rootPath,
-    }),
-    cacheable: !configTimedOut,
-  };
+  return buildRepositoryIdentity({
+    ...remote,
+    keyUrl,
+    originUrl,
+    originKeyUrl,
+    rootPath: cacheKey.rootPath,
+  });
 });
 
 export const make = Effect.fn("RepositoryIdentityResolver.make")(function* (
   options: RepositoryIdentityResolverOptions = {},
 ) {
-  const processRunner = yield* ProcessRunner.ProcessRunner;
+  const unboundedRunner = yield* ProcessRunner.ProcessRunner;
+  const gitProcesses = yield* Semaphore.make(GIT_PROCESS_CONCURRENCY);
+  const platform = yield* HostProcess.Platform;
+  const processRunner = ProcessRunner.ProcessRunner.of({
+    run: (input) =>
+      gitProcesses.withPermit(
+        unboundedRunner
+          .run({
+            ...input,
+            ...(platform === "win32" ? { timeout: WINDOWS_GIT_PROBE_TIMEOUT } : {}),
+          })
+          .pipe(Effect.interruptible),
+      ),
+  });
   const fileSystem = yield* FileSystem.FileSystem;
   const path = yield* Path.Path;
-  const platform = yield* HostProcess.Platform;
   const cacheCapacity = options.cacheCapacity ?? DEFAULT_REPOSITORY_IDENTITY_CACHE_CAPACITY;
   const refine = options.refine ?? Effect.succeed;
-  const windowsGitSemaphore =
-    platform === "win32"
-      ? yield* Semaphore.make(WINDOWS_REPOSITORY_IDENTITY_GIT_CONCURRENCY)
-      : undefined;
-  const runGitBounded = (args: ReadonlyArray<string>, env: NodeJS.ProcessEnv) => {
-    const command = processRunner
-      .run({
-        command: "git",
-        args,
-        env,
-        ...(platform === "win32" ? { timeout: WINDOWS_GIT_PROBE_TIMEOUT } : {}),
-        timeoutBehavior: "timedOutResult",
-      })
-      .pipe(Effect.option);
-    return windowsGitSemaphore === undefined
-      ? command
-      : windowsGitSemaphore.withPermits(1)(command);
-  };
   const makeCwdLookupKey = (cwd: string) => {
     const resolved = path.normalize(path.resolve(cwd));
     // Preserve original casing for `git -C` while folding NTFS/ReFS case differences in the cache key.
     const key = platform === "win32" && path.sep === "\\" ? resolved.toLowerCase() : resolved;
     return new RepositoryCwdLookupKey(key, resolved);
   };
-  const timeToLive = <T>(exit: Exit.Exit<CacheKeyResolution<T>>) =>
+
+  const timeToLive = (exit: Exit.Exit<unknown, unknown>) =>
     Exit.match(exit, {
-      onSuccess: (resolution) =>
-        !resolution.cacheable
-          ? Duration.zero
-          : resolution.value === null
-            ? DEFAULT_NEGATIVE_CACHE_TTL
-            : DEFAULT_POSITIVE_CACHE_TTL,
+      onSuccess: (value) =>
+        value === null || (value instanceof Unresolved && value.stamp === undefined)
+          ? DEFAULT_NEGATIVE_CACHE_TTL
+          : DEFAULT_POSITIVE_CACHE_TTL,
       onFailure: () => Duration.zero,
     });
+
   const maybeUninterruptible = <A, E, R>(effect: Effect.Effect<A, E, R>) =>
     platform === "win32" ? Effect.uninterruptible(effect) : effect;
 
-  const repositoryRootCache = yield* Cache.makeWith<
-    RepositoryCwdLookupKey,
-    CacheKeyResolution<RepositoryIdentityCacheKey>
-  >(
-    (lookupKey) =>
+  const repositoryRootCache = yield* Cache.makeWith(
+    (key: RepositoryCwdLookupKey) =>
       maybeUninterruptible(
-        resolveRepositoryIdentityCacheKey(lookupKey.cwd, runGitBounded).pipe(
+        resolveRepositoryIdentityCacheKey(key.cwd).pipe(
           Effect.provideService(ProcessRunner.ProcessRunner, processRunner),
           Effect.provideService(FileSystem.FileSystem, fileSystem),
           Effect.provideService(Path.Path, path),
@@ -517,65 +539,98 @@ export const make = Effect.fn("RepositoryIdentityResolver.make")(function* (
       ),
     { capacity: cacheCapacity, timeToLive },
   );
-  // `Duration.zero` coalesces only concurrent in-flight `refresh: true` calls without keeping a
-  // post-completion TTL that could hide remotes added immediately after a refresh.
-  const repositoryRootRefreshCache = yield* Cache.makeWith<
-    RepositoryCwdLookupKey,
-    CacheKeyResolution<RepositoryIdentityCacheKey>
-  >(
-    (lookupKey) =>
-      Cache.invalidate(repositoryRootCache, lookupKey).pipe(
-        Effect.andThen(Cache.get(repositoryRootCache, lookupKey)),
-      ),
-    { capacity: cacheCapacity, timeToLive: () => Duration.zero },
+  const refreshCache = <K, A, E>(cache: Cache.Cache<K, A, E>) =>
+    Cache.makeWith(
+      (key: K) => Cache.invalidate(cache, key).pipe(Effect.andThen(Cache.get(cache, key))),
+      // Only share in-flight refreshes; an explicit refresh never reuses a completed result.
+      { capacity: cacheCapacity, timeToLive: () => Duration.zero },
+    );
+  const repositoryRootRefreshCache = yield* refreshCache(repositoryRootCache);
+
+  // Global and system config can add a remote or an include to every repository. Git names
+  // those files whether or not they exist yet; when it cannot, misses keep the short TTL.
+  const sharedConfigFiles = yield* Effect.cached(
+    Effect.gen(function* () {
+      const env = gitEnv(yield* HostProcess.Platform);
+      const [global, system] = yield* Effect.forEach(
+        ["GIT_CONFIG_GLOBAL", "GIT_CONFIG_SYSTEM"],
+        (name) =>
+          processRunner
+            .run({ command: "git", args: ["var", name], env, timeoutBehavior: "timedOutResult" })
+            .pipe(
+              // Exits 1 when the source is disabled, such as with GIT_CONFIG_NOSYSTEM.
+              Effect.map((result) =>
+                result.code === 0 || result.code === 1
+                  ? result.stdout.split("\n").filter((line) => line.length > 0)
+                  : undefined,
+              ),
+              Effect.orElseSucceed(() => undefined),
+            ),
+        { concurrency: "unbounded" },
+      );
+      const files = global && system ? [...global, ...system] : undefined;
+      // Git reads a relative path from each repository it runs in; a stat here would not.
+      return files?.every((file) => path.isAbsolute(file)) ? files : undefined;
+    }),
   );
 
-  const repositoryIdentityCache = yield* Cache.makeWith<
-    RepositoryIdentityCacheKey,
-    CacheKeyResolution<RepositoryIdentity>
-  >(
-    (cacheKey) =>
+  // `git config --worktree` writes `config.worktree` once extensions.worktreeConfig is on. A
+  // linked worktree's `.git` is a file, so it has no stamp and keeps the short TTL.
+  const configStamp = Effect.fnUntraced(function* ({
+    rootPath,
+    isBare,
+  }: RepositoryIdentityCacheKey) {
+    const gitDir = isBare ? rootPath : path.join(rootPath, ".git");
+    const config = yield* statStamp(fileSystem, path.join(gitDir, "config"));
+    if (!config?.startsWith("File:")) return undefined;
+    const shared = yield* sharedConfigFiles;
+    if (shared === undefined) return undefined;
+    const stamps = yield* Effect.forEach(
+      [path.join(gitDir, "config.worktree"), ...shared],
+      (file) => statStamp(fileSystem, file),
+    );
+    return stamps.includes(undefined) ? undefined : [config, ...stamps].join("|");
+  });
+
+  const repositoryIdentityCache = yield* Cache.makeWith(
+    (cacheKey: RepositoryIdentityCacheKey) =>
       maybeUninterruptible(
-        resolveRepositoryIdentityFromCacheKey(cacheKey, runGitBounded).pipe(
+        // Stamped before Git reads the files, so a write in between changes the next comparison.
+        configStamp(cacheKey).pipe(
+          Effect.flatMap((stamp) => resolveRepositoryIdentityFromCacheKey(cacheKey, stamp)),
           Effect.provideService(ProcessRunner.ProcessRunner, processRunner),
           Effect.provideService(HostProcess.Platform, platform),
           Effect.filterOrElse(
-            (resolution): resolution is { readonly value: null; readonly cacheable: boolean } =>
-              resolution.value === null,
-            (resolution) =>
-              refine(resolution.value!).pipe(
-                Effect.orElseSucceed(() => resolution.value!),
-                Effect.map((refined) => ({ value: refined, cacheable: resolution.cacheable })),
-              ),
+            (identity): identity is Unresolved => identity instanceof Unresolved,
+            (identity) => refine(identity).pipe(Effect.orElseSucceed(() => identity)),
           ),
         ),
       ),
     { capacity: cacheCapacity, timeToLive },
   );
-  const repositoryIdentityRefreshCache = yield* Cache.makeWith<
-    RepositoryIdentityCacheKey,
-    CacheKeyResolution<RepositoryIdentity>
-  >(
-    (cacheKey) =>
-      Cache.invalidate(repositoryIdentityCache, cacheKey).pipe(
-        Effect.andThen(Cache.get(repositoryIdentityCache, cacheKey)),
-      ),
-    { capacity: cacheCapacity, timeToLive: () => Duration.zero },
-  );
+  const repositoryIdentityRefreshCache = yield* refreshCache(repositoryIdentityCache);
 
   const resolve: RepositoryIdentityResolver["Service"]["resolve"] = Effect.fnUntraced(
     function* (cwd, options) {
-      const lookupKey = makeCwdLookupKey(cwd);
-      const { value: cacheKey } = yield* Cache.get(
+      const cacheKey = yield* Cache.get(
         options?.refresh ? repositoryRootRefreshCache : repositoryRootCache,
-        lookupKey,
+        makeCwdLookupKey(cwd),
       );
       if (cacheKey === null) return null;
-      const { value: identity } = yield* Cache.get(
-        options?.refresh ? repositoryIdentityRefreshCache : repositoryIdentityCache,
-        cacheKey,
+      if (options?.refresh) {
+        const identity = yield* Cache.get(repositoryIdentityRefreshCache, cacheKey);
+        return identity instanceof Unresolved ? null : identity;
+      }
+      const cached = Option.getOrUndefined(
+        yield* Cache.getOption(repositoryIdentityCache, cacheKey),
       );
-      return identity;
+      if (cached instanceof Unresolved && cached.stamp !== undefined) {
+        if (cached.stamp === (yield* configStamp(cacheKey))) return null;
+        // Drops only the entry read above; a concurrent caller may have replaced it already.
+        yield* Cache.invalidateWhen(repositoryIdentityCache, cacheKey, (entry) => entry === cached);
+      }
+      const identity = yield* Cache.get(repositoryIdentityCache, cacheKey);
+      return identity instanceof Unresolved ? null : identity;
     },
   );
 

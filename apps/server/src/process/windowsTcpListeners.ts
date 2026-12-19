@@ -1,17 +1,29 @@
+import * as NodeModule from "node:module";
+
+import * as HostProcess from "@t3tools/shared/HostProcess";
 import { LSOF_LOCAL_HOST_TOKENS } from "@t3tools/shared/preview";
 import * as Clock from "effect/Clock";
 import * as Deferred from "effect/Deferred";
+import * as Context from "effect/Context";
 import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
-import * as Option from "effect/Option";
 
 import type * as ProcessRunner from "../processRunner.ts";
-import { resolveWin32NativeApi, type Win32TcpListenerRow } from "./win32Native.ts";
 
 const NETSTAT_TIMEOUT = Duration.seconds(5);
 /** `netstat -ano` lists every connection, not just listeners; ~80 bytes per row, sized for ~200k rows. */
 const NETSTAT_MAX_OUTPUT_BYTES = 16 * 1024 * 1024;
 const NETSTAT_CACHE_TTL_MS = 1_500;
+const IPHLPAPI = "t3-tcp-iphlpapi";
+const AF_INET = 2;
+const AF_INET6 = 23;
+const TCP_TABLE_OWNER_PID_LISTENER = 3;
+const ERROR_INSUFFICIENT_BUFFER = 122;
+const MIB_TCPROW_OWNER_PID_BYTES = 24;
+const MIB_TCP6ROW_OWNER_PID_BYTES = 56;
+
+// A single-executable server resolves packages on disk only through `require`.
+const requireForFfi = NodeModule.createRequire(import.meta.url);
 
 export interface WindowsTcpListener {
   readonly port: number;
@@ -21,14 +33,102 @@ export interface WindowsTcpListener {
 const isLocalListenerHost = (host: string): boolean =>
   LSOF_LOCAL_HOST_TOKENS.has(host) || LSOF_LOCAL_HOST_TOKENS.has(`[${host}]`) || host === "::";
 
-const filterLocalWindowsTcpListeners = (
-  rows: ReadonlyArray<Win32TcpListenerRow>,
-): ReadonlyArray<WindowsTcpListener> =>
-  rows.flatMap((row) =>
-    isLocalListenerHost(row.host) && Number.isInteger(row.port) && row.port > 0 && row.port < 65_536
-      ? [{ port: row.port, pid: row.pid !== null && row.pid > 0 ? row.pid : null }]
-      : [],
-  );
+/** Lazily loads `ffi-rs` and opens iphlpapi.dll on first use; returns null if unavailable. */
+export const NativeBinding = Context.Reference<typeof import("ffi-rs") | null>(
+  "t3/process/windowsTcpListeners/NativeBinding",
+  {
+    defaultValue: () => {
+      try {
+        const loaded = requireForFfi("ffi-rs") as typeof import("ffi-rs");
+        loaded.open({ library: IPHLPAPI, path: "iphlpapi.dll" });
+        return loaded;
+      } catch {
+        return null;
+      }
+    },
+  },
+);
+
+const isLocalIpv4 = (buf: Buffer, offset: number): boolean => {
+  const a = buf[offset];
+  const b = buf[offset + 1];
+  const c = buf[offset + 2];
+  const d = buf[offset + 3];
+  return (a === 0 && b === 0 && c === 0 && d === 0) || (a === 127 && b === 0 && c === 0 && d === 1);
+};
+
+const isLocalIpv6 = (buf: Buffer, offset: number): boolean => {
+  for (let i = 0; i < 15; i += 1) {
+    if (buf[offset + i] !== 0) return false;
+  }
+  const last = buf[offset + 15];
+  return last === 0 || last === 1;
+};
+
+const readNativeWindowsTcpListeners = (
+  loaded: typeof import("ffi-rs"),
+): ReadonlyArray<WindowsTcpListener> | null => {
+  try {
+    const { DataType, load } = loaded;
+    const sizeBuf = Buffer.alloc(4);
+    const queryTable = (addressFamily: number): Buffer | null => {
+      let buf = Buffer.allocUnsafe(4096);
+      for (let attempt = 0; attempt < 4; attempt += 1) {
+        sizeBuf.writeUInt32LE(buf.length, 0);
+        const status = load({
+          library: IPHLPAPI,
+          funcName: "GetExtendedTcpTable",
+          retType: DataType.U32,
+          paramsType: [
+            DataType.U8Array,
+            DataType.U8Array,
+            DataType.I32,
+            DataType.U32,
+            DataType.U32,
+            DataType.U32,
+          ],
+          paramsValue: [buf, sizeBuf, 0, addressFamily, TCP_TABLE_OWNER_PID_LISTENER, 0],
+        }) as number;
+        if (status === 0) return buf;
+        if (status !== ERROR_INSUFFICIENT_BUFFER) return null;
+        const needed = sizeBuf.readUInt32LE(0);
+        if (needed <= 0 || needed > NETSTAT_MAX_OUTPUT_BYTES) return null;
+        buf = Buffer.allocUnsafe(needed);
+      }
+      return null;
+    };
+
+    const listeners: Array<WindowsTcpListener> = [];
+    const v4 = queryTable(AF_INET);
+    if (v4 === null || v4.length < 4) return null;
+    const v4Count = v4.readUInt32LE(0);
+    if (4 + v4Count * MIB_TCPROW_OWNER_PID_BYTES > v4.length) return null;
+    for (let i = 0; i < v4Count; i += 1) {
+      const offset = 4 + i * MIB_TCPROW_OWNER_PID_BYTES;
+      if (!isLocalIpv4(v4, offset + 4)) continue;
+      const port = v4.readUInt16BE(offset + 8);
+      if (port <= 0 || port >= 65536) continue;
+      const pid = v4.readUInt32LE(offset + 20);
+      listeners.push({ port, pid: pid > 0 ? pid : null });
+    }
+
+    const v6 = queryTable(AF_INET6);
+    if (v6 === null || v6.length < 4) return null;
+    const v6Count = v6.readUInt32LE(0);
+    if (4 + v6Count * MIB_TCP6ROW_OWNER_PID_BYTES > v6.length) return null;
+    for (let i = 0; i < v6Count; i += 1) {
+      const offset = 4 + i * MIB_TCP6ROW_OWNER_PID_BYTES;
+      if (!isLocalIpv6(v6, offset)) continue;
+      const port = v6.readUInt16BE(offset + 20);
+      if (port <= 0 || port >= 65536) continue;
+      const pid = v6.readUInt32LE(offset + 52);
+      listeners.push({ port, pid: pid > 0 ? pid : null });
+    }
+    return listeners;
+  } catch {
+    return null;
+  }
+};
 
 const parseWindowsTcpListenerLine = (line: string): WindowsTcpListener | null => {
   // Foreign port `:0` identifies a listening TCP socket regardless of Windows locale.
@@ -116,11 +216,11 @@ export const queryWindowsTcpListeners = Effect.fn("windowsTcpListeners.query")(f
   processRunner: ProcessRunner.ProcessRunner["Service"],
   netstatCommand: string,
 ) {
-  const nativeApi = yield* resolveWin32NativeApi;
-  if (Option.isSome(nativeApi)) {
-    const nativeRows = nativeApi.value.readTcpListeners();
-    if (nativeRows !== null) {
-      return filterLocalWindowsTcpListeners(nativeRows);
+  if ((yield* HostProcess.Platform) === "win32") {
+    const binding = yield* NativeBinding;
+    if (binding !== null) {
+      const native = readNativeWindowsTcpListeners(binding);
+      if (native !== null) return native;
     }
   }
 

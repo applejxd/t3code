@@ -9,7 +9,7 @@ import * as Scope from "effect/Scope";
 import * as Stream from "effect/Stream";
 import * as ChildProcess from "effect/process/ChildProcess";
 import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
-import { resolveSpawnCommand } from "@t3tools/shared/shell";
+import { resolveSpawnCommand, runsGitWithoutConsole } from "@t3tools/shared/shell";
 import {
   collectUint8StreamText,
   decodeUtf8,
@@ -25,6 +25,11 @@ import { WindowsSpawnHint } from "@t3tools/shared/processAdmission";
 export interface ProcessRunInput {
   readonly command: string;
   readonly args: ReadonlyArray<string>;
+  /**
+   * `command` is a shell and `args` holds one command line for it. cmd.exe gets the line as
+   * written: argument quoting would turn its `"` into `\"`, which cmd.exe does not unescape.
+   */
+  readonly shell?: boolean | undefined;
   readonly cwd?: string | undefined;
   readonly spawnCwd?: string | undefined;
   readonly timeout?: Duration.Input | undefined;
@@ -237,8 +242,8 @@ function finalizeRunProcess<R>(
   const timeoutBehavior = input.timeoutBehavior ?? "error";
 
   return effect.pipe(
-    runScopedWithBoundedClose,
     Effect.timeoutOption(timeout),
+    runScopedWithBoundedClose,
     Effect.flatMap((result) => {
       if (Option.isSome(result)) {
         return Effect.succeed(result.value);
@@ -292,12 +297,12 @@ const runProcessCore = Effect.fn("processRunner.runProcessCore")(function* (
       spawnCwd: input.spawnCwd,
       resolvedCommand: spawnCommand.command,
       resolvedArgumentCount: spawnCommand.args.length,
-      shell: spawnCommand.shell,
+      shell: input.shell ?? spawnCommand.shell,
       cause,
     });
 
   const postExitDrain = yield* makePostExitStreamDrain(input.postExitDrainGrace);
-  const platform = yield* HostProcess.Platform;
+
   const hint = (yield* WindowsSpawnHint) ?? { kind: "short-fg" as const };
   let dispatched = false;
   const notifyStart = () => {
@@ -305,19 +310,29 @@ const runProcessCore = Effect.fn("processRunner.runProcessCore")(function* (
     dispatched = true;
     input.onSpawn?.();
   };
+  const hostPlatform = yield* HostProcess.Platform;
+  const options = {
+    ...((input.spawnCwd ?? input.cwd) ? { cwd: input.spawnCwd ?? input.cwd } : {}),
+    ...(input.env !== undefined
+      ? {
+          env: input.env,
+          extendEnv,
+        }
+      : {}),
+    forceKillAfter: FORCE_KILL_AFTER,
+  } satisfies ChildProcess.CommandOptions;
   const spawn = spawner
     .spawn(
-      ChildProcess.make(spawnCommand.command, spawnCommand.args, {
-        ...((input.spawnCwd ?? input.cwd) ? { cwd: input.spawnCwd ?? input.cwd } : {}),
-        ...(input.env !== undefined
-          ? {
-              env: input.env,
-              extendEnv,
-            }
-          : {}),
-        shell: spawnCommand.shell,
-        forceKillAfter: FORCE_KILL_AFTER,
-      }),
+      input.shell
+        ? ChildProcess.make(input.args.join(" "), [], { ...options, shell: spawnCommand.command })
+        : ChildProcess.make(spawnCommand.command, spawnCommand.args, {
+            ...options,
+            shell: spawnCommand.shell,
+            ...(!spawnCommand.shell &&
+            runsGitWithoutConsole(hostPlatform, spawnCommand.command, spawnCommand.args)
+              ? { detached: true, windowsHide: true }
+              : {}),
+          }),
     )
     .pipe(
       Effect.provideService(WindowsSpawnHint, {
@@ -332,7 +347,7 @@ const runProcessCore = Effect.fn("processRunner.runProcessCore")(function* (
     ? spawn
     : spawn.pipe(
         Effect.tap(() => Effect.sync(notifyStart)),
-        platform === "win32" ? (effect) => effect : Effect.uninterruptible,
+        hostPlatform === "win32" ? (effect) => effect : Effect.uninterruptible,
       );
 
   const stdin = input.stdin;
