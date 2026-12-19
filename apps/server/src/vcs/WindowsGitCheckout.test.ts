@@ -6,6 +6,27 @@ import * as Path from "effect/Path";
 
 import { windowsGitCheckout } from "./WindowsGitCheckout.ts";
 
+it.effect("uses the same fence for a clone's explicit destination and later checkout writes", () =>
+  Effect.gen(function* () {
+    const fs = yield* FileSystem.FileSystem;
+    const path = yield* Path.Path;
+    const parent = yield* fs.realPath(yield* fs.makeTempDirectoryScoped());
+    yield* fs.makeDirectory(path.join(parent, ".git"));
+    const target = path.join(parent, "new checkout");
+    const checkout = yield* windowsGitCheckout(
+      fs,
+      path,
+      parent,
+      ["clone", "--progress", "--", "https://example.test/repo.git", "new checkout"],
+      undefined,
+    );
+    yield* fs.makeDirectory(path.join(target, ".git"), { recursive: true });
+    const mutation = yield* windowsGitCheckout(fs, path, target, ["add", "--all"], undefined);
+    assert.strictEqual(checkout, mutation);
+    assert.strictEqual(checkout, path.join(target, ".git"));
+  }).pipe(Effect.provide(NodeServices.layer)),
+);
+
 it.effect.each([false, true])("uses the same checkout before init and add (bare: %s)", (bare) =>
   Effect.gen(function* () {
     const fs = yield* FileSystem.FileSystem;

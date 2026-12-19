@@ -44,7 +44,6 @@ import {
   compareExactServiceVersions,
   decodeServiceUnit,
   isExactServiceVersion,
-  SERVICE_LAUNCHER_PROTOCOL,
 } from "../cloud/serviceProtocol.ts";
 import { runStagedServicePreflight } from "../cloud/servicePreflight.ts";
 import * as ManagedPolicy from "../policy/ManagedPolicy.ts";
@@ -115,8 +114,9 @@ export const resolveNewestVersion = Effect.fn("cli.update.resolve_newest")(funct
   const environment = yield* HostProcess.Environment;
   const githubToken = resolveGithubToken(explicitGithubToken, environment);
   const listed: Array<(typeof ReleaseIndex.Type)[number]> = [];
-  for (let page = 1; page <= RELEASE_INDEX_MAX_PAGES; page += 1) {
-    const request = HttpClientRequest.get(cliReleaseIndexPageUrl(page)).pipe(
+  for (let page = channel === "nightly" ? 0 : 1; page <= RELEASE_INDEX_MAX_PAGES; page += 1) {
+    const url = page === 0 ? cliReleaseIndexPageUrl(1, 5) : cliReleaseIndexPageUrl(page);
+    const request = HttpClientRequest.get(url).pipe(
       HttpClientRequest.setHeader("Accept", "application/vnd.github+json"),
     );
     const authenticatedRequest =
@@ -157,6 +157,11 @@ export const resolveNewestVersion = Effect.fn("cli.update.resolve_newest")(funct
           new CliUpdateError({ reason: "The t3 release index had an unexpected shape.", cause }),
       ),
     );
+    if (page === 0) {
+      const recent = newestCliReleaseVersion(releases, channel);
+      if (recent !== undefined) return recent;
+      continue;
+    }
     listed.push(...releases);
     // Stable ranks fork releases across the whole list, so only the other channels stop at a match.
     if (channel !== "stable") {
@@ -218,12 +223,11 @@ export const resolveMirrorVersion = Effect.fn("cli.update.resolve_mirror")(funct
       orElse: () => Effect.fail(unreadable()),
     }),
   );
-  const version = /^version:\s*["']?([^"'\s]+)/m.exec(body)?.[1];
-  if (
-    version === undefined ||
-    !isExactServiceVersion(version) ||
-    cliReleaseChannelOf(version) !== channel
-  ) {
+  const { fromYaml } = yield* Effect.promise(() => import("@t3tools/shared/schemaYaml"));
+  const { version } = yield* Schema.decodeEffect(
+    fromYaml(Schema.Struct({ version: Schema.String })),
+  )(body).pipe(Effect.mapError(() => unreadable()));
+  if (!isExactServiceVersion(version) || cliReleaseChannelOf(version) !== channel) {
     return yield* unreadable();
   }
   return version;
@@ -257,15 +261,21 @@ export const repointLauncher = Effect.fn("cli.update.repoint_launcher")(function
     const realVersionsDir = yield* fs
       .realPath(versionsDir)
       .pipe(Effect.orElseSucceed(() => versionsDir));
+    // So does a shim written through a junction to this home.
     const ownsTarget = (candidate: string) =>
       launcherOwnsVersionsDir(path, versionsDir, candidate) ||
-      launcherOwnsVersionsDir(path, realVersionsDir, candidate);
+      launcherOwnsVersionsDir(path, realVersionsDir, candidate)
+        ? Effect.succeed(true)
+        : fs.realPath(candidate).pipe(
+            Effect.map((real) => launcherOwnsVersionsDir(path, realVersionsDir, real)),
+            Effect.orElseSucceed(() => false),
+          );
     const repointed: Array<string> = [];
     for (const shimPath of yield* findWindowsShims(input.launchedAs, versionsDir)) {
       const current = yield* fs.readFileString(shimPath).pipe(Effect.option);
       // Only a shim exactly as written; an edited one is the user's own wrapper.
       const quoted = Option.isSome(current) ? generatedWindowsShimTarget(current.value) : undefined;
-      if (quoted === undefined || !ownsTarget(quoted)) continue;
+      if (quoted === undefined || !(yield* ownsTarget(quoted))) continue;
       yield* remember(shimPath);
       yield* fs.writeFileString(shimPath, `@echo off\r\n"${input.targetEntryPath}" %*`).pipe(
         Effect.mapError(
@@ -633,12 +643,6 @@ export const runUpdate = Effect.fn("cli.update.run")(function* (input: {
         runtime,
         targetVersion,
         databasePath: input.databasePath,
-        // The target then runs under its own launcher, so only its database check matters. Older
-        // builds may predate protocol 4; every stable release since 0.0.43 accepts 3.
-        launcherProtocol:
-          compareExactServiceVersions(targetVersion, currentVersion) < 0
-            ? 3
-            : SERVICE_LAUNCHER_PROTOCOL,
       }).pipe(
         Effect.catchTags({
           PinnedRuntimeInstallError: (error) =>

@@ -67,6 +67,7 @@ export class SourceControlProviderRegistry extends Context.Service<
       SourceControlProvider.SourceControlProvider["Service"],
       SourceControlProviderError
     >;
+    readonly invalidateContext: (cwd: string) => Effect.Effect<void>;
     readonly discover: Effect.Effect<ReadonlyArray<SourceControlProviderDiscoveryItem>>;
   }
 >()("t3/sourceControl/SourceControlProviderRegistry") {}
@@ -387,6 +388,9 @@ const makeRegistry = Effect.fn("makeSourceControlProviderRegistry")(function* (i
     resolve: Effect.fn("SourceControlProviderRegistry.resolve")(function (input) {
       return resolveHandle(input).pipe(Effect.map((handle) => handle.provider));
     }),
+    invalidateContext: Effect.fn("SourceControlProviderRegistry.invalidateContext")((cwd) =>
+      Cache.invalidate(providerContextCache, cwd),
+    ),
     discover: input.discoverySpecs().pipe(
       Effect.flatMap((discoverySpecs) =>
         Effect.forEach(

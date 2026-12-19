@@ -15,9 +15,11 @@ import * as Semaphore from "effect/Semaphore";
 import * as Scope from "effect/Scope";
 import * as Stream from "effect/Stream";
 import { HttpClient } from "effect/http";
+import { msg } from "gt-i18n";
 import { ChildProcess, ChildProcessSpawner } from "effect/process";
 
 import {
+  SERVER_EXIT_CODE_INCOMPATIBLE_DATABASE,
   SERVER_EXIT_CODE_MANAGED_POLICY,
   SERVER_EXIT_CODE_STATE_DIR_OWNED,
   DesktopBackendBootstrap,
@@ -31,10 +33,12 @@ import {
   databaseMigrationProgress,
   isRunningDatabaseMigrations,
 } from "@t3tools/shared/databaseMigrationLog";
+import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as NetService from "@t3tools/shared/Net";
 import { waitForHttpReady as waitForHttpReadyShared } from "@t3tools/shared/httpReadiness";
 import { manageTailscaleServe } from "@t3tools/tailscale";
 
+import { m } from "../i18n/messages.ts";
 import * as DesktopObservability from "../app/DesktopObservability.ts";
 import * as DesktopTelemetryPublisher from "../telemetry/DesktopTelemetryPublisher.ts";
 import * as DesktopBrowserHost from "../preview/DesktopBrowserHost.ts";
@@ -257,8 +261,7 @@ export const PRIMARY_INSTANCE_ID: BackendInstanceId = BackendInstanceId(
 
 export interface BackendStartupFailure {
   readonly reason: string;
-  /** The server refused to start under this machine's managed policy. */
-  readonly managedPolicy: boolean;
+  readonly kind: "generic" | "managed-policy" | "incompatible-database";
   /** Tail of the last run's stdout and stderr. */
   readonly output: string;
 }
@@ -283,8 +286,11 @@ export interface BackendInstanceSpec {
   readonly onReady?: (httpBaseUrl: URL, pid: number) => Effect.Effect<void>;
   readonly onShutdown?: () => Effect.Effect<void>;
   readonly onPreflightFailed?: (failure: PreflightFailure) => Effect.Effect<boolean>;
-  readonly onStateDirOwned?: () => Effect.Effect<void>;
-  /** Fires on each repeated crash or readiness timeout until the backend becomes ready. */
+  /** Receives the refused run's WSL fields: a WSL backend's home is the distro's, not the desktop's. */
+  readonly onStateDirOwned?: (
+    run: Pick<DesktopBackendStartConfig, "runningDistro" | "wslT3Home">,
+  ) => Effect.Effect<void>;
+  /** Reports refusals immediately, as well as repeated crashes and readiness timeouts. */
   readonly onStartupFailure?: (failure: BackendStartupFailure) => Effect.Effect<void>;
   readonly onMigrationProgress?: (
     progress: DatabaseMigrationProgress | null,
@@ -791,6 +797,7 @@ export const makeBackendInstance = Effect.fn("makeBackendInstance")(function* (
 > {
   const parentScope = yield* Scope.Scope;
   const fileSystem = yield* FileSystem.FileSystem;
+  const platform = yield* HostProcess.Platform;
   const backendOutputLogFactory = yield* DesktopObservability.DesktopBackendOutputLogFactory;
   const backendOutputLog = yield* backendOutputLogFactory.forInstance(spec.id);
   const desktopTelemetryPublisher = yield* DesktopTelemetryPublisher.DesktopTelemetryPublisher;
@@ -806,11 +813,9 @@ export const makeBackendInstance = Effect.fn("makeBackendInstance")(function* (
   // One streaming decoder per stream keeps UTF-8 characters split across chunks intact.
   const makeOutputDecoders = () => ({ stdout: new TextDecoder(), stderr: new TextDecoder() });
   let outputDecoders = makeOutputDecoders();
-  const reportStartupFailure = (reason: string, managedPolicy = false) =>
+  const reportStartupFailure = (reason: string, kind: BackendStartupFailure["kind"] = "generic") =>
     Ref.get(outputTail).pipe(
-      Effect.flatMap(
-        (output) => spec.onStartupFailure?.({ reason, managedPolicy, output }) ?? Effect.void,
-      ),
+      Effect.flatMap((output) => spec.onStartupFailure?.({ reason, kind, output }) ?? Effect.void),
     );
 
   const { logWarning: logInstanceWarning, logError: logInstanceError } =
@@ -983,6 +988,7 @@ export const makeBackendInstance = Effect.fn("makeBackendInstance")(function* (
             exitCode?: number,
           ) {
             const stateDirOwned = exitCode === SERVER_EXIT_CODE_STATE_DIR_OWNED;
+            const incompatibleDatabase = exitCode === SERVER_EXIT_CODE_INCOMPATIBLE_DATABASE;
             yield* mutex.withPermits(1)(
               Effect.gen(function* () {
                 const { isCurrentRun, nextState, pid, exitObserved, stopRequested, wasReady } =
@@ -1054,12 +1060,26 @@ export const makeBackendInstance = Effect.fn("makeBackendInstance")(function* (
                 }
 
                 if (isCurrentRun && nextState.desiredRunning) {
-                  if (stateDirOwned && !stopRequested) {
+                  if ((stateDirOwned || incompatibleDatabase) && !stopRequested) {
                     yield* SubscriptionRef.update(state, (latest) => ({
                       ...latest,
                       desiredRunning: false,
                     }));
-                    yield* (spec.onStateDirOwned?.() ?? Effect.void).pipe(Effect.ignore);
+                    if (stateDirOwned) {
+                      yield* (spec.onStateDirOwned?.(config.value) ?? Effect.void).pipe(
+                        Effect.ignore,
+                      );
+                    } else {
+                      yield* logInstanceError("backend refused incompatible database", { reason });
+                      yield* reportStartupFailure(
+                        m(
+                          msg(
+                            "This version of T3 Code does not support the database’s migration history. Use the build that last wrote to the database or install a compatible update.",
+                          ),
+                        ),
+                        "incompatible-database",
+                      );
+                    }
                     return;
                   }
                   yield* scheduleRestart(reason, exitCode);
@@ -1203,13 +1223,20 @@ export const makeBackendInstance = Effect.fn("makeBackendInstance")(function* (
     const managedPolicy = exitCode === SERVER_EXIT_CODE_MANAGED_POLICY;
     const scheduled = yield* SubscriptionRef.modify(state, (latest) => {
       if (!latest.desiredRunning || Option.isSome(latest.restartFiber)) {
-        return [Option.none<{ delay: Duration.Duration; attempt: number }>(), latest] as const;
+        return [
+          Option.none<{ delay: Duration.Duration; attempt: number; stop: boolean }>(),
+          latest,
+        ] as const;
       }
 
       const attempt = latest.restartAttempt + 1;
+      const stop =
+        platform === "win32" && (managedPolicy || attempt > STARTUP_FAILURE_RESTART_ATTEMPTS);
       return [
-        Option.some({ delay: calculateRestartDelay(latest.restartAttempt), attempt }),
-        { ...latest, restartAttempt: attempt },
+        Option.some({ delay: calculateRestartDelay(latest.restartAttempt), attempt, stop }),
+        stop
+          ? { ...latest, desiredRunning: false, restartAttempt: 0 }
+          : { ...latest, restartAttempt: attempt },
       ] as const;
     });
 
@@ -1218,17 +1245,26 @@ export const makeBackendInstance = Effect.fn("makeBackendInstance")(function* (
       onSome: Effect.fn("desktop.backendInstance.scheduleRestartFiber")(function* ({
         delay,
         attempt,
+        stop,
       }) {
-        if (managedPolicy || attempt > STARTUP_FAILURE_RESTART_ATTEMPTS) {
-          yield* reportStartupFailure(`The server could not start (${reason}).`, managedPolicy);
+        if (stop) {
+          if (managedPolicy) {
+            yield* reportStartupFailure(
+              `The server could not start (${reason}).`,
+              "managed-policy",
+            );
+          }
           return;
         }
         yield* logInstanceError("backend exited unexpectedly; restart scheduled", {
           reason,
           delayMs: Duration.toMillis(delay),
         });
-        if (attempt === STARTUP_FAILURE_RESTART_ATTEMPTS) {
-          yield* reportStartupFailure(`The server could not start (${reason}).`);
+        if (managedPolicy || attempt >= STARTUP_FAILURE_RESTART_ATTEMPTS) {
+          yield* reportStartupFailure(
+            `The server could not start (${reason}).`,
+            managedPolicy ? "managed-policy" : "generic",
+          );
         }
         const restartFiber = yield* Effect.forkIn(
           Effect.sleep(delay).pipe(
@@ -1285,7 +1321,7 @@ export const makeBackendInstance = Effect.fn("makeBackendInstance")(function* (
               desiredRunning: false,
               ready: false,
               active,
-              restartAttempt: 0,
+              ...(platform === "win32" ? { restartAttempt: 0 } : {}),
               restartFiber: Option.none<Fiber.Fiber<void, never>>(),
             },
           ] as const;

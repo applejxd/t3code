@@ -1,4 +1,5 @@
 import {
+  SERVER_EXIT_CODE_INCOMPATIBLE_DATABASE,
   SERVER_EXIT_CODE_MANAGED_POLICY,
   SERVER_EXIT_CODE_STATE_DIR_OWNED,
   DesktopBackendBootstrap,
@@ -794,13 +795,33 @@ describe("DesktopBackendManager", () => {
     }).pipe(Effect.provide(TestClock.layer())),
   );
 
-  // A policy refusal is reported on the first exit, since retrying cannot fix it.
   it.effect.each([
-    { code: 1, exits: 3, managedPolicy: false },
-    { code: SERVER_EXIT_CODE_MANAGED_POLICY, exits: 1, managedPolicy: true },
-  ])(
-    "reports exit $code with the server output after $exits exits",
-    ({ code, exits, managedPolicy }) =>
+    { platform: "linux", code: 1, exits: 3, kind: "generic", stoppedAt: null },
+    {
+      platform: "linux",
+      code: SERVER_EXIT_CODE_MANAGED_POLICY,
+      exits: 1,
+      kind: "managed-policy",
+      stoppedAt: null,
+    },
+    { platform: "win32", code: 1, exits: 3, kind: "generic", stoppedAt: 4 },
+    {
+      platform: "win32",
+      code: SERVER_EXIT_CODE_MANAGED_POLICY,
+      exits: 1,
+      kind: "managed-policy",
+      stoppedAt: 1,
+    },
+    {
+      platform: "linux",
+      code: SERVER_EXIT_CODE_INCOMPATIBLE_DATABASE,
+      exits: 1,
+      kind: "incompatible-database",
+      stoppedAt: 1,
+    },
+  ] as const)(
+    "$platform reports exit $code with the server output after $exits exits",
+    ({ platform, code, exits, kind, stoppedAt }) =>
       Effect.gen(function* () {
         const message = `${DATABASE_MIGRATION_PROGRESS_MESSAGE} (1 of 3)\n  progress: 1 of 3\nError: Cannot find module 'zod/v4' in /Users/René`;
         const progress: Array<{ current: number; total: number } | null> = [];
@@ -849,13 +870,28 @@ describe("DesktopBackendManager", () => {
         yield* TestClock.adjust(Duration.minutes(1));
         const { exitCount: exitsWhenReported, failure } = yield* Queue.take(reports);
         assert.equal(exitsWhenReported, exits);
-        assert.equal(failure.reason, `The server could not start (code=${code}).`);
-        assert.equal(failure.managedPolicy, managedPolicy);
+        if (kind !== "incompatible-database") {
+          assert.equal(failure.reason, `The server could not start (code=${code}).`);
+        }
+        assert.equal(failure.kind, kind);
+        const snapshot = yield* instance.snapshot;
+        assert.equal(snapshot.desiredRunning, stoppedAt === null);
+        assert.equal(snapshot.restartScheduled, stoppedAt === null);
+        if (stoppedAt !== null) assert.equal(exitCount, stoppedAt);
         assert.isTrue(failure.output.endsWith(message));
         assert.isTrue(failure.output.isWellFormed());
         assert.isTrue(progress.some((value) => value?.current === 1 && value.total === 3));
         assert.isNull(progress.at(-1));
-      }).pipe(Effect.provide(TestClock.layer())),
+        if (platform === "win32" && kind === "managed-policy") {
+          yield* instance.start;
+          const restarted = yield* Queue.take(reports);
+          assert.equal(restarted.exitCount, 2);
+          assert.equal(restarted.failure.kind, "managed-policy");
+        }
+      }).pipe(
+        Effect.provide(TestClock.layer()),
+        Effect.provideService(HostProcess.Platform, platform),
+      ),
   );
 
   it.effect("waits out a slow startup and reports one that never becomes ready", () =>

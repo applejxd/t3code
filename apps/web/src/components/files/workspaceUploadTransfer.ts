@@ -1,8 +1,6 @@
 import { resolveAssetUrl } from "@t3tools/client-runtime/state/assets";
 import { WORKSPACE_FILE_UPLOAD_MAX_BYTES, type ProjectEntry } from "@t3tools/contracts";
-import { msg } from "gt-react";
-
-import { m } from "~/i18n/messages";
+import { getMessages, msg } from "gt-react";
 
 export interface UploadSourceFile {
   readonly file: File;
@@ -99,9 +97,9 @@ async function collectEntryFiles(
   if (isFileEntry(entry)) {
     if (out.length >= WORKSPACE_FILE_UPLOAD_MAX_COUNT) {
       throw new Error(
-        m(msg("Too many files selected (limit {limit})."), {
-          limit: WORKSPACE_FILE_UPLOAD_MAX_COUNT,
-        }),
+        (await getMessages())(
+          msg`Too many files selected (limit ${{ limit: WORKSPACE_FILE_UPLOAD_MAX_COUNT }}).`,
+        ),
       );
     }
     const file = await readFileEntry(entry);
@@ -222,13 +220,13 @@ export async function uploadFilesToWorkspace(input: {
   readonly onProgress?: (progress: WorkspaceUploadProgress) => void;
 }): Promise<WorkspaceUploadSummary> {
   if (input.httpBaseUrl === null) {
-    throw new Error(m(msg("Reconnect to the environment and try again.")));
+    throw new Error((await getMessages())(msg("Reconnect to the environment and try again.")));
   }
   if (input.files.length > WORKSPACE_FILE_UPLOAD_MAX_COUNT) {
     throw new Error(
-      m(msg("Too many files selected (limit {limit})."), {
-        limit: WORKSPACE_FILE_UPLOAD_MAX_COUNT,
-      }),
+      (await getMessages())(
+        msg`Too many files selected (limit ${{ limit: WORKSPACE_FILE_UPLOAD_MAX_COUNT }}).`,
+      ),
     );
   }
   const fetchFn = input.fetchImpl ?? fetch;
@@ -246,13 +244,13 @@ export async function uploadFilesToWorkspace(input: {
       input.onProgress?.({ completed, total, currentName: item.file.name });
       try {
         if (targetRelativePath === null) {
-          throw new Error(m(msg("Invalid upload file path.")));
+          throw new Error((await getMessages())(msg("Invalid upload file path.")));
         }
         if (item.file.size > WORKSPACE_FILE_UPLOAD_MAX_BYTES) {
           throw new Error(
-            m(msg("File exceeds the {limit} MB upload limit."), {
-              limit: WORKSPACE_FILE_UPLOAD_MAX_MB,
-            }),
+            (await getMessages())(
+              msg`File exceeds the ${{ limit: WORKSPACE_FILE_UPLOAD_MAX_MB }} MB upload limit.`,
+            ),
           );
         }
         const minted = await input.createUploadUrl({
@@ -261,7 +259,9 @@ export async function uploadFilesToWorkspace(input: {
         });
         const uploadUrl = resolveAssetUrl(input.httpBaseUrl!, minted.relativeUrl);
         if (uploadUrl === null) {
-          throw new Error(m(msg("Reconnect to the environment and try again.")));
+          throw new Error(
+            (await getMessages())(msg("Reconnect to the environment and try again.")),
+          );
         }
         const response = await fetchFn(uploadUrl, {
           method: "POST",
@@ -269,7 +269,7 @@ export async function uploadFilesToWorkspace(input: {
         });
         if (!response.ok) {
           const detail = (await response.text().catch(() => "")).trim();
-          throw new Error(detail || m(msg("Failed to upload file.")));
+          throw new Error(detail || (await getMessages())(msg("Failed to upload file.")));
         }
         uploaded.push(minted.relativePath);
       } catch (error) {

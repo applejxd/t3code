@@ -328,14 +328,14 @@ fork の重複を消します。意図が反映されていなければ、新し
 
 - 意図: 企業エンドポイントのファイルフック（`ISMCCFHook64.exe` 等）が入る Windows PC で、Pi スレッド起動時や常駐ポーリング中に
   `git.exe` / `netstat.exe` / `powershell.exe` / `tasklist.exe` が並列多重起動・中断・ブロックして UI が固まるのを防ぐ。
-  1. **インプロセス Win32 API 化**（`apps/server/src/process/win32Native.ts`、既存外部依存 `ffi-rs` を利用）:
+  1. **インプロセス Win32 API 化**: v0.1.17 からネイティブ呼び出しは upstream の `ffi-rs` / `koffi` 実装に統一した。
      - `windowsTcpListeners.query`: `iphlpapi.dll` `GetExtendedTcpTable`（IPv4/IPv6）でリスナーを取得し、`netstat.exe` spawn を廃止
        （フォールバック時も single-flight・直列化・短 TTL キャッシュを適用）。
      - `terminal.windowsProcessTableSnapshot`: `kernel32.dll` `CreateToolhelp32Snapshot` / `Process32FirstW` / `Process32NextW` で
        プロセステーブルを取得し、20 秒級タイムアウトを起こす `powershell.exe (Get-CimInstance Win32_Process)` 定期起動を排除
        （Windows フォールバック時も defect 耐性つき single-flight を適用）。
-     - `refreshWindowsPath` / `fixPath`（`loadProfile: false`）: `advapi32.dll` `RegOpenKeyExW` / `RegQueryValueExW` で
-       `HKLM`・`HKCU` の `Environment`（`REG_EXPAND_SZ` 展開対応）を直接読み、最大 98 秒ブロックしていた PowerShell 起動を回避。
+     - `refreshWindowsPath` / `fixPath`（`loadProfile: false`）: 共有の `WindowsPathRegistry` でレジストリ分を直接読む。起動時の PATH と
+       レジストリ分を区別し、更新でレジストリから消えたディレクトリだけを除去する。
      - `PortScanner.withWindowsProcessNames`・`HostResources.discoverSubprocessMounts`: それぞれ `QueryFullProcessImageNameW`
        （保護プロセスも `null` として TTL キャッシュ）と `GetLogicalDrives` / `GetDriveTypeW` / `GetVolumeInformationW` で `tasklist.exe`・`powershell.exe` spawn を回避。
   2. **Git 解決の single-flight 保護と Windows 並列数抑制**:
@@ -344,14 +344,14 @@ fork の重複を消します。意図が反映されていなければ、新し
      - `GitVcsDriverCore`・`VcsProcess`: Windows 限定で foreground git 同時実行数を `8 → 4`、`statusFetchProcesses` を `4 → 2` に抑え、
        共有キャッシュ lookup を `Effect.uninterruptible` で保護（POSIX の挙動は無変更）。
 - 場所:
-  - Win32 helper: `apps/server/src/process/win32Native.ts`、`apps/server/src/process/windowsTcpListeners.ts`
+  - Win32 helper: `apps/server/src/process/{windowsTcpListeners,windowsProcessTable,windowsProcessNames}.ts`、
+    `apps/server/src/resourceTelemetry/windowsFixedDrives.ts`、`packages/shared/src/shell.ts`（`WindowsPathRegistry`）
   - 呼び出し側: `apps/server/src/os-jank.ts`、`apps/server/src/preview/PortScanner.ts`、`apps/server/src/terminal/Manager.ts`、
     `apps/server/src/resourceTelemetry/HostResources.ts`、`apps/server/src/project/RepositoryIdentityResolver.ts`、
     `apps/server/src/vcs/{GitVcsDriverCore,VcsProcess}.ts`
   - テスト: `windowsTcpListeners.test.ts`、`os-jank.test.ts`、`RepositoryIdentityResolver.test.ts`、`Manager.test.ts`
 - 取り込み時: upstream が各箇所をネイティブ API（または `t3-resource-monitor` 等）へ置き換えたら upstream を優先し、重複分を整理する。
-  なお v0.1.16 で追加された `apps/server/src/process/windowsProcessEnvironment.ts`（`PortScanner.hasAgentServerForThreads` がエージェント所有リスナー判定で使用）は
-  PowerShell `Add-Type` を呼ぶため、ファイルフック環境の実機で遅延が見られた場合は `win32Native.ts` 化またはキャッシュを検討する。
+  `windowsProcessEnvironment.ts` も v0.1.17 から upstream のネイティブ実装を使用する。
 
 ### 21. Windows の起動時プローブ・子プロセス入場・Git 検出の負荷を抑える
 
@@ -359,7 +359,7 @@ fork の重複を消します。意図が反映されていなければ、新し
 - 場所:
   - Desktop 起動・WSL: `apps/desktop/src/shell/DesktopShellEnvironment.ts`、`apps/desktop/src/wsl/DesktopWslEnvironment.ts`、
     `apps/desktop/src/backend/DesktopBackend{Configuration,Manager}.ts`。既定では Windows の profile を読まず、バックエンドが
-    `os-jank.ts` / `win32Native.ts` でレジストリ分を補う。FFI が使えないか読み取りに失敗した場合は、期限付きの
+    `os-jank.ts` から共有のネイティブ PATH 読み取りでレジストリ分を補う。FFI が使えないか読み取りに失敗した場合は、期限付きの
     PowerShell `-NoProfile` にフォールバックする。旧 profile 読み込みは `T3CODE_LOAD_POWERSHELL_PROFILE=1` で明示する。
     既定経路はサーバーをシェル探索待ちにしない。
   - 入場制御: `apps/server/src/process/{SpawnWorker,WindowsSpawnAdmission}.ts`。全 Worker プールで単一の `windowsSpawnLock` を共有する。
@@ -377,6 +377,16 @@ fork の重複を消します。意図が反映されていなければ、新し
 - 取り込み時: 単一の spawn ロックと起動チケット、ACK と終了の区別、総数の枠を返した後も残る checkout 隔離を一緒に検証する。
   実 Worker 回帰テストと有限入場モデルは Win32 実機での停止確認に代わらない。診断用 Tailscale キャッシュを
   `policy/managedLimits.ts` の Serve 検査（fail-closed）へ流用しない。
+- 既知の残件（第 2 弾候補）: `process/externalLauncher.ts`（手動のファイル操作）、`peer/PeerNameLookup.ts`（peer DNS）、
+  `provider/DocumentText.ts`（添付の文書抽出）は起動時・定常時の spawn 集中経路ではないため、直接起動のまま。
+- 取り込み時（テスト）: fork の `CheckpointStore.isGitRepository` は信頼を再検証する `detectVerified` を使うため、upstream の `CheckpointCaptureService.test.ts` の Git コマンド列 assertion に `rev-parse` が増える（`forkProbes`）。upstream がそのコマンド列を変えたら、この分だけ足して合わせる。
+- 既知の限界: ネイティブ呼び出しが永久に戻らず Worker も停止できない場合は安全側で起動チケットを保持し続ける。有限モデルはこの場合の進行を保証しない。
+
+### 22. MCP OAuth の自動更新と No project 移動の安全策
+
+- `apps/server/src/mcp/McpClientOAuth.ts`: 待機していた更新は送信直前に現行の MCP 設定で OAuth の信頼先とクライアントを照合し、無効化・削除・変更で旧資格情報を送らない。
+- `apps/server/src/peer/handoff/HandoffScratch.ts`: 検査と tar の読み取りの間に元ファイルを差し替えられるため、No project の送信元でのパックだけを拒否する。通常の Git 移動と受信は変えない。
+- 取り込み時: upstream が各対策を実装したら upstream を優先する。scratch はリンクを追わず検査済みのファイル記述子から内容を取得するようになったら、ゲートを削除して公式実装に戻す。
 
 ## upstream の取り込み手順
 

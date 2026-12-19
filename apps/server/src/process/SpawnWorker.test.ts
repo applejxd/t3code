@@ -4,8 +4,8 @@ import * as NodeOS from "node:os";
 import * as NodePath from "node:path";
 import * as NodeWorkerThreads from "node:worker_threads";
 import * as NodeServices from "@effect/platform-node/NodeServices";
-import { describe, expect, it } from "@effect/vitest";
 import { vi } from "vite-plus/test";
+import { describe, expect, it } from "@effect/vitest";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as Fiber from "effect/Fiber";
@@ -18,12 +18,6 @@ import * as HostProcess from "@t3tools/shared/HostProcess";
 import { WindowsSpawnHint } from "@t3tools/shared/processAdmission";
 
 import * as SpawnWorker from "./SpawnWorker.ts";
-
-const envChdir = vi.hoisted(() => ({ supported: true }));
-vi.mock("@t3tools/shared/envTrampoline", async (importOriginal) => ({
-  ...(await importOriginal<typeof import("@t3tools/shared/envTrampoline")>()),
-  supportsEnvChdir: () => Promise.resolve(envChdir.supported),
-}));
 
 const once = NodeEvents.EventEmitter.once;
 const layer = SpawnWorker.layer.pipe(Layer.provide(NodeServices.layer));
@@ -206,6 +200,49 @@ describe("SpawnWorker", () => {
       }),
   );
 
+  it.live("does not return the launch ticket before an unstarted worker terminates", () =>
+    Effect.gen(function* () {
+      vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] });
+      const allowTermination = Promise.withResolvers<void>();
+      try {
+        const prototype = NodeWorkerThreads.Worker.prototype;
+        const post = prototype.postMessage;
+        let skippedLaunch = false;
+        using _post = vi.spyOn(prototype, "postMessage").mockImplementation(function (
+          this: NodeWorkerThreads.Worker,
+          message: WorkerReply,
+          transfer,
+        ) {
+          if (message.type === "spawn" && !skippedLaunch) skippedLaunch = true;
+          else post.call(this, message, transfer);
+        });
+        const first = yield* spawnShortBackground("process.exit(22)");
+        const firstError = once(first, "error");
+        const launcher = first.worker!;
+        const terminate = launcher.worker.terminate.bind(launcher.worker);
+        using terminateSpy = vi.spyOn(launcher.worker, "terminate").mockImplementation(async () => {
+          await allowTermination.promise;
+          return terminate();
+        });
+        yield* Effect.promise(() => vi.advanceTimersByTimeAsync(10_000));
+        expect(yield* Effect.promise(() => firstError)).toEqual([
+          expect.objectContaining({ code: "ETIMEDOUT" }),
+        ]);
+        expect(terminateSpy).toHaveBeenCalledOnce();
+        expect(Atomics.load(launcher.lock!, 0)).toBe(0);
+        const other = yield* spawnShortBackground("process.exit(23)");
+        const closed = once(other, "close");
+        expect(other.worker).toBeUndefined();
+        allowTermination.resolve();
+        expect(yield* Effect.promise(() => closed)).toEqual([23, null]);
+        expect(other.worker?.lock).toBe(launcher.lock);
+      } finally {
+        allowTermination.resolve();
+        vi.useRealTimers();
+      }
+    }),
+  );
+
   it.live(
     "ends a scoped Windows reaper through its original handle without requesting another",
     () =>
@@ -335,11 +372,18 @@ describe("SpawnWorker", () => {
       }
       // The launcher threads already exist, so this needs the server's environment at launch time.
       process.env.SPAWN_WORKER_LATE = "set after start";
-      const late = yield* spawner.spawn(
-        node("process.stdout.write(process.env.SPAWN_WORKER_LATE)"),
+      yield* Effect.gen(function* () {
+        const late = yield* spawner.spawn(
+          node("process.stdout.write(process.env.SPAWN_WORKER_LATE)"),
+        );
+        expect(yield* text(late.stdout)).toBe("set after start");
+      }).pipe(
+        Effect.ensuring(
+          Effect.sync(() => {
+            delete process.env.SPAWN_WORKER_LATE;
+          }),
+        ),
       );
-      expect(yield* text(late.stdout)).toBe("set after start");
-      delete process.env.SPAWN_WORKER_LATE;
       const extra = yield* spawner.spawn(
         node("require('node:fs').writeSync(3, 'fd3 value')", [], {
           additionalFds: { fd3: { type: "output" } },

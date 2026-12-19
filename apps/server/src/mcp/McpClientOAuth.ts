@@ -1,22 +1,34 @@
 // T3 Code signs agents' MCP servers in itself and keeps the tokens in its secret store.
 // Only the MCP gateway reads them, to add them to the upstream request; they never reach
 // provider config, logs, transcripts or tool output.
-import type { ResolvedMcpServer } from "@t3tools/contracts";
+import { ProjectId, type ResolvedMcpServer, type ServerSettings } from "@t3tools/contracts";
+import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as Clock from "effect/Clock";
 import * as Context from "effect/Context";
 import * as Digest from "effect/crypto/Digest";
 import * as SecureRandom from "effect/crypto/SecureRandom";
+import * as Duration from "effect/Duration";
 import * as Effect from "effect/Effect";
+import * as FiberMap from "effect/FiberMap";
 import * as Base64Url from "effect/encoding/Base64Url";
 import { FetchHttpClient, HttpClient, HttpClientRequest } from "effect/http";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
+import * as Semaphore from "effect/Semaphore";
+import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
 import * as Stream from "effect/Stream";
 
 import * as KeyedLock from "@t3tools/shared/KeyedLock";
 
 import * as ServerSecretStore from "../auth/ServerSecretStore.ts";
+import { readLoginShellVariables } from "../os-jank.ts";
+import * as Settings from "../serverSettings.ts";
+import {
+  environmentReferenceNames,
+  expandEnvironmentReferences,
+} from "./mcpEnvironmentReferences.ts";
+import { gatewayCandidate } from "./mcpGatewayPolicy.ts";
 import { parseCredentialDestination } from "./mcpUpstreamDestination.ts";
 
 /** Safe to show: never carries a URL with a code, a token or a secret. */
@@ -84,6 +96,8 @@ interface PendingSignIn {
 }
 
 const REFRESH_MARGIN_MS = 5 * 60_000;
+/** The background refresh waits at least this long, so a short-lived or unrefreshable token never spins. */
+const BACKGROUND_RETRY_MS = 60_000;
 const PENDING_TTL_MS = 10 * 60_000;
 /** RFC 6749 token error codes; anything else an upstream sends is not shown. */
 const OAUTH_ERROR_CODES: ReadonlySet<string> = new Set([
@@ -152,6 +166,17 @@ const configuredOAuth = (server: ResolvedMcpServer) =>
   server.transport.type === "http" ? server.transport.oauth : undefined;
 const configuredSecret = (server: ResolvedMcpServer) =>
   configuredOAuth(server)?.clientSecret?.value || undefined;
+
+// Grants are shared by name and URL across projects. Recheck only definitions of this name.
+const configuredRefreshServers = (settings: ServerSettings, name: string) =>
+  [
+    gatewayCandidate(settings, { projectId: null }, name),
+    ...Object.entries(settings.projectSettingsOverrides).flatMap(([id, overrides]) =>
+      overrides.mcpServers && Object.hasOwn(overrides.mcpServers, name)
+        ? [gatewayCandidate(settings, { projectId: ProjectId.make(id) }, name)]
+        : [],
+    ),
+  ].filter((candidate) => candidate !== undefined);
 
 /**
  * Where a client from settings may sign in: the issuer pinned in settings, else, when it has a
@@ -270,14 +295,23 @@ const make = Effect.gen(function* () {
   const http = yield* HttpClient.HttpClient;
   const digest = yield* Digest.Digest;
   const random = yield* SecureRandom.SecureRandom;
+  const settings = yield* Effect.serviceOption(Settings.ServerSettingsService);
+  const spawner = yield* Effect.serviceOption(ChildProcessSpawner.ChildProcessSpawner);
   const pending = new Map<string, PendingSignIn>();
   const discovered = new Map<string, { readonly at: number; readonly value: Discovery | null }>();
   // Per server, so one slow sign-in server never holds another server's requests.
   const refreshLock = yield* KeyedLock.make<string>();
+  const scheduledRefreshQueue = yield* Semaphore.make(1);
   /** Grants a refresh rotated that couldn't be saved yet; they stay authoritative until saved. */
   const unsaved = new Map<string, StoredToken>();
   /** Sign-outs per server, so a start that began before one never publishes its attempt. */
   const signOuts = new Map<string, number>();
+  /** The grant each background refresh waits on and the configuration it must revalidate. */
+  const backgroundGrants = new Map<
+    string,
+    { readonly server: ResolvedMcpServer; readonly expiresAt: number }
+  >();
+  const backgroundRefreshes = yield* FiberMap.make<string>();
 
   // Name and URL: two projects can give one name different servers, each with its own grant.
   const keyOf = (server: ResolvedMcpServer) =>
@@ -649,92 +683,196 @@ const make = Effect.gen(function* () {
         if (pending.get(key) === attempt) pending.delete(key);
       }),
     );
+    yield* keepFresh(key, server, grant);
+  });
+
+  const withRefreshSettings = Effect.fn("McpClientOAuth.withRefreshSettings")(function* <A>(
+    previous: ResolvedMcpServer,
+    token: StoredToken,
+    sendRefresh: (server: ResolvedMcpServer) => Effect.Effect<A>,
+  ) {
+    if (Option.isNone(settings)) return undefined;
+    const env = yield* HostProcess.Environment;
+    let shell: Partial<Record<string, string>> = {};
+    if (Option.isSome(spawner)) {
+      const current = yield* settings.value.getSettings.pipe(Effect.option);
+      if (Option.isNone(current)) return undefined;
+      const candidates = configuredRefreshServers(current.value, previous.name);
+      const unset = environmentReferenceNames(candidates).filter((name) => env[name] === undefined);
+      if (unset.length !== 0) {
+        shell = yield* readLoginShellVariables(unset).pipe(
+          Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, spawner.value),
+        );
+      }
+    }
+    const previousOAuth = configuredOAuth(previous);
+    // Hold the settings write lock through the bounded POST, not through shell discovery.
+    return yield* settings.value
+      .withSettingsSnapshot((current) => {
+        const candidates = configuredRefreshServers(current, previous.name);
+        const { servers } = expandEnvironmentReferences(
+          candidates,
+          (name) => env[name] ?? shell[name],
+        );
+        const matched = servers.find((server) => {
+          const oauth = configuredOAuth(server);
+          return (
+            urlOf(server) === token.url &&
+            oauth?.issuer === previousOAuth?.issuer &&
+            oauth?.tokenEndpoint === previousOAuth?.tokenEndpoint &&
+            oauth?.clientId === previousOAuth?.clientId &&
+            configuredSecret(server) === configuredSecret(previous) &&
+            grantMatches(server, token)
+          );
+        });
+        return matched === undefined ? Effect.undefined : sendRefresh(matched);
+      })
+      .pipe(Effect.orElseSucceed(() => undefined));
   });
 
   /**
    * A token good for a few more minutes, refreshed when it isn't or when the upstream just
    * refused it; none once it can't be.
    */
-  const freshToken = (server: ResolvedMcpServer, refused?: string) =>
+  const freshToken = (
+    server: ResolvedMcpServer,
+    refused?: string,
+    background = false,
+  ): Effect.Effect<StoredToken | undefined> =>
     keyOf(server).pipe(
       Effect.flatMap((key) =>
-        refreshLock.withLock(
-          key,
-          Effect.gen(function* () {
-            const stored = yield* readStored(server);
-            if (Option.isNone(stored)) return undefined;
-            const token = stored.value;
-            if (unsaved.has(key)) {
-              yield* writeStored(server, token).pipe(
-                Effect.tap(() => Effect.sync(() => unsaved.delete(key))),
-                Effect.ignore,
-              );
-            }
-            const now = yield* Clock.currentTimeMillis;
-            const rejected = refused !== undefined && refused === token.accessToken;
-            if (
-              !rejected &&
-              (token.expiresAt === undefined || token.expiresAt - now > REFRESH_MARGIN_MS)
-            ) {
-              return token;
-            }
-            if (token.refreshToken === undefined) {
-              // A token that still works lasts until it expires; then the user signs in again.
-              if (!rejected && token.expiresAt !== undefined && token.expiresAt > now) return token;
-              yield* forget(server);
-              return undefined;
-            }
-            const refreshed = yield* tokenRequest(
-              server,
-              token.tokenEndpoint,
-              {
-                grant_type: "refresh_token",
-                refresh_token: token.refreshToken,
-                resource: token.resource,
-              },
-              { id: token.clientId, secret: clientSecretOf(server, token) },
-              token.basicAuth === true,
-            ).pipe(Effect.result);
-            if (refreshed._tag === "Failure") {
-              // The request took time: the old token must still be good now, not when it began.
-              const after = yield* Clock.currentTimeMillis;
-              const usable =
-                !rejected && token.expiresAt !== undefined && token.expiresAt > after
-                  ? token
-                  : undefined;
-              // Only a refused grant is forgotten; an outage keeps it for the next try.
-              if (refreshed.failure.rejected === true && usable === undefined) {
-                yield* forget(server);
+        refreshLock
+          .withLock(
+            key,
+            Effect.gen(function* () {
+              const stored = yield* readStored(server);
+              if (Option.isNone(stored)) return undefined;
+              const token = stored.value;
+              if (unsaved.has(key)) {
+                yield* writeStored(server, token).pipe(
+                  Effect.tap(() => Effect.sync(() => unsaved.delete(key))),
+                  Effect.ignore,
+                );
               }
-              return usable;
-            }
-            // A refresh without `expires_in` leaves no expiry, not the old token's.
-            const { expiresAt: _previous, ...kept } = token;
-            const next: StoredToken = {
-              ...kept,
-              ...refreshed.success,
-              refreshToken: refreshed.success.refreshToken ?? token.refreshToken,
-            };
-            // The issuer may already have retired the old refresh token: until the new grant is
-            // saved, it stays the one this process uses.
-            yield* writeStored(server, next).pipe(
-              Effect.tap(() => Effect.sync(() => unsaved.delete(key))),
-              Effect.catch(() =>
-                Effect.sync(() => unsaved.set(key, next)).pipe(
-                  Effect.andThen(
-                    Effect.logWarning("mcp-client-oauth.save-failed", { server: server.name }),
+              const now = yield* Clock.currentTimeMillis;
+              const rejected = refused !== undefined && refused === token.accessToken;
+              if (
+                !rejected &&
+                (token.expiresAt === undefined || token.expiresAt - now > REFRESH_MARGIN_MS)
+              ) {
+                return token;
+              }
+              const refreshToken = token.refreshToken;
+              if (refreshToken === undefined) {
+                // A token that still works lasts until it expires; then the user signs in again.
+                if (!rejected && token.expiresAt !== undefined && token.expiresAt > now)
+                  return token;
+                yield* forget(server);
+                return undefined;
+              }
+              const sendRefresh = (refreshServer: ResolvedMcpServer) =>
+                tokenRequest(
+                  refreshServer,
+                  token.tokenEndpoint,
+                  {
+                    grant_type: "refresh_token",
+                    refresh_token: refreshToken,
+                    resource: token.resource,
+                  },
+                  { id: token.clientId, secret: clientSecretOf(refreshServer, token) },
+                  token.basicAuth === true,
+                ).pipe(Effect.result);
+              const refreshed = background
+                ? yield* withRefreshSettings(server, token, sendRefresh)
+                : yield* sendRefresh(server);
+              if (refreshed === undefined) {
+                yield* Effect.logInfo("mcp-client-oauth.refresh-stopped", {
+                  server: server.name,
+                  reason: "current settings no longer authorize the grant or could not be read",
+                });
+                return undefined;
+              }
+              if (refreshed._tag === "Failure") {
+                // The request took time: the old token must still be good now, not when it began.
+                const after = yield* Clock.currentTimeMillis;
+                const usable =
+                  !rejected && token.expiresAt !== undefined && token.expiresAt > after
+                    ? token
+                    : undefined;
+                // Only a refused grant is forgotten; an outage keeps it for the next try.
+                if (refreshed.failure.rejected === true && usable === undefined) {
+                  yield* forget(server);
+                }
+                return usable;
+              }
+              // A refresh without `expires_in` leaves no expiry, not the old token's.
+              const { expiresAt: _previous, ...kept } = token;
+              const next: StoredToken = {
+                ...kept,
+                ...refreshed.success,
+                refreshToken: refreshed.success.refreshToken ?? token.refreshToken,
+              };
+              // The issuer may already have retired the old refresh token: until the new grant is
+              // saved, it stays the one this process uses.
+              yield* writeStored(server, next).pipe(
+                Effect.tap(() => Effect.sync(() => unsaved.delete(key))),
+                Effect.catch(() =>
+                  Effect.sync(() => unsaved.set(key, next)).pipe(
+                    Effect.andThen(
+                      Effect.logWarning("mcp-client-oauth.save-failed", { server: server.name }),
+                    ),
                   ),
                 ),
-              ),
-            );
-            return next;
-            // A caller that stops must not abandon a refresh between the issuer rotating the
-            // grant and its save. Waiting for the lock stays interruptible, and each request
-            // still ends at its own timeout.
-          }).pipe(Effect.uninterruptible),
-        ),
+              );
+              return next;
+              // A caller that stops must not abandon a refresh between the issuer rotating the
+              // grant and its save. Waiting for the lock stays interruptible, and each request
+              // still ends at its own timeout.
+            }).pipe(Effect.uninterruptible),
+          )
+          .pipe(Effect.tap((token) => keepFresh(key, server, token))),
       ),
     );
+
+  /**
+   * Refreshes a grant ahead of its expiry even while nothing calls the server, so a request
+   * rarely waits on the issuer and an idle refresh token doesn't lapse. One per server, timed
+   * to the newest grant; it ends when the grant can no longer be refreshed, and a sign-out stops it.
+   */
+  const keepFresh = (key: string, server: ResolvedMcpServer, token: StoredToken | undefined) =>
+    Effect.suspend(() => {
+      if (token?.refreshToken === undefined || token.expiresAt === undefined) {
+        backgroundGrants.delete(key);
+        return Effect.void;
+      }
+      const waitingOn = backgroundGrants.get(key)?.expiresAt;
+      backgroundGrants.set(key, { server, expiresAt: token.expiresAt });
+      if (waitingOn === token.expiresAt) return Effect.void;
+      // Replaces the refresh timed to an older grant, even when this runs inside it.
+      return FiberMap.run(backgroundRefreshes, key, refreshAhead(key, token.expiresAt)).pipe(
+        Effect.asVoid,
+      );
+    });
+
+  // Untraced: one span would last as long as the sign-in.
+  const refreshAhead = Effect.fnUntraced(function* (key: string, expiresAt: number) {
+    for (;;) {
+      const due = expiresAt - REFRESH_MARGIN_MS - (yield* Clock.currentTimeMillis);
+      yield* Effect.sleep(Duration.millis(Math.max(due, BACKGROUND_RETRY_MS)));
+      // The keyed refresh fiber queues once, before either the grant or settings lock.
+      const refreshed = yield* scheduledRefreshQueue.withPermit(
+        Effect.suspend(() => {
+          const grant = backgroundGrants.get(key);
+          return grant?.expiresAt === expiresAt
+            ? freshToken(grant.server, undefined, true)
+            : Effect.undefined;
+        }),
+      );
+      // Only an unchanged grant (the issuer was unreachable) is retried here; a new one has
+      // its own refresh, and a lapsed one has none.
+      if (refreshed?.expiresAt !== expiresAt) return;
+    }
+  });
 
   /**
    * Whether anything answers at the server's address, whatever the status. HEAD, since a GET to
@@ -783,6 +921,8 @@ const make = Effect.gen(function* () {
 
   const signOut = Effect.fn("McpClientOAuth.signOut")(function* (server: ResolvedMcpServer) {
     const key = yield* keyOf(server);
+    backgroundGrants.delete(key);
+    yield* FiberMap.remove(backgroundRefreshes, key);
     yield* refreshLock.withLock(
       key,
       Effect.gen(function* () {

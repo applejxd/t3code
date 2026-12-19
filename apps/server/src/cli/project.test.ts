@@ -4,6 +4,8 @@ import { DEFAULT_SIGNAL_EXPORT } from "@t3tools/shared/observability";
 import * as NodeFS from "node:fs";
 import * as NodeOS from "node:os";
 import * as NodePath from "node:path";
+import * as NodeWorkerThreads from "node:worker_threads";
+import { vi } from "vite-plus/test";
 
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as NodeServices from "@effect/platform-node/NodeServices";
@@ -18,17 +20,17 @@ import {
 } from "@t3tools/contracts";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as NetService from "@t3tools/shared/Net";
+import * as ConfigProvider from "effect/ConfigProvider";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as References from "effect/References";
 import * as Stream from "effect/Stream";
-import { Command } from "effect/cli";
 import { FetchHttpClient } from "effect/http";
 
 import * as ServerSecretStore from "../auth/ServerSecretStore.ts";
-import { cli } from "../binCli.ts";
+import { runCliWith } from "../binCli.ts";
 import * as ServerConfig from "../config.ts";
 import * as EventSink from "../orchestration-v2/EventSink.ts";
 import * as EventStore from "../orchestration-v2/EventStore.ts";
@@ -55,7 +57,7 @@ const layerCliRuntime = Layer.mergeAll(
   FetchHttpClient.layer,
 );
 const runCli = (args: ReadonlyArray<string>) =>
-  Command.runWith(cli, { version: "0.0.0" })(args).pipe(Effect.provide(layerCliRuntime));
+  runCliWith(args, { version: "0.0.0" }).pipe(Effect.provide(layerCliRuntime));
 
 const makeConfig = (baseDir: string) =>
   Effect.gen(function* () {
@@ -120,6 +122,51 @@ const withProjectService = <A, E>(
 
 const readProjects = (baseDir: string) =>
   withProjectService(baseDir, (projects) => projects.snapshot);
+
+it.live("admits Git probes for offline Windows project commands through the spawn worker", () =>
+  Effect.gen(function* () {
+    const fs = yield* FileSystem.FileSystem;
+    const baseDir = yield* fs.makeTempDirectoryScoped();
+    const cwd = yield* fs.makeTempDirectoryScoped();
+    const calls: Array<ReadonlyArray<string>> = [];
+    const prototype = NodeWorkerThreads.Worker.prototype;
+    const post = prototype.postMessage;
+    using _worker = vi.spyOn(prototype, "postMessage").mockImplementation(function (
+      this: NodeWorkerThreads.Worker,
+      message: { type: string; id: number; args?: ReadonlyArray<string> },
+      transfer,
+    ) {
+      if (message.type === "spawn" && message.args?.includes("rev-parse")) {
+        calls.push(message.args);
+        queueMicrotask(() =>
+          this.emit("message", {
+            type: "error",
+            id: message.id,
+            error: { code: "ENOENT", message: "fixture has no Git" },
+          }),
+        );
+      } else post.call(this, message, transfer);
+    });
+    yield* fs.makeDirectory(NodePath.join(cwd, ".git"));
+    yield* Effect.gen(function* () {
+      yield* runCli(["project", "add", cwd, "--title", "Before", "--base-dir", baseDir]);
+      yield* runCli(["project", "rename", cwd, "After", "--base-dir", baseDir]);
+    }).pipe(
+      Effect.provideService(HostProcess.Platform, "win32"),
+      Effect.provide(
+        ConfigProvider.layer(
+          ConfigProvider.fromEnv({
+            env: {
+              T3CODE_DEV_MANAGED_POLICY_PATH: NodePath.join(baseDir, "no-policy.json"),
+            },
+          }),
+        ),
+      ),
+    );
+    assert.include(calls[0] ?? [], "--show-toplevel");
+    assert.equal((yield* readProjects(baseDir)).projects[0]?.title, "After");
+  }).pipe(Effect.provide(NodeServices.layer), Effect.scoped),
+);
 
 it.effect(
   "adds, renames, and removes projects, and tracks folders on add, through the V2 project CLI domain",
@@ -473,6 +520,27 @@ const readNativeThreadState = Effect.fn("ProjectCliTest.readNativeThreadState")(
 it.layer(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))(
   "project deletion with native V2 threads",
   (it) => {
+    it.effect.skipIf(HostProcess.Platform.defaultValue() === "win32")(
+      "does not remove a project from a sibling whose name ends in a space",
+      () =>
+        Effect.gen(function* () {
+          const fs = yield* FileSystem.FileSystem;
+          const { baseDir, workspaceRoot, project } = yield* makeProjectLookupFixture();
+          const sibling = `${workspaceRoot} `;
+          yield* fs.makeDirectory(sibling);
+          const threadId = ThreadId.make("sibling-thread");
+          yield* seedNativeThreads(baseDir, [
+            { id: threadId, projectId: project.id, archived: false },
+          ]);
+
+          const result = yield* Effect.result(
+            runCli(["project", "remove", sibling, "--force", "--base-dir", baseDir]),
+          );
+          assert.isNull((yield* readNativeThreadState(baseDir, threadId)).thread.deletedAt);
+          assert.equal(result._tag, "Failure");
+        }),
+    );
+
     it.effect.each([
       { label: "an active thread", archived: false, missing: false },
       {

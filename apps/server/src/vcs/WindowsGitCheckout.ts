@@ -57,6 +57,30 @@ const diffFlags = new Set([
   "-M",
 ]);
 
+const cloneValueOptions = new Set([
+  "-b",
+  "--branch",
+  "-c",
+  "--config",
+  "-j",
+  "--jobs",
+  "-o",
+  "--origin",
+  "-u",
+  "--upload-pack",
+  "--bundle-uri",
+  "--depth",
+  "--filter",
+  "--ref-format",
+  "--reference",
+  "--reference-if-able",
+  "--revision",
+  "--separate-git-dir",
+  "--shallow-exclude",
+  "--shallow-since",
+  "--template",
+]);
+
 const initValueOptions = new Set([
   "-b",
   "--initial-branch",
@@ -176,6 +200,32 @@ export const windowsGitCheckout = Effect.fnUntraced(function* (
   });
 
   if (gitDir) return yield* canonical(path.resolve(cwd, gitDir));
+  if (command === "clone") {
+    const operands: string[] = [];
+    let separateGitDir: string | undefined;
+    for (let index = 0; index < commandArgs.length; index++) {
+      const arg = commandArgs[index]!;
+      if (arg === "--") {
+        operands.push(...commandArgs.slice(index + 1));
+        break;
+      }
+      if (!arg.startsWith("-")) {
+        operands.push(arg);
+        continue;
+      }
+      if (arg === "--bare" || arg === "--mirror") bare = true;
+      const option = arg.split("=", 1)[0]!;
+      if (!cloneValueOptions.has(option)) continue;
+      const value = arg.includes("=") ? arg.slice(option.length + 1) : commandArgs[++index];
+      if (option === "--separate-git-dir") separateGitDir = value;
+    }
+    if (separateGitDir) return yield* canonical(path.resolve(cwd, separateGitDir));
+    if (operands.length === 2) {
+      const folder = yield* canonical(path.resolve(cwd, operands[1]!));
+      if (bare) return folder;
+      return (yield* resolveDotGit(folder)) ?? path.join(folder, ".git");
+    }
+  }
   if (command === "init") {
     let target = cwd;
     let separateGitDir: string | undefined;

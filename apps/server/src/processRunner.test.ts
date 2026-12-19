@@ -16,8 +16,10 @@ import * as Scope from "effect/Scope";
 import * as PlatformError from "effect/PlatformError";
 import * as Sink from "effect/Sink";
 import * as Stream from "effect/Stream";
+import * as TestClock from "effect/testing/TestClock";
 import { ChildProcess, ChildProcessSpawner } from "effect/process";
 import * as HostProcess from "@t3tools/shared/HostProcess";
+import { ProcessScopeCloseDeadline } from "@t3tools/provider-core/server/collectStreamText";
 import { WindowsSpawnHint } from "@t3tools/shared/processAdmission";
 import { SpawnExecutableResolution } from "@t3tools/shared/shell";
 
@@ -133,6 +135,24 @@ describe("runProcess", () => {
     );
   });
 
+  it.effect("hands a shell-mode command line to cmd.exe unquoted", () => {
+    const line = 'node -e "process.exit(0)" && echo "done"';
+    const spawner = makeSpawner((command) =>
+      Effect.sync(() => {
+        expect(command.command).toBe(line);
+        expect(command.args).toEqual([]);
+        expect(command.options.shell).toBe("C:\\Windows\\System32\\cmd.exe");
+        return makeHandle({ stdout: "" });
+      }),
+    );
+
+    return runWith(spawner)({ command: "cmd.exe", args: [line], shell: true }).pipe(
+      Effect.provideService(HostProcess.Platform, "win32"),
+      Effect.provideService(HostProcess.Environment, { PATH: "C:\\Windows\\System32" }),
+      Effect.provideService(SpawnExecutableResolution, () => "C:\\Windows\\System32\\cmd.exe"),
+    );
+  });
+
   it.effect("fails when output exceeds max buffer in default mode", () =>
     Effect.gen(function* () {
       const spawner = makeSpawner(() => Effect.succeed(makeHandle({ stdout: "x".repeat(2048) })));
@@ -227,6 +247,71 @@ describe("runProcess", () => {
 
       expect(result.stdout).toBe("ok\n");
       expect(result.code).toBe(0);
+    }),
+  );
+
+  it.effect.each([
+    { platform: "linux", overflow: false },
+    { platform: "linux", overflow: true },
+    { platform: "win32", overflow: false },
+    { platform: "win32", overflow: true },
+  ] as const)(
+    "bounds finalization only on Windows after a regular process result: %j",
+    ({ platform, overflow }) =>
+      Effect.gen(function* () {
+        const closing = yield* Deferred.make<void>();
+        const release = yield* Deferred.make<void>();
+        yield* Effect.addFinalizer(() => Deferred.succeed(release, undefined));
+        const spawner = ChildProcessSpawner.make(() =>
+          Effect.acquireRelease(Effect.succeed(makeHandle({ stdout: "output" })), () =>
+            Deferred.succeed(closing, undefined).pipe(Effect.andThen(Deferred.await(release))),
+          ),
+        );
+        const run = yield* runWith(spawner)({
+          command: "probe",
+          args: [],
+          maxOutputBytes: overflow ? 1 : 10,
+        }).pipe(
+          Effect.provideService(HostProcess.Platform, platform),
+          Effect.provideService(ProcessScopeCloseDeadline, "0 millis"),
+          Effect.result,
+          Effect.forkDetach,
+        );
+        yield* Deferred.await(closing);
+        if (platform === "linux") {
+          yield* TestClock.adjust("10 seconds");
+          expect(run.pollUnsafe()).toBeUndefined();
+          yield* Deferred.succeed(release, undefined);
+        }
+        expect((yield* Fiber.join(run))._tag).toBe(overflow ? "Failure" : "Success");
+      }),
+  );
+
+  // macOS `U` and Linux `D` states survive SIGKILL, so the spawner's release never sees an exit.
+  it.effect("times out on time even when the child never exits after being killed", () =>
+    Effect.gen(function* () {
+      const release = yield* Deferred.make<void>();
+      yield* Effect.addFinalizer(() => Deferred.succeed(release, undefined));
+      const spawner = ChildProcessSpawner.make(() =>
+        Effect.acquireRelease(Effect.succeed(makeHandle({ exitCode: Effect.never })), () =>
+          Deferred.await(release),
+        ),
+      );
+
+      const fiber = yield* runWith(spawner)({
+        command: "lsof",
+        args: [],
+        timeout: "1 second",
+      }).pipe(
+        Effect.provideService(ProcessScopeCloseDeadline, "0 millis"),
+        Effect.flip,
+        Effect.forkDetach,
+      );
+      yield* TestClock.adjust("30 seconds");
+
+      const exit = fiber.pollUnsafe();
+      expect(exit, "run returned within its timeout").toBeDefined();
+      expect(exit && Exit.isSuccess(exit) ? exit.value._tag : exit).toBe("ProcessTimeoutError");
     }),
   );
 });

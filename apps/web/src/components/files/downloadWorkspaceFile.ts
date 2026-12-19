@@ -1,9 +1,7 @@
 import { resolveAssetUrl } from "@t3tools/client-runtime/state/assets";
 import { executeAtomQuery, squashAtomCommandFailure } from "@t3tools/client-runtime/state/runtime";
 import type { AssetResource, EnvironmentId } from "@t3tools/contracts";
-import { msg } from "gt-react";
-
-import { m } from "~/i18n/messages";
+import { getMessages, msg } from "gt-react";
 import { appAtomRegistry } from "~/rpc/atomRegistry";
 import { assetEnvironment } from "~/state/assets";
 
@@ -28,7 +26,7 @@ export async function downloadWorkspaceAsset(input: {
   readonly fileName: string;
 }): Promise<void> {
   if (input.httpBaseUrl === null) {
-    throw new Error(m(msg("Reconnect to the environment and try again.")));
+    throw new Error((await getMessages())(msg("Reconnect to the environment and try again.")));
   }
   const result = await executeAtomQuery(
     appAtomRegistry,
@@ -43,12 +41,12 @@ export async function downloadWorkspaceAsset(input: {
   }
   const url = resolveAssetUrl(input.httpBaseUrl, result.value.relativeUrl);
   if (url === null) {
-    throw new Error(m(msg("Reconnect to the environment and try again.")));
+    throw new Error((await getMessages())(msg("Reconnect to the environment and try again.")));
   }
   if (typeof window.desktopBridge?.downloadFile === "function") {
     const started = await window.desktopBridge.downloadFile({ url });
     if (!started) {
-      throw new Error(m(msg("The file could not be loaded. Try again.")));
+      throw new Error((await getMessages())(msg("The file could not be loaded. Try again.")));
     }
     return;
   }

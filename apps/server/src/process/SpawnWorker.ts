@@ -686,12 +686,12 @@ class SpawnWorker {
       releaseTicket();
       reclaimWindowsQuarantines();
     };
-    void this.worker.terminate().then(stopped, () => this.worker.once("exit", stopped));
     if (holdsTicket) {
+      // A different owner (including 0) doesn't prove this worker already ran the launch.
       const unlocked = Atomics.waitAsync(lock, 0, this.threadId);
       if (unlocked.async) void unlocked.value.then(releaseTicket);
-      else queueMicrotask(releaseTicket);
     }
+    void this.worker.terminate().then(stopped, () => this.worker.once("exit", stopped));
   }
 }
 

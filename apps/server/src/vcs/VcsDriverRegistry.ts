@@ -12,6 +12,7 @@ const encodeLayoutToken = Schema.encodeSync(Schema.fromJsonString(Schema.Unknown
 
 import type { VcsDriverKind, VcsError, VcsRepositoryIdentity } from "@t3tools/contracts";
 import { VcsUnsupportedOperationError } from "@t3tools/contracts";
+import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as GitVcsDriver from "./GitVcsDriver.ts";
 import {
   foldersBelowRoot,
@@ -19,6 +20,7 @@ import {
 } from "@t3tools/shared/gitRepositoryCandidate";
 import * as VcsProjectConfig from "./VcsProjectConfig.ts";
 import * as VcsDriver from "./VcsDriver.ts";
+import * as VcsProcess from "./VcsProcess.ts";
 
 const DETECTION_CACHE_CAPACITY = 2_048;
 // Cached hits still stat disk, so the TTL bounds only undetectable changes.
@@ -69,9 +71,10 @@ function parseDetectionCacheKey(key: string): {
   };
 }
 
-export const make = Effect.gen(function* () {
+const make = Effect.gen(function* () {
   const fileSystem = yield* FileSystem.FileSystem;
   const path = yield* Path.Path;
+  const platform = yield* HostProcess.Platform;
   const projectConfig = yield* VcsProjectConfig.VcsProjectConfig;
   const git = yield* GitVcsDriver.makeVcsDriver;
   const drivers: Partial<Record<VcsDriverKind, VcsDriver.VcsDriver["Service"]>> = {
@@ -142,42 +145,48 @@ export const make = Effect.gen(function* () {
     | { readonly kind: "absent" | "unrecognized" }
     | { readonly kind: "unavailable" | "rejected"; readonly error: VcsError };
 
-  const verifiedDetections = yield* Cache.makeWith<string, Detection>(
-    Effect.fnUntraced(function* (key) {
-      const { cwd, kind } = parseDetectionCacheKey(key);
-      if (kind === "git" && !(yield* hasGitRepositoryCandidate(fileSystem, path, cwd))) {
-        return { kind: "absent" };
-      }
-      return yield* get(kind).pipe(
-        Effect.flatMap((driver) =>
-          driver.detectRepository(cwd).pipe(
-            Effect.flatMap((repository) =>
-              repository === null
-                ? Effect.succeed<Detection>({ kind: "unrecognized" })
-                : readDiskToken(cwd, repository).pipe(
-                    Effect.map((layoutToken): Detection => ({
-                      kind: "present",
-                      handle: { kind, driver, repository, layoutToken: layoutToken ?? "" },
-                    })),
-                  ),
-            ),
+  const probeDetection = Effect.fnUntraced(function* (key: string): Effect.fn.Return<Detection> {
+    const { cwd, kind } = parseDetectionCacheKey(key);
+    if (kind === "git" && !(yield* hasGitRepositoryCandidate(fileSystem, path, cwd))) {
+      return { kind: "absent" };
+    }
+    return yield* get(kind).pipe(
+      Effect.flatMap((driver) =>
+        driver.detectRepository(cwd).pipe(
+          Effect.flatMap((repository) =>
+            repository === null
+              ? Effect.succeed<Detection>({ kind: "unrecognized" })
+              : readDiskToken(cwd, repository).pipe(
+                  Effect.map((layoutToken): Detection => ({
+                    kind: "present",
+                    handle: { kind, driver, repository, layoutToken: layoutToken ?? "" },
+                  })),
+                ),
           ),
         ),
-        Effect.catch((error): Effect.Effect<Detection> =>
-          Effect.succeed({
-            kind:
-              error._tag === "VcsRepositoryDetectionError" ||
-              (error._tag === "VcsProcessExitError" &&
-                error.operation === GitVcsDriver.WORK_TREE_PROBE_OPERATION)
-                ? "rejected"
-                : "unavailable",
-            error,
-          }),
-        ),
-      );
-    }),
-    { capacity: DETECTION_CACHE_CAPACITY, timeToLive: () => Duration.zero },
-  );
+      ),
+      Effect.catch((error): Effect.Effect<Detection> =>
+        Effect.succeed({
+          kind:
+            error._tag === "VcsRepositoryDetectionError" ||
+            (error._tag === "VcsProcessExitError" &&
+              error.operation === GitVcsDriver.WORK_TREE_PROBE_OPERATION)
+              ? "rejected"
+              : "unavailable",
+          error,
+        }),
+      ),
+    );
+  });
+  const verifiedDetections = yield* Cache.makeWith(probeDetection, {
+    capacity: DETECTION_CACHE_CAPACITY,
+    timeToLive: () => Duration.zero,
+  });
+  // Checkpoint preparation must not wait on a cancellable speculative probe.
+  const readVerifiedDetection = (key: string) =>
+    Effect.flatMap(VcsProcess.CheckpointPreparation, (preparing) =>
+      preparing ? probeDetection(key) : Cache.get(verifiedDetections, key),
+    );
   // Display can reuse a layout, but protected Git config can change without touching it.
   const detectionCache = yield* Cache.makeWith(
     (key: string) => Cache.get(verifiedDetections, key),
@@ -190,7 +199,9 @@ export const make = Effect.gen(function* () {
             ? DETECTION_CACHE_TTL
             : exit.value.kind === "unavailable"
               ? Duration.seconds(3)
-              : Duration.millis(500),
+              : exit.value.kind === "unrecognized" && platform !== "win32"
+                ? Duration.zero
+                : Duration.millis(500),
     },
   );
 
@@ -207,10 +218,12 @@ export const make = Effect.gen(function* () {
     "VcsDriverRegistry.detectVerified",
   )(function* (input) {
     const key = yield* resolveDetectionKey(input);
-    return yield* detectedHandle(yield* Cache.get(verifiedDetections, key));
+    return yield* detectedHandle(yield* readVerifiedDetection(key));
   });
   const detect = Effect.fn("VcsDriverRegistry.detect")(function* (input: VcsDriverResolveInput) {
     const key = yield* resolveDetectionKey(input);
+    if (yield* VcsProcess.CheckpointPreparation)
+      return yield* detectedHandle(yield* probeDetection(key));
     let cached = yield* Cache.get(detectionCache, key);
     const changed =
       cached.kind === "present"

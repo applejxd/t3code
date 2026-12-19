@@ -56,6 +56,36 @@ const captureProcessResult = (
   );
 
 describe("VcsProcess.run", () => {
+  it.effect.each(["linux", "win32"] as const)(
+    "only defaults Git optional locks off on Windows: %s",
+    (platform) =>
+      Effect.gen(function* () {
+        const values: Array<string | undefined> = [];
+        const service = yield* makeVcsProcess.pipe(
+          Effect.provideService(HostProcess.Platform, platform),
+          Effect.provideService(ProcessRunner.ProcessRunner, {
+            run: (input) =>
+              Effect.sync(() => {
+                values.push(input.env?.GIT_OPTIONAL_LOCKS);
+                return {
+                  code: ChildProcessSpawner.ExitCode(0),
+                  stdout: "",
+                  stderr: "",
+                  timedOut: false,
+                  stdoutTruncated: false,
+                  stderrTruncated: false,
+                  stdoutInvalidUtf8: false,
+                  stderrInvalidUtf8: false,
+                };
+              }),
+          }),
+        );
+        yield* service.run(baseInput);
+        yield* service.run({ ...baseInput, env: { GIT_OPTIONAL_LOCKS: "1" } });
+        expect(values).toEqual([platform === "win32" ? "0" : undefined, "1"]);
+      }),
+  );
+
   it.effect("fences Windows Git writes by linked worktree, not by the caller's subdirectory", () =>
     Effect.gen(function* () {
       const fs = yield* FileSystem.FileSystem;
@@ -230,6 +260,31 @@ describe("VcsProcess.run", () => {
         expect(encoded).not.toContain("private");
       }),
   );
+
+  it("stops Git discovery at the T3 home and keeps the user's own ceilings", () => {
+    expect(VcsProcess.ceilingDirectoriesEnv({}, "/home/me/.t3", "linux")).toEqual({
+      GIT_CEILING_DIRECTORIES: "/home/me/.t3",
+    });
+    expect(
+      VcsProcess.ceilingDirectoriesEnv({ GIT_CEILING_DIRECTORIES: "D:\\work" }, "C:\\t3", "win32"),
+    ).toEqual({ GIT_CEILING_DIRECTORIES: "C:\\t3;D:\\work" });
+  });
+
+  it("appends server Git config after inherited entries and updates every count spelling", () => {
+    expect(
+      VcsProcess.serverGitConfigEnv({ GIT_CONFIG_COUNT: "1", Git_Config_Count: "1" }, "win32"),
+    ).toEqual({
+      GIT_CONFIG_COUNT: "4",
+      Git_Config_Count: "4",
+      GIT_CONFIG_KEY_1: "safe.bareRepository",
+      GIT_CONFIG_VALUE_1: "explicit",
+      GIT_CONFIG_KEY_2: "maintenance.auto",
+      GIT_CONFIG_VALUE_2: "false",
+      GIT_CONFIG_KEY_3: "gc.auto",
+      GIT_CONFIG_VALUE_3: "0",
+    });
+    expect(VcsProcess.serverGitConfigEnv({ GIT_CONFIG_COUNT: "x" }, "linux")).toEqual({});
+  });
 
   // Without LANG, macOS Git follows the system language, as in an app launched from Finder.
   it.effect("reads Git failures in English when Git would follow the system language", () =>

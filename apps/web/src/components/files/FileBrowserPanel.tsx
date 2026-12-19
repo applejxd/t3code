@@ -1,6 +1,6 @@
 import { thrownErrorMessage } from "@t3tools/client-runtime/errors";
 import { contextMenuSourceOf } from "../../contextMenuSource";
-import { m } from "~/i18n/messages";
+
 import { RefreshIcon } from "~/components/ui/refresh-icon";
 import type {
   ContextMenuItem as TreeContextMenuItem,
@@ -311,7 +311,7 @@ export default function FileBrowserPanel({
             type: "error",
             title:
               kind === "directory" ? gt`Could not download folder` : gt`Could not download file`,
-            description: thrownErrorMessage(error, m) ?? gt`Please try again.`,
+            description: thrownErrorMessage(error, messages) ?? gt`Please try again.`,
           });
         })
         .finally(() => {
@@ -365,7 +365,7 @@ export default function FileBrowserPanel({
                 ? gt`${plural({ uploaded: summary.uploaded.length }, { one: part`Uploaded ${{ uploaded: summary.uploaded.length }} file; ${{ failed: summary.failed.length }} failed`, other: part`Uploaded ${{ uploaded: summary.uploaded.length }} files; ${{ failed: summary.failed.length }} failed` })}`
                 : gt`Upload failed`,
             description:
-              (firstFailure ? thrownErrorMessage(firstFailure.error, m) : null) ??
+              (firstFailure ? thrownErrorMessage(firstFailure.error, messages) : null) ??
               gt`Please try again.`,
           });
         })
@@ -373,7 +373,7 @@ export default function FileBrowserPanel({
           toastManager.add({
             type: "error",
             title: gt`Upload failed`,
-            description: thrownErrorMessage(error, m) ?? gt`Please try again.`,
+            description: thrownErrorMessage(error, messages) ?? gt`Please try again.`,
           });
         })
         .finally(() => {
@@ -413,7 +413,7 @@ export default function FileBrowserPanel({
                 target.kind === "directory"
                   ? gt`Could not delete folder`
                   : gt`Could not delete file`,
-              description: thrownErrorMessage(error, m) ?? gt`Please try again.`,
+              description: thrownErrorMessage(error, messages) ?? gt`Please try again.`,
             });
             return;
           }
@@ -431,7 +431,7 @@ export default function FileBrowserPanel({
             type: "error",
             title:
               target.kind === "directory" ? gt`Could not delete folder` : gt`Could not delete file`,
-            description: thrownErrorMessage(error, m) ?? gt`Please try again.`,
+            description: thrownErrorMessage(error, messages) ?? gt`Please try again.`,
           });
         },
       )
@@ -462,10 +462,9 @@ export default function FileBrowserPanel({
         isDirectory: item.kind === "directory",
       };
       const fileMenuItems = fileContextMenu.buildItems(fileTarget);
+      const isFile = entryKindsRef.current.get(relativePath) === "file";
       const canOpenPreview =
-        onOpenFilePreview !== undefined &&
-        entryKindsRef.current.get(relativePath) === "file" &&
-        isMarkdownPreviewFile(relativePath);
+        onOpenFilePreview !== undefined && isFile && isMarkdownPreviewFile(relativePath);
       const transferMenuItems: ContextMenuItem<string>[] = [];
       if (canReadFiles) {
         transferMenuItems.push(
@@ -498,6 +497,7 @@ export default function FileBrowserPanel({
       void settlePromise(async () => {
         const clicked = await api.contextMenu.show(
           [
+            ...(isFile ? [{ id: "open-in-new-tab", label: gt`Open in new tab` }] : []),
             ...(canOpenPreview ? [{ id: "open-preview", label: gt`Open preview` }] : []),
             ...fileMenuItems,
             { id: "copy-path", label: gt`Copy path` },
@@ -514,6 +514,10 @@ export default function FileBrowserPanel({
           fileMenuItems.some((entry) => entry.id === clicked) || clicked.startsWith("editor:");
         if (isFileMenuAction) {
           await fileContextMenu.activate(clicked as FileContextMenuAction, fileTarget);
+          return;
+        }
+        if (clicked === "open-in-new-tab") {
+          onOpenFile(panelPath(relativePath), "kept");
           return;
         }
         if (clicked === "open-preview") {
@@ -548,7 +552,7 @@ export default function FileBrowserPanel({
             toastManager.add({
               type: "error",
               title: copyingPath ? gt`Failed to copy path` : gt`Failed to copy mention`,
-              description: thrownErrorMessage(error, m) ?? gt`An error occurred.`,
+              description: thrownErrorMessage(error, messages) ?? gt`An error occurred.`,
             });
           }
           return;
@@ -947,7 +951,7 @@ export default function FileBrowserPanel({
             toastManager.add({
               type: "error",
               title: gt`Upload failed`,
-              description: thrownErrorMessage(error, m) ?? gt`Please try again.`,
+              description: thrownErrorMessage(error, messages) ?? gt`Please try again.`,
             });
           });
       }}

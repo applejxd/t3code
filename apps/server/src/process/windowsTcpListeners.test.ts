@@ -5,21 +5,14 @@ import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as Fiber from "effect/Fiber";
 import * as Layer from "effect/Layer";
-import * as Option from "effect/Option";
 import * as Sink from "effect/Sink";
 import * as Stream from "effect/Stream";
 import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
 import * as TestClock from "effect/testing/TestClock";
+import * as FfiRs from "ffi-rs";
 
 import * as ProcessRunner from "../processRunner.ts";
-import {
-  expandRegistryEnvironmentValue,
-  formatIpv6ListenerHost,
-  parseWin32TcpTables,
-  Win32Native,
-  type Win32NativeApi,
-} from "./win32Native.ts";
-import { queryWindowsTcpListeners } from "./windowsTcpListeners.ts";
+import { NativeBinding, queryWindowsTcpListeners } from "./windowsTcpListeners.ts";
 
 const makeNetstatOutput = (
   stdout: string,
@@ -35,117 +28,44 @@ const makeNetstatOutput = (
   stderrInvalidUtf8: false,
 });
 
-describe("win32Native helpers", () => {
-  it("formats IPv6 listener addresses and filters non-local scopes", () => {
-    expect(formatIpv6ListenerHost(Buffer.alloc(16, 0))).toBe("::");
-
-    const loopback6 = Buffer.alloc(16, 0);
-    loopback6[15] = 1;
-    expect(formatIpv6ListenerHost(loopback6)).toBe("::1");
-
-    const v4Mapped = Buffer.alloc(16, 0);
-    v4Mapped[10] = 0xff;
-    v4Mapped[11] = 0xff;
-    v4Mapped[12] = 127;
-    v4Mapped[13] = 0;
-    v4Mapped[14] = 0;
-    v4Mapped[15] = 1;
-    expect(formatIpv6ListenerHost(v4Mapped)).toBe("127.0.0.1");
-
-    const linkLocal = Buffer.alloc(16, 0);
-    linkLocal[0] = 0xfe;
-    linkLocal[1] = 0x80;
-    linkLocal[15] = 1;
-    expect(formatIpv6ListenerHost(linkLocal)).toBeNull();
-  });
-
-  it("parses MIB_TCPTABLE_OWNER_PID and MIB_TCP6TABLE_OWNER_PID binary layouts", () => {
-    // 1 IPv4 row: state=2, localAddr=127.0.0.1, localPort=5173 (big-endian), remote=0, pid=4242
-    const tcp4 = Buffer.alloc(4 + 24);
-    tcp4.writeUInt32LE(1, 0);
-    tcp4.writeUInt32LE(2, 4);
-    tcp4[8] = 127;
-    tcp4[9] = 0;
-    tcp4[10] = 0;
-    tcp4[11] = 1;
-    tcp4.writeUInt16BE(5173, 12);
-    tcp4.writeUInt32LE(4242, 24);
-
-    // 2 IPv6 rows: [::1]:3000 (scope 0, pid 9001) and link-local [fe80::1%12]:8080 (scope 12, ignored)
-    const tcp6 = Buffer.alloc(4 + 56 * 2);
-    tcp6.writeUInt32LE(2, 0);
-    tcp6[4 + 15] = 1;
-    tcp6.writeUInt32LE(0, 4 + 16);
-    tcp6.writeUInt16BE(3000, 4 + 20);
-    tcp6.writeUInt32LE(2, 4 + 48);
-    tcp6.writeUInt32LE(9001, 4 + 52);
-
-    const second = 4 + 56;
-    tcp6[second] = 0xfe;
-    tcp6[second + 1] = 0x80;
-    tcp6[second + 15] = 1;
-    tcp6.writeUInt32LE(12, second + 16);
-    tcp6.writeUInt16BE(8080, second + 20);
-    tcp6.writeUInt32LE(2, second + 48);
-    tcp6.writeUInt32LE(9002, second + 52);
-
-    expect(parseWin32TcpTables(tcp4, tcp6)).toEqual([
-      { host: "127.0.0.1", port: 5173, pid: 4242 },
-      { host: "::1", port: 3000, pid: 9001 },
-    ]);
-  });
-
-  it("expands %VAR% tokens while preserving unknown placeholders", () => {
-    const vars: Record<string, string> = {
-      USERPROFILE: "C:\\Users\\alice",
-      SystemRoot: "C:\\Windows",
-    };
-    expect(
-      expandRegistryEnvironmentValue(
-        "%SystemRoot%\\System32;%USERPROFILE%\\.local\\bin;%UNKNOWN_TOKEN%\\bin",
-        (name) => vars[name],
-      ),
-    ).toBe("C:\\Windows\\System32;C:\\Users\\alice\\.local\\bin;%UNKNOWN_TOKEN%\\bin");
-  });
-});
-
 describe("queryWindowsTcpListeners", () => {
-  it.effect("uses Win32Native without spawning netstat.exe when available", () =>
+  it.effect("uses both native address families without launching netstat", () =>
     Effect.gen(function* () {
-      const spawns: Array<ReadonlyArray<string>> = [];
-      const runner: ProcessRunner.ProcessRunner["Service"] = {
-        run: (input) => {
-          spawns.push(input.args);
-          return Effect.succeed(makeNetstatOutput(""));
-        },
-      };
-      const mockNative: Win32NativeApi = {
-        readTcpListeners: () => [
-          { host: "127.0.0.1", port: 5173, pid: 1234 },
-          { host: "192.168.1.10", port: 8080, pid: 2222 },
-          { host: "::", port: 3000, pid: 3456 },
-          { host: "::1", port: 4321, pid: 7890 },
-        ],
-        readProcessTable: () => null,
-        readProcessImageName: () => null,
-        readEnvironmentVariables: () => null,
-        readFixedDrives: () => null,
-      };
-
-      const listeners = yield* queryWindowsTcpListeners(runner, "netstat.exe").pipe(
+      function load<
+        T extends FfiRs.FieldType,
+        E = undefined,
+        R extends boolean | undefined = undefined,
+      >(call: FfiRs.FFIParams<T, E, R>): ReturnType<typeof FfiRs.load<T, E, R>>;
+      function load(call: FfiRs.FFIParams<FfiRs.FieldType, unknown, boolean | undefined>) {
+        const [buffer, , , family] = call.paramsValue;
+        if (!Buffer.isBuffer(buffer)) return 1;
+        buffer.fill(0);
+        buffer.writeUInt32LE(1, 0);
+        if (family === 2) {
+          buffer[8] = 127;
+          buffer[11] = 1;
+          buffer.writeUInt16BE(5173, 12);
+          buffer.writeUInt32LE(1001, 24);
+        } else {
+          buffer[19] = 1;
+          buffer.writeUInt16BE(3000, 24);
+          buffer.writeUInt32LE(2002, 56);
+        }
+        return 0;
+      }
+      const result = yield* queryWindowsTcpListeners(
+        { run: () => Effect.die("native listeners must not spawn netstat") },
+        "netstat.exe",
+      ).pipe(
         Effect.provideService(HostProcess.Platform, "win32"),
-        Effect.provideService(Win32Native, Option.some(mockNative)),
+        Effect.provideService(NativeBinding, { ...FfiRs, load }),
       );
-
-      expect(listeners).toEqual([
-        { port: 5173, pid: 1234 },
-        { port: 3000, pid: 3456 },
-        { port: 4321, pid: 7890 },
+      expect(result).toEqual([
+        { port: 5173, pid: 1001 },
+        { port: 3000, pid: 2002 },
       ]);
-      expect(spawns).toEqual([]);
     }),
   );
-
   it.effect(
     "coalesces concurrent netstat fallbacks (single-flight), runs IPv4/IPv6 sequentially, and caches briefly",
     () =>
@@ -180,7 +100,7 @@ describe("queryWindowsTcpListeners", () => {
 
         const runQuery = queryWindowsTcpListeners(runner, "netstat.exe").pipe(
           Effect.provideService(HostProcess.Platform, "win32"),
-          Effect.provideService(Win32Native, Option.none()),
+          Effect.provideService(NativeBinding, null),
         );
 
         const cancelledCaller = yield* Effect.forkChild(runQuery, { startImmediately: true });
@@ -255,7 +175,7 @@ describe("queryWindowsTcpListeners", () => {
         const fiber = yield* Effect.forkChild(
           queryWindowsTcpListeners(runner, "netstat.exe").pipe(
             Effect.provideService(HostProcess.Platform, "win32"),
-            Effect.provideService(Win32Native, Option.none()),
+            Effect.provideService(NativeBinding, null),
             Effect.flip,
           ),
           { startImmediately: true },

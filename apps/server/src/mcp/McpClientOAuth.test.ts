@@ -5,13 +5,20 @@ import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { assert, it } from "@effect/vitest";
 import type { ResolvedMcpServer } from "@t3tools/contracts";
+import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
+import * as Exit from "effect/Exit";
 import * as Fiber from "effect/Fiber";
 import * as Layer from "effect/Layer";
+import * as Logger from "effect/Logger";
+import * as Option from "effect/Option";
+import * as Queue from "effect/Queue";
+import * as TestClock from "effect/testing/TestClock";
 import { FetchHttpClient } from "effect/http";
 
 import * as ServerSecretStore from "../auth/ServerSecretStore.ts";
 import * as ServerConfig from "../config.ts";
+import * as Settings from "../serverSettings.ts";
 import * as McpClientOAuth from "./McpClientOAuth.ts";
 
 interface TokenRequest {
@@ -49,7 +56,9 @@ const oauthServer = (
           /** What the next refresh answers; a normal grant when unset. */
           refresh: { readonly status: number; readonly body: unknown } | undefined;
           /** A refresh with a set answer says it arrived, and sends it once released. */
-          held: { readonly arrived: () => void; readonly release: Promise<void> } | undefined;
+          held:
+            | { readonly arrived: (clientId: string) => void; readonly release: Promise<void> }
+            | undefined;
           readonly close: () => void;
         }>((resolve) => {
           const discovery = options.discovery ?? "standard";
@@ -116,7 +125,7 @@ const oauthServer = (
                 if (form.get("grant_type") === "refresh_token" && refresh !== undefined) {
                   const answer = () => json(refresh.status, refresh.body);
                   if (mock.held === undefined) return answer();
-                  mock.held.arrived();
+                  mock.held.arrived(form.get("client_id") ?? "");
                   return void mock.held.release.then(answer);
                 }
                 return form.get("grant_type") === "refresh_token"
@@ -133,7 +142,7 @@ const oauthServer = (
             tokenRequests,
             refresh: undefined as { readonly status: number; readonly body: unknown } | undefined,
             held: undefined as
-              | { readonly arrived: () => void; readonly release: Promise<void> }
+              | { readonly arrived: (clientId: string) => void; readonly release: Promise<void> }
               | undefined,
             close: () => server.close(),
           };
@@ -156,11 +165,14 @@ const approve = (authorizationUrl: string) => {
   return callback;
 };
 
-const layer = McpClientOAuth.layer.pipe(
-  Layer.provideMerge(ServerSecretStore.layer),
-  Layer.provideMerge(ServerConfig.layerTest(process.cwd(), { prefix: "t3-mcp-oauth-test-" })),
-  Layer.provideMerge(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer, FetchHttpClient.layer)),
-);
+const layerWithSecretStore = (store: typeof ServerSecretStore.layer) =>
+  McpClientOAuth.layer.pipe(
+    Layer.provideMerge(store),
+    Layer.provideMerge(Settings.layerTest()),
+    Layer.provideMerge(ServerConfig.layerTest(process.cwd(), { prefix: "t3-mcp-oauth-test-" })),
+    Layer.provideMerge(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer, FetchHttpClient.layer)),
+  );
+const layer = layerWithSecretStore(ServerSecretStore.layer);
 
 it.effect("signs a server in, hands sessions its token and refreshes it before it expires", () =>
   Effect.gen(function* () {
@@ -415,7 +427,7 @@ it.effect("keeps a rotated grant when the request that started its refresh is ca
       status: 200,
       body: { access_token: "second", refresh_token: "r2", expires_in: 3600 },
     };
-    mock.held = { arrived: arrived.resolve, release: release.promise };
+    mock.held = { arrived: () => arrived.resolve(), release: release.promise };
     const request = yield* oauth.accessToken(server).pipe(Effect.forkChild);
     yield* Effect.promise(() => arrived.promise);
     const waiting = yield* oauth.accessToken(server).pipe(Effect.forkChild);
@@ -431,6 +443,229 @@ it.effect("keeps a rotated grant when the request that started its refresh is ca
     assert.strictEqual(yield* Fiber.join(waiting), "second");
     assert.strictEqual(yield* oauth.accessToken(server), "second");
     assert.deepStrictEqual(mock.grants, ["authorization_code", "refresh_token"]);
+  }).pipe(Effect.scoped, Effect.provide(layer)),
+);
+
+it.effect("refreshes an idle sign-in ahead of its expiry", () =>
+  Effect.gen(function* () {
+    const mock = yield* oauthServer();
+    const server: ResolvedMcpServer = {
+      name: "idle",
+      transport: { type: "http", url: mock.url, headers: [] },
+    };
+    /** Resolves once the next refresh reaches the token endpoint, with no caller asking. */
+    const nextRefresh = (accessToken: string) => {
+      const arrived = Promise.withResolvers<void>();
+      mock.refresh = { status: 200, body: { access_token: accessToken, expires_in: 3600 } };
+      mock.held = { arrived: () => arrived.resolve(), release: Promise.resolve() };
+      return Effect.promise(() => arrived.promise);
+    };
+    const settings = yield* Settings.ServerSettingsService;
+    yield* settings.updateSettings({
+      mcpGatewayEnabled: true,
+      mcpServers: { [server.name]: { enabled: true, transport: server.transport } },
+    });
+    const oauth = yield* signedIn(server);
+
+    // The first token is already inside the margin: refreshed after the minimum wait.
+    const second = nextRefresh("second");
+    yield* TestClock.adjust("1 minute");
+    yield* second;
+    assert.strictEqual(yield* oauth.accessToken(server), "second");
+
+    // Its replacement lasts an hour, so the next refresh comes five minutes before it ends.
+    const third = nextRefresh("third");
+    yield* TestClock.adjust("55 minutes");
+    yield* third;
+    assert.strictEqual(yield* oauth.accessToken(server), "third");
+    assert.deepStrictEqual(mock.grants, ["authorization_code", "refresh_token", "refresh_token"]);
+  }).pipe(Effect.scoped, Effect.provide(layer)),
+);
+
+const layerWithSynchronousGrantReads = layerWithSecretStore(
+  Layer.effect(
+    ServerSecretStore.ServerSecretStore,
+    Effect.gen(function* () {
+      const store = yield* ServerSecretStore.ServerSecretStore;
+      const grants = new Map<string, Uint8Array>();
+      return {
+        ...store,
+        get: (name) => Effect.sync(() => Option.fromNullishOr(grants.get(name))),
+        set: (name, value) =>
+          Effect.sync(() => {
+            grants.set(name, value);
+          }),
+        remove: (name) =>
+          Effect.sync(() => {
+            grants.delete(name);
+          }),
+      };
+    }),
+  ).pipe(Layer.provide(ServerSecretStore.layer)),
+);
+
+it.effect("refreshes staggered grants in FIFO order after the first POST finishes", () =>
+  Effect.gen(function* () {
+    const mock = yield* oauthServer();
+    const settings = yield* Settings.ServerSettingsService;
+    const oauth = yield* McpClientOAuth.McpClientOAuth;
+    const servers = ["first", "second", "third"].map((name) => ({
+      name,
+      transport: { type: "http" as const, url: mock.url, headers: [], oauth: { clientId: name } },
+    }));
+    yield* settings.updateSettings({
+      mcpGatewayEnabled: true,
+      mcpServers: Object.fromEntries(
+        servers.map(({ name, transport }) => [name, { enabled: true, transport }]),
+      ),
+    });
+    for (const server of servers) {
+      yield* signedIn(server);
+      yield* TestClock.adjust("5 seconds");
+    }
+    const posts = yield* Queue.unbounded<string>();
+    const release = Promise.withResolvers<void>();
+    yield* Effect.addFinalizer(() => Effect.sync(() => release.resolve()));
+    mock.held = { arrived: (id) => Queue.offerUnsafe(posts, id), release: release.promise };
+    mock.refresh = { status: 200, body: { access_token: "second", expires_in: 410 } };
+    yield* TestClock.adjust("45 seconds");
+    assert.strictEqual(yield* Queue.take(posts), "first");
+    yield* TestClock.adjust("10 seconds");
+    assert.lengthOf(mock.grants, 4);
+    release.resolve();
+    assert.strictEqual(yield* Queue.take(posts), "second");
+    assert.strictEqual(yield* Queue.take(posts), "third");
+    for (const server of servers) assert.strictEqual(yield* oauth.accessToken(server), "second");
+    assert.deepStrictEqual(mock.grants, [
+      ...servers.map(() => "authorization_code"),
+      ...servers.map(() => "refresh_token"),
+    ]);
+  }).pipe(Effect.scoped, Effect.provide(layerWithSynchronousGrantReads)),
+);
+
+it.effect.each(["response", "timeout"] as const)(
+  "serializes a settings save with competing scheduled refreshes until the first %s",
+  (finish) =>
+    Effect.gen(function* () {
+      const mock = yield* oauthServer();
+      const settings = yield* Settings.ServerSettingsService;
+      const servers = ["idle", "other", "third"].map((name) => ({
+        name,
+        transport: { type: "http" as const, url: mock.url, headers: [] },
+      }));
+      yield* settings.updateSettings({
+        mcpGatewayEnabled: true,
+        mcpServers: Object.fromEntries(
+          servers.map(({ name, transport }) => [name, { enabled: true, transport }]),
+        ),
+      });
+      const stopped = yield* Deferred.make<void>();
+      let stoppedCount = 0;
+      yield* Effect.forEach(servers, signedIn, { discard: true }).pipe(
+        Effect.provide(
+          Logger.layer([
+            Logger.make(({ message }) => {
+              if (
+                Array.isArray(message) &&
+                message[0] === "mcp-client-oauth.refresh-stopped" &&
+                ++stoppedCount === 2
+              ) {
+                Deferred.doneUnsafe(stopped, Exit.void);
+              }
+            }),
+          ]),
+        ),
+      );
+      const arrived = Promise.withResolvers<void>();
+      const release = Promise.withResolvers<void>();
+      yield* Effect.addFinalizer(() => Effect.sync(() => release.resolve()));
+      mock.held = { arrived: () => arrived.resolve(), release: release.promise };
+      mock.refresh = { status: 200, body: { access_token: "second", expires_in: 3600 } };
+      yield* TestClock.adjust("1 minute");
+      yield* Effect.promise(() => arrived.promise);
+
+      const save = yield* settings
+        .updateSettings({ mcpGatewayEnabled: false })
+        .pipe(Effect.forkChild({ startImmediately: true }));
+      assert.isUndefined(save.pollUnsafe(), "the settings save overtook the refresh POST");
+      assert.isTrue((yield* settings.getSettings).mcpGatewayEnabled);
+      if (finish === "response") {
+        release.resolve();
+      } else {
+        yield* TestClock.adjust("15 seconds");
+        assert.isDefined(save.pollUnsafe(), "the save waited past the first POST deadline");
+      }
+      assert.isFalse((yield* Fiber.join(save)).mcpGatewayEnabled);
+      yield* Deferred.await(stopped);
+      assert.deepStrictEqual(mock.grants, [
+        ...servers.map(() => "authorization_code"),
+        "refresh_token",
+      ]);
+    }).pipe(Effect.scoped, Effect.provide(layerWithSynchronousGrantReads)),
+);
+
+it.effect.each([
+  "issuer",
+  "tokenEndpoint",
+  "clientId",
+  "clientSecret",
+  "disabled",
+  "removed",
+] as const)("stops a scheduled refresh when current settings change: %s", (changed) =>
+  Effect.gen(function* () {
+    const mock = yield* oauthServer();
+    const settings = yield* Settings.ServerSettingsService;
+    const transport = {
+      type: "http",
+      url: mock.url,
+      headers: [],
+      oauth: {
+        issuer: mock.base,
+        tokenEndpoint: `${mock.base}/token`,
+        clientId: "fixture-client",
+        clientSecret: { value: "fixture-secret", sensitive: true },
+      },
+    } as const;
+    const server = { name: "idle", transport } satisfies ResolvedMcpServer;
+    yield* settings.updateSettings({
+      mcpGatewayEnabled: true,
+      mcpServers: { idle: { enabled: true, transport } },
+    });
+    const stopped = yield* Deferred.make<Fiber.Fiber<unknown, unknown>>();
+    yield* signedIn(server).pipe(
+      Effect.provide(
+        Logger.layer([
+          Logger.make(({ message, fiber }) => {
+            if (Array.isArray(message) && message[0] === "mcp-client-oauth.refresh-stopped") {
+              Deferred.doneUnsafe(stopped, Exit.succeed(fiber));
+            }
+          }),
+        ]),
+      ),
+    );
+    const oauth = {
+      ...transport.oauth,
+      ...(changed === "issuer" ? { issuer: `${mock.base}/other-issuer` } : {}),
+      ...(changed === "tokenEndpoint" ? { tokenEndpoint: `${mock.base}/other-token` } : {}),
+      ...(changed === "clientId" ? { clientId: "new-fixture-client" } : {}),
+      ...(changed === "clientSecret"
+        ? { clientSecret: { value: "different-secret", sensitive: true } }
+        : {}),
+    };
+    yield* settings.updateSettings({
+      mcpServers: {
+        idle:
+          changed === "removed"
+            ? null
+            : {
+                enabled: changed !== "disabled",
+                transport: { ...transport, oauth },
+              },
+      },
+    });
+    yield* TestClock.adjust("2 minutes");
+    assert.isTrue(Exit.isSuccess(yield* Fiber.await(yield* Deferred.await(stopped))));
+    assert.deepStrictEqual(mock.grants, ["authorization_code"]);
   }).pipe(Effect.scoped, Effect.provide(layer)),
 );
 
