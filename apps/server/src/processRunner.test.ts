@@ -253,10 +253,11 @@ describe("runProcess", () => {
   // macOS `U` and Linux `D` states survive SIGKILL, so the spawner's release never sees an exit.
   it.effect("times out on time even when the child never exits after being killed", () =>
     Effect.gen(function* () {
+      const release = yield* Deferred.make<void>();
+      yield* Effect.addFinalizer(() => Deferred.succeed(release, undefined));
       const spawner = ChildProcessSpawner.make(() =>
-        Effect.acquireRelease(
-          Effect.succeed(makeHandle({ exitCode: Effect.never })),
-          () => Effect.never,
+        Effect.acquireRelease(Effect.succeed(makeHandle({ exitCode: Effect.never })), () =>
+          Deferred.await(release),
         ),
       );
 

@@ -12,6 +12,7 @@ import * as PlatformError from "effect/PlatformError";
 import * as Sink from "effect/Sink";
 import * as Stream from "effect/Stream";
 import * as TestClock from "effect/testing/TestClock";
+import { ProcessScopeCloseDeadline } from "@t3tools/provider-core/server/collectStreamText";
 import { expect, vi } from "vite-plus/test";
 import { FetchHttpClient } from "effect/http";
 
@@ -1016,13 +1017,17 @@ effectIt.effect.each(
       if (platform !== "win32") expect(yield* scanner.scan()).toEqual([]);
 
       listeners = [4500, 4600];
-      if (platform !== "win32") {
+      if (platform === "win32") {
+        yield* TestClock.adjust("2 seconds");
+      } else {
         expect(yield* scanner.scan()).toMatchObject([{ pid: 4600, agent: { threadId: thread } }]);
       }
       expect(yield* scanner.hasAgentServerForThreads(new Set([thread]))).toBe(true);
 
       listeners = [4500, 4700];
-      if (platform !== "win32") {
+      if (platform === "win32") {
+        yield* TestClock.adjust("2 seconds");
+      } else {
         expect(yield* scanner.scan()).toMatchObject([{ pid: 4700, agent: { threadId: thread } }]);
       }
       expect(yield* scanner.hasAgentServerForThreads(new Set([thread]))).toBe(true);
@@ -1030,7 +1035,9 @@ effectIt.effect.each(
       // The MCP server exits. Unix reparents its dev server, here to a user service manager.
       listeners = [4600];
       processes.delete(4500);
-      if (platform !== "win32") {
+      if (platform === "win32") {
+        yield* TestClock.adjust("2 seconds");
+      } else {
         processes.set(4600, { ...processes.get(4600)!, parent: 900 });
         processes.set(900, { parent: 1, group: 900, command: "systemd", marked: false });
       }
@@ -1375,5 +1382,5 @@ effectIt.effect("an lsof that survives SIGKILL does not hold agent server checks
 
     expect(first.pollUnsafe(), "first check returned").toBeDefined();
     expect(second.pollUnsafe(), "queued check returned").toBeDefined();
-  }).pipe(Effect.provide(layer));
+  }).pipe(Effect.provide(layer), Effect.provideService(ProcessScopeCloseDeadline, "0 millis"));
 });

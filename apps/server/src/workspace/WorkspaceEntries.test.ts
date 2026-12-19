@@ -478,7 +478,7 @@ it.layer(layerTest, { excludeTestServices: true })("WorkspaceEntries", (it) => {
       }),
     );
 
-    it.effect("lists worktrees once outside a Git repository", () =>
+    it.effect("searches outside a Git repository without listing worktrees", () =>
       Effect.gen(function* () {
         const vcsProcess = yield* VcsProcess.VcsProcess;
         const listings: Array<VcsProcess.VcsProcessInput> = [];
@@ -502,11 +502,15 @@ it.layer(layerTest, { excludeTestServices: true })("WorkspaceEntries", (it) => {
         );
         const cwd = yield* makeTempDir({ prefix: "t3code-workspace-no-repo-" });
 
-        yield* searchWorkspaceEntries({ cwd, query: "src/only.ts", limit: 10 }).pipe(
-          Effect.provide(workspaceEntriesLayer),
-        );
+        yield* writeTextFile(cwd, "src/only.ts", "export {};");
+        const results = yield* searchWorkspaceEntries({
+          cwd,
+          query: "src/only.ts",
+          limit: 10,
+        }).pipe(Effect.provide(workspaceEntriesLayer));
 
-        expect(listings).toHaveLength(1);
+        expect(results.entries).toContainEqual(expect.objectContaining({ path: "src/only.ts" }));
+        expect(listings).toHaveLength(0);
       }),
     );
 

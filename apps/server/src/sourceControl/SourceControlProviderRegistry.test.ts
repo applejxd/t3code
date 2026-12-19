@@ -5,6 +5,8 @@ import * as NodeServices from "@effect/platform-node/NodeServices";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as Fiber from "effect/Fiber";
+import * as FileSystem from "effect/FileSystem";
+import * as Path from "effect/Path";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as PlatformError from "effect/PlatformError";
@@ -112,52 +114,61 @@ function makeRegistry(input: {
   );
 
   const discovery = input.discovery ?? [claimingCli("gitlab")];
-  return SourceControlProviderRegistry.makeWithProviders(
-    PROVIDERS.map((provider) => ({
-      kind: provider.kind,
-      provider,
-      discovery: discovery.find((spec) => spec.kind === provider.kind) ?? {
-        type: "api",
+  return Effect.gen(function* () {
+    const fs = yield* FileSystem.FileSystem;
+    const path = yield* Path.Path;
+    const cwd = yield* fs.realPath(
+      yield* fs.makeTempDirectoryScoped({ prefix: "t3-provider-repo-" }),
+    );
+    yield* fs.makeDirectory(path.join(cwd, ".git"));
+    const registry = yield* SourceControlProviderRegistry.makeWithProviders(
+      PROVIDERS.map((provider) => ({
         kind: provider.kind,
-        label: provider.kind,
-        installHint: "unused",
-        probeAuth: Effect.succeed({
-          status: "unknown",
-          account: Option.none(),
-          host: Option.none(),
-          detail: Option.none(),
-        }),
-      },
-    })),
-  ).pipe(
-    Effect.provide(
-      Layer.mergeAll(
-        VcsDriverRegistry.layer.pipe(
-          Layer.provide(vcsProcessLayer),
-          Layer.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer)),
+        provider,
+        discovery: discovery.find((spec) => spec.kind === provider.kind) ?? {
+          type: "api",
+          kind: provider.kind,
+          label: provider.kind,
+          installHint: "unused",
+          probeAuth: Effect.succeed({
+            status: "unknown",
+            account: Option.none(),
+            host: Option.none(),
+            detail: Option.none(),
+          }),
+        },
+      })),
+    ).pipe(
+      Effect.provide(
+        Layer.mergeAll(
+          VcsDriverRegistry.layer.pipe(
+            Layer.provide(vcsProcessLayer),
+            Layer.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer)),
+          ),
+          TestSourceControlHost.layer({
+            process: {
+              run: input.run ?? (() => Effect.succeed(TestSourceControlHost.processOutput(""))),
+            },
+          }),
+          input.settings
+            ? Layer.effect(
+                ServerSettings.ServerSettingsService,
+                Effect.map(ServerSettings.ServerSettingsService, (base) =>
+                  ServerSettings.ServerSettingsService.of({
+                    ...base,
+                    ...input.settings,
+                  }),
+                ),
+              ).pipe(Layer.provide(ServerSettings.ServerSettingsService.layerTest()))
+            : ServerSettings.ServerSettingsService.layerTest(),
+          ServerConfig.layerTest(process.cwd(), {
+            prefix: "t3-source-control-registry-test-",
+          }).pipe(Layer.provide(NodeServices.layer)),
         ),
-        TestSourceControlHost.layer({
-          process: {
-            run: input.run ?? (() => Effect.succeed(TestSourceControlHost.processOutput(""))),
-          },
-        }),
-        input.settings
-          ? Layer.effect(
-              ServerSettings.ServerSettingsService,
-              Effect.map(ServerSettings.ServerSettingsService, (base) =>
-                ServerSettings.ServerSettingsService.of({
-                  ...base,
-                  ...input.settings,
-                }),
-              ),
-            ).pipe(Layer.provide(ServerSettings.ServerSettingsService.layerTest()))
-          : ServerSettings.ServerSettingsService.layerTest(),
-        ServerConfig.layerTest(process.cwd(), {
-          prefix: "t3-source-control-registry-test-",
-        }).pipe(Layer.provide(NodeServices.layer)),
       ),
-    ),
-  );
+    );
+    return { registry, cwd };
+  }).pipe(Effect.provide(NodeServices.layer));
 }
 
 const signedIn = (host: string) =>
@@ -166,7 +177,7 @@ const signedIn = (host: string) =>
 it.effect("routes an unknown remote to the integration that claims its server", () =>
   Effect.gen(function* () {
     const asked: Array<string> = [];
-    const registry = yield* makeRegistry({
+    const { registry, cwd } = yield* makeRegistry({
       remotes: [{ name: "origin", url: "git@self-hosted.example.test:group/project.git" }],
       run: (input) => {
         asked.push([input.command, ...input.args].join(" "));
@@ -174,7 +185,7 @@ it.effect("routes an unknown remote to the integration that claims its server", 
       },
     });
 
-    const handle = yield* registry.resolveHandle({ cwd: "/repo" });
+    const handle = yield* registry.resolveHandle({ cwd });
 
     assert.strictEqual(handle.provider.kind, "gitlab");
     assert.deepStrictEqual(handle.context?.provider, {
@@ -190,7 +201,7 @@ it.effect("asks only the host that claims a remote to place it", () =>
   Effect.gen(function* () {
     const asked: Array<string> = [];
     const remoteUrl = "https://codeberg.org/team/project.git";
-    const registry = yield* makeRegistry({
+    const { registry, cwd } = yield* makeRegistry({
       remotes: [],
       discovery: [
         claimingCli("gitlab"),
@@ -208,7 +219,7 @@ it.effect("asks only the host that claims a remote to place it", () =>
     });
 
     const handle = yield* registry.resolveHandle({
-      cwd: "/repo",
+      cwd,
       context: {
         provider: { kind: kind("unknown"), name: "codeberg.org", baseUrl: "https://codeberg.org" },
         remoteName: "origin",
@@ -223,11 +234,11 @@ it.effect("asks only the host that claims a remote to place it", () =>
 
 it.effect("leaves an unknown remote at its server's address without running a missing CLI", () =>
   Effect.gen(function* () {
-    const registry = yield* makeRegistry({
+    const { registry, cwd } = yield* makeRegistry({
       remotes: [{ name: "origin", url: "git@code.example.test:team/project.git" }],
       run: () => Effect.die("A missing CLI must not be launched"),
     });
-    const handle = yield* registry.resolveHandle({ cwd: "/repo" });
+    const handle = yield* registry.resolveHandle({ cwd });
     assert.strictEqual(handle.provider.kind, kind("unknown"));
     assert.strictEqual(handle.context?.provider.baseUrl, "https://code.example.test");
   }).pipe(Effect.provideService(SpawnExecutableResolution, () => undefined)),
@@ -236,9 +247,9 @@ it.effect("leaves an unknown remote at its server's address without running a mi
 it.effect("reads the host of an SSH remote that leaves its user to ssh config", () =>
   Effect.gen(function* () {
     const url = "github.com:team/project.git";
-    const registry = yield* makeRegistry({ remotes: [{ name: "origin", url }] });
+    const { registry, cwd } = yield* makeRegistry({ remotes: [{ name: "origin", url }] });
 
-    const handle = yield* registry.resolveHandle({ cwd: "/repo" });
+    const handle = yield* registry.resolveHandle({ cwd });
 
     assert.strictEqual(handle.provider.kind, kind("github"));
     assert.strictEqual(handle.context?.remoteUrl, url);
@@ -247,11 +258,11 @@ it.effect("reads the host of an SSH remote that leaves its user to ssh config", 
 
 it.effect("falls back to a non-origin remote when origin is not configured", () =>
   Effect.gen(function* () {
-    const registry = yield* makeRegistry({
+    const { registry, cwd } = yield* makeRegistry({
       remotes: [{ name: "upstream", url: "https://dev.azure.com/acme/project/_git/repo" }],
     });
 
-    const provider = yield* registry.resolve({ cwd: "/repo" });
+    const provider = yield* registry.resolve({ cwd });
 
     assert.strictEqual(provider.kind, "azure-devops");
   }),
@@ -261,7 +272,7 @@ it.effect(
   "routes linked subjects to the host that serves them, independently of the checkout",
   () =>
     Effect.gen(function* () {
-      const registry = yield* makeRegistry({
+      const { registry } = yield* makeRegistry({
         remotes: [{ name: "origin", url: "https://github.com/unrelated/checkout.git" }],
       });
       for (const [url, host] of [
@@ -318,7 +329,7 @@ it.effect("asks once for every checkout of a server no integration claims", () =
   Effect.gen(function* () {
     const asked: Array<string> = [];
     const release = yield* Deferred.make<void>();
-    const registry = yield* makeRegistry({
+    const { registry } = yield* makeRegistry({
       remotes: [],
       discovery: [
         claimingCli("gitlab"),
@@ -371,7 +382,7 @@ it.effect("asks again once Settings change", () =>
     const changes = yield* PubSub.unbounded<typeof DEFAULT_SERVER_SETTINGS>();
     const handled = yield* Deferred.make<void>();
     let claims = false;
-    const registry = yield* makeRegistry({
+    const { registry } = yield* makeRegistry({
       remotes: [],
       settings: {
         subscribeChanges: PubSub.subscribe(changes).pipe(
@@ -411,7 +422,7 @@ it.effect("asks again once discovery finds a new sign-in, not on every discovery
   Effect.gen(function* () {
     let signedIn = false;
     let refinements = 0;
-    const registry = yield* makeRegistry({
+    const { registry } = yield* makeRegistry({
       remotes: [],
       discovery: [
         {
@@ -448,7 +459,7 @@ it.effect("asks again once discovery finds a new sign-in, not on every discovery
 
 it.effect("answers discovery without waiting on a hosting API that stalls", () =>
   Effect.gen(function* () {
-    const registry = yield* makeRegistry({
+    const { registry } = yield* makeRegistry({
       remotes: [],
       discovery: [
         claimingCli("gitlab"),

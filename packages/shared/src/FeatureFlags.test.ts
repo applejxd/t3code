@@ -14,7 +14,7 @@ it.effect("resolves T3CODE_FEATURE_FLAGS lists", () =>
       ["home_widgets", { homeWidgets: true }],
       [
         "secret_providers=0,github_app_client_id=Iv23=x",
-        { githubAppClientId: Option.some("Iv23=x") },
+        { secretProviders: false, githubAppClientId: Option.some("Iv23=x") },
       ],
       // One bad value falls back to defaults rather than failing startup.
       ["github_app_client_id=Iv23,secret_providers=maybe", {}],

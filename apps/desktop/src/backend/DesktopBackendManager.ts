@@ -33,6 +33,7 @@ import {
   databaseMigrationProgress,
   isRunningDatabaseMigrations,
 } from "@t3tools/shared/databaseMigrationLog";
+import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as NetService from "@t3tools/shared/Net";
 import { waitForHttpReady as waitForHttpReadyShared } from "@t3tools/shared/httpReadiness";
 import { manageTailscaleServe } from "@t3tools/tailscale";
@@ -796,6 +797,7 @@ export const makeBackendInstance = Effect.fn("makeBackendInstance")(function* (
 > {
   const parentScope = yield* Scope.Scope;
   const fileSystem = yield* FileSystem.FileSystem;
+  const platform = yield* HostProcess.Platform;
   const backendOutputLogFactory = yield* DesktopObservability.DesktopBackendOutputLogFactory;
   const backendOutputLog = yield* backendOutputLogFactory.forInstance(spec.id);
   const desktopTelemetryPublisher = yield* DesktopTelemetryPublisher.DesktopTelemetryPublisher;
@@ -1221,13 +1223,20 @@ export const makeBackendInstance = Effect.fn("makeBackendInstance")(function* (
     const managedPolicy = exitCode === SERVER_EXIT_CODE_MANAGED_POLICY;
     const scheduled = yield* SubscriptionRef.modify(state, (latest) => {
       if (!latest.desiredRunning || Option.isSome(latest.restartFiber)) {
-        return [Option.none<{ delay: Duration.Duration; attempt: number }>(), latest] as const;
+        return [
+          Option.none<{ delay: Duration.Duration; attempt: number; stop: boolean }>(),
+          latest,
+        ] as const;
       }
 
       const attempt = latest.restartAttempt + 1;
+      const stop =
+        platform === "win32" && (managedPolicy || attempt > STARTUP_FAILURE_RESTART_ATTEMPTS);
       return [
-        Option.some({ delay: calculateRestartDelay(latest.restartAttempt), attempt }),
-        { ...latest, restartAttempt: attempt },
+        Option.some({ delay: calculateRestartDelay(latest.restartAttempt), attempt, stop }),
+        stop
+          ? { ...latest, desiredRunning: false, restartAttempt: 0 }
+          : { ...latest, restartAttempt: attempt },
       ] as const;
     });
 
@@ -1236,19 +1245,22 @@ export const makeBackendInstance = Effect.fn("makeBackendInstance")(function* (
       onSome: Effect.fn("desktop.backendInstance.scheduleRestartFiber")(function* ({
         delay,
         attempt,
+        stop,
       }) {
-        if (managedPolicy || attempt > STARTUP_FAILURE_RESTART_ATTEMPTS) {
-          yield* reportStartupFailure(
-            `The server could not start (${reason}).`,
-            managedPolicy ? "managed-policy" : "generic",
-          );
+        if (stop) {
+          if (managedPolicy) {
+            yield* reportStartupFailure(
+              `The server could not start (${reason}).`,
+              "managed-policy",
+            );
+          }
           return;
         }
         yield* logInstanceError("backend exited unexpectedly; restart scheduled", {
           reason,
           delayMs: Duration.toMillis(delay),
         });
-        if (attempt === STARTUP_FAILURE_RESTART_ATTEMPTS) {
+        if (managedPolicy || attempt >= STARTUP_FAILURE_RESTART_ATTEMPTS) {
           yield* reportStartupFailure(
             `The server could not start (${reason}).`,
             managedPolicy ? "managed-policy" : "generic",
@@ -1309,7 +1321,7 @@ export const makeBackendInstance = Effect.fn("makeBackendInstance")(function* (
               desiredRunning: false,
               ready: false,
               active,
-              restartAttempt: 0,
+              ...(platform === "win32" ? { restartAttempt: 0 } : {}),
               restartFiber: Option.none<Fiber.Fiber<void, never>>(),
             },
           ] as const;

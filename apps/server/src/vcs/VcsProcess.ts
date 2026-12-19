@@ -332,7 +332,9 @@ export const make = Effect.gen(function* () {
   ) {
     let failedExit = false;
     const isGit = input.command === "git";
-    const background = yield* Background;
+    const background =
+      !(isGit && (yield* CheckpointPreparation)) &&
+      ((yield* Background) || (isGit && (yield* BackgroundGitWork)));
     const command = isGit && input.args[0] === "-C" ? input.args[2] : input.args[0];
     const longWrite = isGit && (command === "clone" || command === "pull" || command === "fetch");
     const checkout =

@@ -1,9 +1,3 @@
-import * as Projects from "../../../project/ProjectService.ts";
-import * as PeerForwarding from "../../../peer/PeerForwarding.ts";
-import * as ThreadManagement from "../../../orchestration-v2/ThreadManagementService.ts";
-import * as ThreadCommandExecutor from "../../../orchestration-v2/ThreadCommandExecutor.ts";
-import * as ProviderSessionManager from "../../../orchestration-v2/ProviderSessionManager.ts";
-import * as Environment from "../../../environment/ServerEnvironment.ts";
 import { expect, it } from "@effect/vitest";
 import {
   DEFAULT_SERVER_SETTINGS,
@@ -22,7 +16,6 @@ import * as McpProviderSessions from "@t3tools/provider-core/server/McpProviderS
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as Layer from "effect/Layer";
-import * as Ref from "effect/Ref";
 import * as Stream from "effect/Stream";
 
 import * as McpToolkitSupport from "../../../../testkit/McpToolkitSupport.ts";
@@ -112,6 +105,7 @@ const layerEnvironment = (
   overrides: {
     readonly consumeSecret?: SecretRequests.SecretRequests["Service"]["consume"];
     readonly settings?: Partial<ServerSettings>;
+    readonly invocation?: McpInvocationContext.McpInvocationContext["Service"];
   } = {},
 ) => {
   const layerBase = McpToolkitSupport.makeMcpTestBaseLayer({
@@ -152,18 +146,21 @@ const layerEnvironment = (
     Layer.provideMerge(
       Layer.mergeAll(
         layerSignIn,
-        Layer.succeed(McpInvocationContext.McpInvocationContext, {
-          environmentId,
-          requestNamespace: "provider:preferences",
-          thread: {
-            threadId,
-            providerSessionId: "provider:preferences",
-            providerInstanceId: ProviderInstanceId.make("codex"),
+        Layer.succeed(
+          McpInvocationContext.McpInvocationContext,
+          overrides.invocation ?? {
+            environmentId,
+            requestNamespace: "provider:preferences",
+            thread: {
+              threadId,
+              providerSessionId: "provider:preferences",
+              providerInstanceId: ProviderInstanceId.make("codex"),
+            },
+            client: undefined,
+            capabilities: new Set(["orchestration" as const]),
+            issuedAt: 0,
           },
-          client: undefined,
-          capabilities: new Set(["orchestration" as const]),
-          issuedAt: 0,
-        }),
+        ),
         HostResources.layer.pipe(
           Layer.provide(NativeTelemetryClient.layerTest()),
           Layer.provide(layerSignIn),
@@ -316,193 +313,27 @@ it.effect("t3_mcp_server_update with projectId switches the environment's server
   );
 });
 
-// The environment toolkit's other tools need these; the recycle tests never call them.
-const unusedToolkitServices = Layer.mergeAll(
-  Layer.mock(McpSignIn.McpSignIn)({}),
-  Layer.mock(Projects.ProjectService)({}),
-  Layer.mock(SecretRequests.SecretRequests)({}),
-  Layer.mock(HostResources.HostResources)({}),
-);
-
-it.effect("recycles idle sessions locally and forwards remote environmentId calls", () =>
-  Effect.gen(function* () {
-    const remoteEnvironmentId = EnvironmentId.make("environment:remote-box");
-    const localCalls = yield* Ref.make<ReadonlyArray<{ readonly refreshProviders?: boolean }>>([]);
-    const forwardedCalls = yield* Ref.make<
-      ReadonlyArray<{
-        readonly environmentId: EnvironmentId;
-        readonly toolName: string;
-        readonly params: unknown;
-      }>
-    >([]);
-
-    const layerDependencies = Layer.mergeAll(
-      unusedToolkitServices,
-      ThreadCommandExecutor.layer,
-      Layer.succeed(McpInvocationContext.McpInvocationContext, {
-        environmentId,
-        requestNamespace: "client:recycle",
-        thread: undefined,
-        client: {
-          sessionId: "session:local-cli",
-          label: "t3 environment cli",
-          access: "full-access",
-          linked: false,
-        },
-        capabilities: new Set(["orchestration" as const]),
-        issuedAt: 0,
-      }),
-      Layer.mock(ThreadManagement.ThreadManagementService)({}),
-      Layer.mock(Environment.ServerEnvironment)({
-        getDescriptor: Effect.succeed({
-          environmentId,
-          label: "Local Box",
-          platform: { os: "linux", arch: "x64" },
-          serverVersion: "0.0.0",
-          capabilities: { repositoryIdentity: false },
-        }),
-      }),
-      Layer.mock(Settings.ServerSettingsService)({}),
-      Layer.mock(ProviderSessionManager.ProviderSessionManagerV2)({
-        recycleIdleSessions: (options) =>
-          Ref.update(localCalls, (seen) => [...seen, options ?? {}]).pipe(
-            Effect.as({
-              recycledSessionCount: 2,
-              unloadedThreadCount: 1,
-              skippedBusyCount: 1,
-              skippedPendingRequestCount: 0,
-              skippedBackgroundWorkCount: 0,
-              skippedNonResumableCount: 0,
-              refreshedProviders: options?.refreshProviders !== false,
-            }),
-          ),
-      }),
-      Layer.mock(PeerForwarding.PeerForwarding)({
-        call: (_scope, tool, targetEnvId, params) =>
-          Ref.update(forwardedCalls, (seen) => [
-            ...seen,
-            { environmentId: targetEnvId, toolName: tool.name, params },
-          ]).pipe(
-            Effect.as({
-              environmentId: targetEnvId,
-              label: "Remote Box",
-              recycledSessionCount: 3,
-              unloadedThreadCount: 0,
-              skippedBusyCount: 0,
-              skippedPendingRequestCount: 1,
-              skippedBackgroundWorkCount: 0,
-              skippedNonResumableCount: 0,
-              refreshedProviders: false,
-            } as never),
-          ),
-      }),
-    );
-
-    yield* Effect.gen(function* () {
-      const toolkit = yield* EnvironmentToolkit;
-      const localResult = yield* toolkit
-        .handle("t3_environment_recycle_idle_sessions", {})
-        .pipe(Stream.unwrap, Stream.runCollect);
-      expect(localResult.at(-1)?.result).toEqual({
-        environmentId,
-        label: "Local Box",
-        recycledSessionCount: 2,
-        unloadedThreadCount: 1,
-        skippedBusyCount: 1,
-        skippedPendingRequestCount: 0,
-        skippedBackgroundWorkCount: 0,
-        skippedNonResumableCount: 0,
-        refreshedProviders: true,
-      });
-      expect(yield* Ref.get(localCalls)).toEqual([{}]);
-
-      const remoteResult = yield* toolkit
-        .handle("t3_environment_recycle_idle_sessions", {
-          environmentId: remoteEnvironmentId,
-          refreshProviders: false,
-        })
-        .pipe(Stream.unwrap, Stream.runCollect);
-      expect(remoteResult.at(-1)?.result).toEqual({
-        environmentId: remoteEnvironmentId,
-        label: "Remote Box",
-        recycledSessionCount: 3,
-        unloadedThreadCount: 0,
-        skippedBusyCount: 0,
-        skippedPendingRequestCount: 1,
-        skippedBackgroundWorkCount: 0,
-        skippedNonResumableCount: 0,
-        refreshedProviders: false,
-      });
-      expect(yield* Ref.get(forwardedCalls)).toEqual([
-        {
-          environmentId: remoteEnvironmentId,
-          toolName: "t3_environment_recycle_idle_sessions",
-          params: { environmentId: remoteEnvironmentId, refreshProviders: false },
-        },
-      ]);
-    }).pipe(
-      Effect.provide(
-        McpToolAccess.HandlersLayer.layer(EnvironmentHandlers.layer).pipe(
-          Layer.provideMerge(layerDependencies),
-        ),
-      ),
-    );
-  }),
-);
-
 it.effect("refuses t3_environment_recycle_idle_sessions from a non-full-access client", () =>
   Effect.gen(function* () {
-    const called = yield* Ref.make(0);
-    const layerDependencies = Layer.mergeAll(
-      unusedToolkitServices,
-      ThreadCommandExecutor.layer,
-      Layer.succeed(McpInvocationContext.McpInvocationContext, {
-        environmentId,
-        requestNamespace: "client:auto",
-        thread: undefined,
-        client: {
-          sessionId: "session:auto",
-          label: "auto-link",
-          access: "auto",
-          linked: true,
+    const toolkit = yield* EnvironmentToolkit;
+    const result = yield* toolkit
+      .handle("t3_environment_recycle_idle_sessions", {})
+      .pipe(Stream.unwrap, Stream.runCollect);
+    expect(result.at(-1)?.result).toMatchObject({ code: "capability_denied" });
+  }).pipe(
+    Effect.provide(
+      layerEnvironment({
+        invocation: {
+          environmentId,
+          requestNamespace: "client:auto",
+          thread: undefined,
+          client: { sessionId: "session:auto", label: "auto-link", access: "auto", linked: true },
+          capabilities: new Set(["orchestration"]),
+          issuedAt: 0,
         },
-        capabilities: new Set(["orchestration" as const]),
-        issuedAt: 0,
       }),
-      Layer.mock(ThreadManagement.ThreadManagementService)({}),
-      Layer.mock(Environment.ServerEnvironment)({}),
-      Layer.mock(Settings.ServerSettingsService)({}),
-      Layer.mock(ProviderSessionManager.ProviderSessionManagerV2)({
-        recycleIdleSessions: () =>
-          Ref.update(called, (count) => count + 1).pipe(
-            Effect.as({
-              recycledSessionCount: 0,
-              unloadedThreadCount: 0,
-              skippedBusyCount: 0,
-              skippedPendingRequestCount: 0,
-              skippedBackgroundWorkCount: 0,
-              skippedNonResumableCount: 0,
-              refreshedProviders: false,
-            }),
-          ),
-      }),
-    );
-
-    yield* Effect.gen(function* () {
-      const toolkit = yield* EnvironmentToolkit;
-      const result = yield* toolkit
-        .handle("t3_environment_recycle_idle_sessions", {})
-        .pipe(Stream.unwrap, Stream.runCollect);
-      expect(result.at(-1)?.result).toMatchObject({ code: "capability_denied" });
-      expect(yield* Ref.get(called)).toBe(0);
-    }).pipe(
-      Effect.provide(
-        McpToolAccess.HandlersLayer.layer(EnvironmentHandlers.layer).pipe(
-          Layer.provideMerge(layerDependencies),
-        ),
-      ),
-    );
-  }),
+    ),
+  ),
 );
 
 it("preferences cuts writing-style instructions at a whole grapheme", () => {

@@ -737,17 +737,21 @@ it.layer(NodeServices.layer)("t3 update with a background service", (it) => {
       const fs = yield* FileSystem.FileSystem;
       const path = yield* Path.Path;
       const baseDir = yield* fs.makeTempDirectoryScoped({ prefix: "t3-update-" });
-      const service = Layer.mock(BootService.BootService, {
-        status: Effect.succeed<BootService.BootServiceStatus>({
-          supported: true,
-          installed: true,
-          current: true,
-          installedVersion: `${packageJson.version}-fork.1`,
-          installedBaseDir: baseDir,
-          unitPath: path.join(baseDir, "t3code.service"),
-          logPath: path.join(baseDir, "boot-service.log"),
-        }),
-      });
+      const service = Layer.effect(
+        BootService.BootService,
+        Effect.map(BootService.BootService, (real) => ({
+          ...real,
+          status: Effect.succeed<BootService.BootServiceStatus>({
+            supported: true,
+            installed: true,
+            current: true,
+            installedVersion: `${packageJson.version}-fork.1`,
+            installedBaseDir: baseDir,
+            unitPath: path.join(baseDir, "t3code.service"),
+            logPath: path.join(baseDir, "boot-service.log"),
+          }),
+        })),
+      ).pipe(Layer.provide(emptyBootServiceLayer({ baseDir, logsDir: baseDir })));
 
       const error = yield* runUpdate({
         baseDir,

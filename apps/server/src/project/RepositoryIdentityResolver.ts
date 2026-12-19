@@ -494,7 +494,7 @@ export const make = Effect.fn("RepositoryIdentityResolver.make")(function* (
   const gitProcesses = yield* Semaphore.make(GIT_PROCESS_CONCURRENCY);
   const platform = yield* HostProcess.Platform;
   const processRunner = ProcessRunner.ProcessRunner.of({
-    run: (input) =>
+    run: Effect.fn("RepositoryIdentityResolver.runGit")((input: ProcessRunner.ProcessRunInput) =>
       gitProcesses.withPermit(
         unboundedRunner
           .run({
@@ -503,6 +503,7 @@ export const make = Effect.fn("RepositoryIdentityResolver.make")(function* (
           })
           .pipe(Effect.interruptible),
       ),
+    ),
   });
   const fileSystem = yield* FileSystem.FileSystem;
   const path = yield* Path.Path;

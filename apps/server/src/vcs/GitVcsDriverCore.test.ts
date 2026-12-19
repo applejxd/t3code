@@ -9245,7 +9245,8 @@ it.layer(layerTest)("GitVcsDriver core integration", (it) => {
       { location: "nested", conflict: true, encoding: "utf8" },
       { location: "worktree", conflict: true, encoding: "utf8" },
       { location: "root", conflict: true, encoding: "utf16le" },
-      { location: "root", conflict: true, encoding: "utf16le", large: true },
+      // Exercise the output cap separately from encoding to keep this portable to older Git.
+      { location: "root", conflict: true, encoding: "utf8", large: true },
     ])(
       "rejects selected-file merge commits without mutation ($location, conflict: $conflict, $encoding)",
       ({ location, conflict, encoding, large }) =>
@@ -9335,7 +9336,10 @@ it.layer(layerTest)("GitVcsDriver core integration", (it) => {
           assert.equal(yield* git(cwd, ["rev-parse", "HEAD"]), mainHead);
           assert.equal(yield* git(cwd, ["ls-files", "--unmerged"]), unmerged);
 
-          const resolvedText = `Heading\n=======\n\nresolved${large ? "x".repeat(17 * 1024 * 1024) : ""}\n`;
+          // Keep the diff above the output cap without a single multi-megabyte line in Git's diff checker.
+          const resolvedText = `Heading\n=======\n\nresolved\n${
+            large ? `${"x".repeat(1023)}\n`.repeat(17 * 1024) : ""
+          }`;
           if (conflict) {
             const unresolved = yield* driver
               .commit(commitCwd, "Unresolved merge", "", { stage: {} })
@@ -9625,6 +9629,8 @@ it.layer(layerTest)("GitVcsDriver core integration", (it) => {
       Effect.gen(function* () {
         const { concurrent, splitIndex, truncate } = options;
         const cwd = yield* makeTmpDir();
+        yield* git(cwd, ["init"]);
+        yield* git(cwd, ["config", "core.hooksPath", ".git/hooks"]);
         yield* writeTextFile(cwd, "format[1].txt", "original\n");
         yield* initRepoWithCommit(cwd);
         if (splitIndex) {
@@ -10491,6 +10497,7 @@ it.layer(layerTest)("GitVcsDriver core integration", (it) => {
         const cwd = yield* makeTmpDir();
         const remote = yield* makeTmpDir("git-hooked-remote-");
         yield* initRepoWithCommit(cwd);
+        yield* git(cwd, ["config", "core.hooksPath", ".git/hooks"]);
         const driver = yield* GitVcsDriver.GitVcsDriver;
         yield* git(cwd, ["branch", "-M", "main"]);
         yield* git(remote, ["init", "--bare"]);
@@ -10549,6 +10556,7 @@ it.layer(layerTest)("GitVcsDriver core integration", (it) => {
       const cwd = yield* makeTmpDir();
       const remote = yield* makeTmpDir("git-hooked-remote-");
       yield* initRepoWithCommit(cwd);
+      yield* git(cwd, ["config", "core.hooksPath", ".git/hooks"]);
       const driver = yield* GitVcsDriver.GitVcsDriver;
       yield* git(cwd, ["checkout", "-b", "topic"]);
       yield* git(remote, ["init", "--bare"]);

@@ -125,6 +125,7 @@ const layerStubVcsDriverRegistry = Layer.effect(
     const driver = yield* GitVcsDriver.makeVcsDriver;
     const handleFor = (cwd: string): VcsDriverRegistry.VcsDriverHandle => ({
       kind: "git",
+      layoutToken: "",
       repository: {
         kind: "git",
         rootPath: TrimmedNonEmptyString.make(cwd),
@@ -140,6 +141,7 @@ const layerStubVcsDriverRegistry = Layer.effect(
     return VcsDriverRegistry.VcsDriverRegistry.of({
       get: () => Effect.succeed(driver),
       detect: ({ cwd }) => Effect.succeed(handleFor(cwd)),
+      detectVerified: ({ cwd }) => Effect.succeed(handleFor(cwd)),
       resolve: ({ cwd }) => Effect.succeed(handleFor(cwd)),
     });
   }),

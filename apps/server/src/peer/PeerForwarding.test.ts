@@ -50,6 +50,8 @@ import * as ThreadManagement from "../orchestration-v2/ThreadManagementService.t
 import * as SqlitePersistence from "../persistence/Sqlite.ts";
 import * as ManagedProjectFolders from "../project/ManagedProjectFolders.ts";
 import * as ProjectService from "../project/ProjectService.ts";
+import * as HostResources from "../resourceTelemetry/HostResources.ts";
+import * as NativeTelemetryClient from "../resourceTelemetry/NativeTelemetryClient.ts";
 import * as ServerSettings from "../serverSettings.ts";
 import * as SourceControlRepositoryService from "../sourceControl/SourceControlRepositoryService.ts";
 import * as PeerForwarding from "./PeerForwarding.ts";
@@ -471,24 +473,29 @@ const serveBox = (seen: Ref.Ref<Seen>, linkSession: Ref.Ref<string>) =>
       Layer.provide(wrapBoxProjects(seen)),
       Layer.provide(layerNamedProjectsRoot),
       Layer.provide(
-        Layer.mock(ProviderSessionManager.ProviderSessionManagerV2)({
-          recycleIdleSessions: (options) =>
-            Ref.update(seen, (current) => ({
-              ...current,
-              recycles: [...current.recycles, options ?? {}],
-            })).pipe(
-              Effect.as({
-                recycledSessionCount: 1,
-                unloadedThreadCount: 0,
-                skippedBusyCount: 0,
-                skippedPendingRequestCount: 0,
-                skippedBackgroundWorkCount: 0,
-                skippedNonResumableCount: 0,
-                refreshedProviders: options?.refreshProviders !== false,
-              }),
-            ),
-        }),
+        Layer.effect(
+          ProviderSessionManager.ProviderSessionManagerV2,
+          Effect.map(ProviderSessionManager.ProviderSessionManagerV2, (real) => ({
+            ...real,
+            recycleIdleSessions: (options) =>
+              Ref.update(seen, (current) => ({
+                ...current,
+                recycles: [...current.recycles, options ?? {}],
+              })).pipe(
+                Effect.as({
+                  recycledSessionCount: 1,
+                  unloadedThreadCount: 0,
+                  skippedBusyCount: 0,
+                  skippedPendingRequestCount: 0,
+                  skippedBackgroundWorkCount: 0,
+                  skippedNonResumableCount: 0,
+                  refreshedProviders: options?.refreshProviders !== false,
+                }),
+              ),
+          })),
+        ),
       ),
+      Layer.provide(HostResources.layer.pipe(Layer.provide(NativeTelemetryClient.layerTest()))),
       Layer.provide(layerBoxSupport),
       Layer.provide(layerBoxCore),
       Layer.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer)),
@@ -571,6 +578,7 @@ const makeLaptop = Effect.gen(function* () {
     Layer.provideMerge(McpHttpServer.layerInProcessMcpServer),
     Layer.provide(layerNamedProjectsRoot),
     Layer.provide(McpToolkitSupport.layerMcpToolkitSupport),
+    Layer.provide(HostResources.layer.pipe(Layer.provide(NativeTelemetryClient.layerTest()))),
     Layer.provide(seedLaptopThreads),
     Layer.provide(FetchHttpClient.layer),
     Layer.provide(Layer.succeedContext(linking)),

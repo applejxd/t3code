@@ -562,7 +562,7 @@ it.layer(NodeServices.layer)("RepositoryIdentityResolverLive", (it) => {
           { startImmediately: true },
         );
 
-        yield* Fiber.interruptFork(cancelled);
+        yield* Effect.forkChild(Fiber.interrupt(cancelled), { startImmediately: true });
         yield* Deferred.succeed(gate, undefined);
 
         const results = yield* Fiber.join(burst);

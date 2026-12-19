@@ -365,6 +365,16 @@ it.effect("controls and replies read only their exact durable targets", () =>
         detach: () => Effect.void,
         otherWorkingThreads: () => Effect.succeed([]),
         releaseUnlessBusy: () => Effect.succeed(true),
+        recycleIdleSessions: () =>
+          Effect.succeed({
+            recycledSessionCount: 0,
+            unloadedThreadCount: 0,
+            skippedBusyCount: 1,
+            skippedPendingRequestCount: 0,
+            skippedBackgroundWorkCount: 0,
+            skippedNonResumableCount: 0,
+            refreshedProviders: false,
+          }),
         forgetLoadedProviderThread: () => Effect.void,
         holdForTurnStart: (_input, effect) => effect,
         subscribePromptSuggestion: () => Stream.empty,

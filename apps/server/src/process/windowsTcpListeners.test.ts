@@ -9,6 +9,7 @@ import * as Sink from "effect/Sink";
 import * as Stream from "effect/Stream";
 import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
 import * as TestClock from "effect/testing/TestClock";
+import * as FfiRs from "ffi-rs";
 
 import * as ProcessRunner from "../processRunner.ts";
 import { NativeBinding, queryWindowsTcpListeners } from "./windowsTcpListeners.ts";
@@ -28,6 +29,43 @@ const makeNetstatOutput = (
 });
 
 describe("queryWindowsTcpListeners", () => {
+  it.effect("uses both native address families without launching netstat", () =>
+    Effect.gen(function* () {
+      function load<
+        T extends FfiRs.FieldType,
+        E = undefined,
+        R extends boolean | undefined = undefined,
+      >(call: FfiRs.FFIParams<T, E, R>): ReturnType<typeof FfiRs.load<T, E, R>>;
+      function load(call: FfiRs.FFIParams<FfiRs.FieldType, unknown, boolean | undefined>) {
+        const [buffer, , , family] = call.paramsValue;
+        if (!Buffer.isBuffer(buffer)) return 1;
+        buffer.fill(0);
+        buffer.writeUInt32LE(1, 0);
+        if (family === 2) {
+          buffer[8] = 127;
+          buffer[11] = 1;
+          buffer.writeUInt16BE(5173, 12);
+          buffer.writeUInt32LE(1001, 24);
+        } else {
+          buffer[19] = 1;
+          buffer.writeUInt16BE(3000, 24);
+          buffer.writeUInt32LE(2002, 56);
+        }
+        return 0;
+      }
+      const result = yield* queryWindowsTcpListeners(
+        { run: () => Effect.die("native listeners must not spawn netstat") },
+        "netstat.exe",
+      ).pipe(
+        Effect.provideService(HostProcess.Platform, "win32"),
+        Effect.provideService(NativeBinding, { ...FfiRs, load }),
+      );
+      expect(result).toEqual([
+        { port: 5173, pid: 1001 },
+        { port: 3000, pid: 2002 },
+      ]);
+    }),
+  );
   it.effect(
     "coalesces concurrent netstat fallbacks (single-flight), runs IPv4/IPv6 sequentially, and caches briefly",
     () =>

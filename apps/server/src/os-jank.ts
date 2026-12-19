@@ -189,7 +189,7 @@ export const fixPath = Effect.fn("fixPath")(function* (options?: {
     }).pipe(
       Effect.provideService(WindowsPathRegistry, readWindowsPath),
       Effect.provideService(WindowsShellEnvironment, (names, options) =>
-        configuredReader(names, options).pipe(
+        configuredReader(names, { ...options, registryPathOnly: !options?.loadProfile }).pipe(
           Effect.tap((values) =>
             Effect.sync(() => {
               if (values.PATH !== undefined && !options?.loadProfile)
@@ -321,9 +321,10 @@ export const refreshWindowsPath = Effect.fn("refreshWindowsPath")(function* () {
   if ((yield* HostProcess.Platform) !== "win32") return false;
   const env = yield* HostProcess.Environment;
   const readEnvironment = yield* WindowsShellEnvironment;
-  const { PATH: registryPath } = yield* readEnvironment(["PATH"], { loadProfile: false }).pipe(
-    Effect.provideService(WindowsPathRegistry, readWindowsPath),
-  );
+  const { PATH: registryPath } = yield* readEnvironment(["PATH"], {
+    loadProfile: false,
+    registryPathOnly: true,
+  }).pipe(Effect.provideService(WindowsPathRegistry, readWindowsPath));
   const currentPath = env.PATH ?? env.Path ?? env.path;
   if (registryPath === undefined) return false;
   const normalizeEntry = (entry: string) => entry.trim().toLowerCase();

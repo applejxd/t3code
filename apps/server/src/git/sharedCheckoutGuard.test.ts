@@ -138,6 +138,7 @@ describe("assertCheckoutIdle", () => {
           if (rootPath === null) return Effect.succeed(null);
           return Effect.succeed({
             kind: "git",
+            layoutToken: "",
             repository: {
               kind: "git",
               rootPath,
@@ -163,6 +164,7 @@ describe("assertCheckoutIdle", () => {
                   }),
                 ),
           detect,
+          detectVerified: detect,
           resolve: (resolveInput) =>
             detect(resolveInput).pipe(
               Effect.filterOrFail(

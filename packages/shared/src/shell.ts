@@ -171,6 +171,7 @@ export const SpawnExecutableResolution = Context.Reference<SpawnExecutableResolv
 
 export interface WindowsEnvironmentProbeOptions {
   readonly loadProfile?: boolean;
+  readonly registryPathOnly?: boolean;
 }
 
 function trimNonEmpty(value: string | null | undefined): string | undefined {
@@ -365,11 +366,11 @@ export function buildEnvironmentCaptureCommand(
 }
 
 // Process first so profile prepends win; User and Machine add dirs missing from the launch snapshot.
-export function windowsEnvironmentValueCommand(name: string): string {
+export function windowsEnvironmentValueCommand(name: string, registryPathOnly = false): string {
   if (name === "PATH") {
     return (
       "$value = (@(" +
-      "[Environment]::GetEnvironmentVariable('PATH','Process')," +
+      (registryPathOnly ? "" : "[Environment]::GetEnvironmentVariable('PATH','Process'),") +
       "[Environment]::GetEnvironmentVariable('PATH','Machine')," +
       "[Environment]::GetEnvironmentVariable('PATH','User')" +
       ") | Where-Object { $_ }) -join ';'"
@@ -385,7 +386,10 @@ export function windowsEnvironmentValueCommand(name: string): string {
   );
 }
 
-function buildWindowsEnvironmentCaptureCommand(names: ReadonlyArray<string>): string {
+function buildWindowsEnvironmentCaptureCommand(
+  names: ReadonlyArray<string>,
+  registryPathOnly: boolean,
+): string {
   return [
     "$ErrorActionPreference = 'Stop'",
     // Redirected PowerShell output uses the console code page, which mangles non-ASCII paths.
@@ -397,7 +401,7 @@ function buildWindowsEnvironmentCaptureCommand(names: ReadonlyArray<string>): st
 
       return [
         `Write-Output '${envCaptureStart(name)}'`,
-        windowsEnvironmentValueCommand(name),
+        windowsEnvironmentValueCommand(name, registryPathOnly),
         "if ($null -ne $value -and $value.Length -gt 0) { Write-Output $value }",
         `Write-Output '${envCaptureEnd(name)}'`,
       ];
@@ -584,6 +588,7 @@ export function makeWindowsPathReader(
 
 export const readWindowsRegistryPath = Effect.fn("shell.readWindowsRegistryPath")(function* (
   env: NodeJS.ProcessEnv,
+  registryPathOnly = false,
 ) {
   const read = yield* WindowsPathRegistry;
   if (read === undefined) return undefined;
@@ -618,7 +623,10 @@ export const readWindowsRegistryPath = Effect.fn("shell.readWindowsRegistryPath"
     }
     return result;
   });
-  return [readEnvPath(env), ...paths].filter(Boolean).join(WINDOWS_PATH_DELIMITER) || undefined;
+  const path = (registryPathOnly ? paths : [readEnvPath(env), ...paths])
+    .filter(Boolean)
+    .join(WINDOWS_PATH_DELIMITER);
+  return registryPathOnly ? path : path || undefined;
 });
 
 export const readEnvironmentFromWindowsShell = Effect.fn("shell.readEnvironmentFromWindowsShell")(
@@ -629,11 +637,14 @@ export const readEnvironmentFromWindowsShell = Effect.fn("shell.readEnvironmentF
   ) {
     if (names.length === 0) return {};
     if (!options.loadProfile && names.length === 1 && names[0] === "PATH") {
-      const PATH = yield* readWindowsRegistryPath(yield* HostProcess.Environment);
+      const PATH = yield* readWindowsRegistryPath(
+        yield* HostProcess.Environment,
+        options.registryPathOnly,
+      );
       if (PATH !== undefined) return { PATH };
     }
 
-    const command = buildWindowsEnvironmentCaptureCommand(names);
+    const command = buildWindowsEnvironmentCaptureCommand(names, options.registryPathOnly === true);
     const args = [
       "-NoLogo",
       ...(options.loadProfile ? ([] as const) : (["-NoProfile"] as const)),
@@ -653,6 +664,7 @@ export const readEnvironmentFromWindowsShell = Effect.fn("shell.readEnvironmentF
         const value = extractEnvironmentValue(output.value, name);
         if (value !== undefined) environment[name] = value;
       }
+      if (options.registryPathOnly && names.includes("PATH")) environment.PATH ??= "";
       return environment;
     }
 
