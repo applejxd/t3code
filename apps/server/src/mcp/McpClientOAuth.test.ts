@@ -13,6 +13,7 @@ import { FetchHttpClient } from "effect/http";
 
 import * as ServerSecretStore from "../auth/ServerSecretStore.ts";
 import * as ServerConfig from "../config.ts";
+import * as Settings from "../serverSettings.ts";
 import * as McpClientOAuth from "./McpClientOAuth.ts";
 
 interface TokenRequest {
@@ -159,6 +160,7 @@ const approve = (authorizationUrl: string) => {
 
 const layer = McpClientOAuth.layer.pipe(
   Layer.provideMerge(ServerSecretStore.layer),
+  Layer.provideMerge(Settings.layerTest()),
   Layer.provideMerge(ServerConfig.layerTest(process.cwd(), { prefix: "t3-mcp-oauth-test-" })),
   Layer.provideMerge(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer, FetchHttpClient.layer)),
 );
@@ -449,6 +451,11 @@ it.effect("refreshes an idle sign-in ahead of its expiry", () =>
       mock.held = { arrived: arrived.resolve, release: Promise.resolve() };
       return Effect.promise(() => arrived.promise);
     };
+    const settings = yield* Settings.ServerSettingsService;
+    yield* settings.updateSettings({
+      mcpGatewayEnabled: true,
+      mcpServers: { [server.name]: { enabled: true, transport: server.transport } },
+    });
     const oauth = yield* signedIn(server);
 
     // The first token is already inside the margin: refreshed after the minimum wait.
@@ -463,6 +470,59 @@ it.effect("refreshes an idle sign-in ahead of its expiry", () =>
     yield* third;
     assert.strictEqual(yield* oauth.accessToken(server), "third");
     assert.deepStrictEqual(mock.grants, ["authorization_code", "refresh_token", "refresh_token"]);
+  }).pipe(Effect.scoped, Effect.provide(layer)),
+);
+
+it.effect.each([
+  "issuer",
+  "tokenEndpoint",
+  "clientId",
+  "clientSecret",
+  "disabled",
+  "removed",
+] as const)("stops a scheduled refresh when current settings change: %s", (changed) =>
+  Effect.gen(function* () {
+    const mock = yield* oauthServer();
+    const settings = yield* Settings.ServerSettingsService;
+    const transport = {
+      type: "http",
+      url: mock.url,
+      headers: [],
+      oauth: {
+        issuer: mock.base,
+        tokenEndpoint: `${mock.base}/token`,
+        clientId: "fixture-client",
+        clientSecret: { value: "fixture-secret", sensitive: true },
+      },
+    } as const;
+    const server = { name: "idle", transport } satisfies ResolvedMcpServer;
+    yield* settings.updateSettings({
+      mcpGatewayEnabled: true,
+      mcpServers: { idle: { enabled: true, transport } },
+    });
+    yield* signedIn(server);
+    const oauth = {
+      ...transport.oauth,
+      ...(changed === "issuer" ? { issuer: `${mock.base}/other-issuer` } : {}),
+      ...(changed === "tokenEndpoint" ? { tokenEndpoint: `${mock.base}/other-token` } : {}),
+      ...(changed === "clientId" ? { clientId: "new-fixture-client" } : {}),
+      ...(changed === "clientSecret"
+        ? { clientSecret: { value: "different-secret", sensitive: true } }
+        : {}),
+    };
+    yield* settings.updateSettings({
+      mcpServers: {
+        idle:
+          changed === "removed"
+            ? null
+            : {
+                enabled: changed !== "disabled",
+                transport: { ...transport, oauth },
+              },
+      },
+    });
+    yield* TestClock.adjust("2 minutes");
+    assert.deepStrictEqual(mock.grants, ["authorization_code"]);
   }).pipe(Effect.scoped, Effect.provide(layer)),
 );
 

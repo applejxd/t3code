@@ -1502,7 +1502,11 @@ const layerMakeServer = Layer.unwrap(
       // One gateway for the sessions that route through it and the /mcp/up route that serves them.
       Layer.provideMerge(
         McpGateway.layer.pipe(
-          Layer.provideMerge(McpClientOAuth.layer.pipe(Layer.provide(ServerSecretStore.layer))),
+          Layer.provideMerge(
+            McpClientOAuth.layer.pipe(
+              Layer.provide(Layer.merge(ServerSecretStore.layer, layerServerSettings)),
+            ),
+          ),
         ),
       ),
       Layer.provideMerge(AgentMcpServers.layer.pipe(Layer.provide(layerServerSettings))),

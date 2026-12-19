@@ -27,6 +27,16 @@ const unsupported = new ThreadHandoffError({
   message: "A No project move cannot include links or special files.",
 });
 
+// Fork: tar reopens source paths after validation. Remove this gate once upstream packs from
+// verified file descriptors without following links in the source path.
+const scratchPackingDisabled = Effect.fail(
+  new ThreadHandoffError({
+    reason: "refused",
+    message:
+      "Moving No project folders is disabled in this build until T3 Code can verify that the files put in the archive are the files it checked inside the selected folder.",
+  }),
+);
+
 export const pack = Effect.fn("HandoffScratch.pack")(
   function* (root: string, folder: string | null, outDir: string) {
     const fs = yield* FileSystem.FileSystem;
@@ -116,6 +126,7 @@ export const pack = Effect.fn("HandoffScratch.pack")(
     if (bundleBytes > MAX_HANDOFF_BUNDLE_BYTES) return yield* tooLarge;
     return { bundlePath, bundleBytes };
   },
+  (pack) => Effect.andThen(scratchPackingDisabled, pack),
   Effect.catchTags({
     PlatformError: (cause) =>
       Effect.fail(

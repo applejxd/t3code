@@ -378,6 +378,12 @@ fork の重複を消します。意図が反映されていなければ、新し
   実 Worker 回帰テストと有限入場モデルは Win32 実機での停止確認に代わらない。診断用 Tailscale キャッシュを
   `policy/managedLimits.ts` の Serve 検査（fail-closed）へ流用しない。
 
+### 22. MCP OAuth の自動更新と No project 移動の安全策
+
+- `apps/server/src/mcp/McpClientOAuth.ts`: 待機していた更新は送信直前に現行の MCP 設定で OAuth の信頼先とクライアントを照合し、無効化・削除・変更で旧資格情報を送らない。
+- `apps/server/src/peer/handoff/HandoffScratch.ts`: 検査と tar の読み取りの間に元ファイルを差し替えられるため、No project の送信元でのパックだけを拒否する。通常の Git 移動と受信は変えない。
+- 取り込み時: upstream が各対策を実装したら upstream を優先する。scratch はリンクを追わず検査済みのファイル記述子から内容を取得するようになったら、ゲートを削除して公式実装に戻す。
+
 ## upstream の取り込み手順
 
 定期実行（T3 の scheduled task）は、この手順に従います。束縛したスレッドへ、実行ごとに新しいセッションで投稿されます。

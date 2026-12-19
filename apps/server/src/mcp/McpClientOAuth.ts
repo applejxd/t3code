@@ -1,7 +1,8 @@
 // T3 Code signs agents' MCP servers in itself and keeps the tokens in its secret store.
 // Only the MCP gateway reads them, to add them to the upstream request; they never reach
 // provider config, logs, transcripts or tool output.
-import type { ResolvedMcpServer } from "@t3tools/contracts";
+import { ProjectId, type ResolvedMcpServer, type ServerSettings } from "@t3tools/contracts";
+import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as Clock from "effect/Clock";
 import * as Context from "effect/Context";
 import * as Digest from "effect/crypto/Digest";
@@ -14,11 +15,19 @@ import { FetchHttpClient, HttpClient, HttpClientRequest } from "effect/http";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
+import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
 import * as Stream from "effect/Stream";
 
 import * as KeyedLock from "@t3tools/shared/KeyedLock";
 
 import * as ServerSecretStore from "../auth/ServerSecretStore.ts";
+import { readLoginShellVariables } from "../os-jank.ts";
+import * as Settings from "../serverSettings.ts";
+import {
+  environmentReferenceNames,
+  expandEnvironmentReferences,
+} from "./mcpEnvironmentReferences.ts";
+import { gatewayCandidate } from "./mcpGatewayPolicy.ts";
 import { parseCredentialDestination } from "./mcpUpstreamDestination.ts";
 
 /** Safe to show: never carries a URL with a code, a token or a secret. */
@@ -157,6 +166,17 @@ const configuredOAuth = (server: ResolvedMcpServer) =>
 const configuredSecret = (server: ResolvedMcpServer) =>
   configuredOAuth(server)?.clientSecret?.value || undefined;
 
+// Grants are shared by name and URL across projects. Recheck only definitions of this name.
+const configuredRefreshServers = (settings: ServerSettings, name: string) =>
+  [
+    gatewayCandidate(settings, { projectId: null }, name),
+    ...Object.entries(settings.projectSettingsOverrides).flatMap(([id, overrides]) =>
+      overrides.mcpServers && Object.hasOwn(overrides.mcpServers, name)
+        ? [gatewayCandidate(settings, { projectId: ProjectId.make(id) }, name)]
+        : [],
+    ),
+  ].filter((candidate) => candidate !== undefined);
+
 /**
  * Where a client from settings may sign in: the issuer pinned in settings, else, when it has a
  * secret, only the server's own origin. Discovery alone never decides where a secret goes.
@@ -274,6 +294,8 @@ const make = Effect.gen(function* () {
   const http = yield* HttpClient.HttpClient;
   const digest = yield* Digest.Digest;
   const random = yield* SecureRandom.SecureRandom;
+  const settings = yield* Effect.serviceOption(Settings.ServerSettingsService);
+  const spawner = yield* Effect.serviceOption(ChildProcessSpawner.ChildProcessSpawner);
   const pending = new Map<string, PendingSignIn>();
   const discovered = new Map<string, { readonly at: number; readonly value: Discovery | null }>();
   // Per server, so one slow sign-in server never holds another server's requests.
@@ -282,10 +304,7 @@ const make = Effect.gen(function* () {
   const unsaved = new Map<string, StoredToken>();
   /** Sign-outs per server, so a start that began before one never publishes its attempt. */
   const signOuts = new Map<string, number>();
-  /**
-   * The grant each background refresh waits on and the latest config to refresh it with. A read
-   * that finds the grant unusable under newer settings removes it, so none goes out stale.
-   */
+  /** The grant each background refresh waits on and the configuration it must revalidate. */
   const backgroundGrants = new Map<
     string,
     { readonly server: ResolvedMcpServer; readonly expiresAt: number }
@@ -665,6 +684,43 @@ const make = Effect.gen(function* () {
     yield* keepFresh(key, server, grant);
   });
 
+  const resolveRefreshServer = Effect.fn("McpClientOAuth.resolveRefreshServer")(function* (
+    previous: ResolvedMcpServer,
+    token: StoredToken,
+  ) {
+    if (Option.isNone(settings)) return undefined;
+    const read = settings.value.getSettings.pipe(Effect.option);
+    let current = yield* read;
+    if (Option.isNone(current)) return undefined;
+    let candidates = configuredRefreshServers(current.value, previous.name);
+    const env = yield* HostProcess.Environment;
+    const unset = environmentReferenceNames(candidates).filter((name) => env[name] === undefined);
+    let shell: Partial<Record<string, string>> = {};
+    if (unset.length !== 0 && Option.isSome(spawner)) {
+      shell = yield* readLoginShellVariables(unset).pipe(
+        Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, spawner.value),
+      );
+      // Shell probing may take time, during which the user can save another configuration.
+      current = yield* read;
+      if (Option.isNone(current)) return undefined;
+      candidates = configuredRefreshServers(current.value, previous.name);
+    }
+    const previousOAuth = configuredOAuth(previous);
+    return expandEnvironmentReferences(candidates, (name) => env[name] ?? shell[name]).servers.find(
+      (server) => {
+        const oauth = configuredOAuth(server);
+        return (
+          urlOf(server) === token.url &&
+          oauth?.issuer === previousOAuth?.issuer &&
+          oauth?.tokenEndpoint === previousOAuth?.tokenEndpoint &&
+          oauth?.clientId === previousOAuth?.clientId &&
+          configuredSecret(server) === configuredSecret(previous) &&
+          grantMatches(server, token)
+        );
+      },
+    );
+  });
+
   /**
    * A token good for a few more minutes, refreshed when it isn't or when the upstream just
    * refused it; none once it can't be.
@@ -672,6 +728,7 @@ const make = Effect.gen(function* () {
   const freshToken = (
     server: ResolvedMcpServer,
     refused?: string,
+    background = false,
   ): Effect.Effect<StoredToken | undefined> =>
     keyOf(server).pipe(
       Effect.flatMap((key) =>
@@ -703,15 +760,25 @@ const make = Effect.gen(function* () {
                 yield* forget(server);
                 return undefined;
               }
+              const refreshServer = background
+                ? yield* resolveRefreshServer(server, token)
+                : server;
+              if (refreshServer === undefined) {
+                yield* Effect.logInfo("mcp-client-oauth.refresh-stopped", {
+                  server: server.name,
+                  reason: "current settings no longer authorize the grant or could not be read",
+                });
+                return undefined;
+              }
               const refreshed = yield* tokenRequest(
-                server,
+                refreshServer,
                 token.tokenEndpoint,
                 {
                   grant_type: "refresh_token",
                   refresh_token: token.refreshToken,
                   resource: token.resource,
                 },
-                { id: token.clientId, secret: clientSecretOf(server, token) },
+                { id: token.clientId, secret: clientSecretOf(refreshServer, token) },
                 token.basicAuth === true,
               ).pipe(Effect.result);
               if (refreshed._tag === "Failure") {
@@ -785,7 +852,7 @@ const make = Effect.gen(function* () {
       if (grant?.expiresAt !== expiresAt) return;
       // Only an unchanged grant (the issuer was unreachable) is retried here; a new one has
       // its own refresh, and a lapsed one has none.
-      if ((yield* freshToken(grant.server))?.expiresAt !== expiresAt) return;
+      if ((yield* freshToken(grant.server, undefined, true))?.expiresAt !== expiresAt) return;
     }
   });
 

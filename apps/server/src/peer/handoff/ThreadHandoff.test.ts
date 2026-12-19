@@ -806,7 +806,7 @@ it.live("a thread whose subagents were stopped moves with their task and their w
   ).pipe(Effect.provide(layerTestHost)),
 );
 
-it.live("moves only this No project folder and resumes once after a lost reply", () =>
+it.live("refuses to send an otherwise valid No project folder", () =>
   Effect.scoped(
     Effect.gen(function* () {
       const fs = yield* FileSystem.FileSystem;
@@ -815,10 +815,8 @@ it.live("moves only this No project folder and resumes once after a lost reply",
       const scratch = path.join(root, "laptop-state", "scratch");
       const folder = path.join(scratch, "login");
       yield* fs.makeDirectory(path.join(folder, "results"), { recursive: true });
-      yield* fs.writeFileString(path.join(folder, "results", "notes.md"), "# findings");
-      yield* fs.writeFileString(path.join(folder, ".gitignore"), "private.txt");
-      yield* fs.writeFileString(path.join(folder, "private.txt"), "private");
-      yield* fs.writeFileString(path.join(scratch, "other-thread.txt"), "other");
+      const note = path.join(folder, "results", "notes.md");
+      yield* fs.writeFileString(note, "# findings");
       const turns = yield* Ref.make<ReadonlyArray<CapturedTurn>>([]);
       const boxState = path.join(root, "box-state");
       const b = yield* serveBox(root, boxState, turns, []);
@@ -826,7 +824,7 @@ it.live("moves only this No project folder and resumes once after a lost reply",
         path.join(root, "laptop"),
         turns,
         undefined,
-        yield* Ref.make(2),
+        undefined,
         undefined,
         [projectAt("project:laptop", scratch)],
       );
@@ -844,33 +842,21 @@ it.live("moves only this No project folder and resumes once after a lost reply",
       expect((yield* a.handoff.options(threadId)).options).toEqual([
         { environmentId: box.environmentId, label: "Box", projectId: null, reason: null },
       ]);
-      const link = path.join(folder, "hardlink");
-      yield* fs.link(path.join(folder, "results", "notes.md"), link);
+      const destination = path.join(boxState, "scratch");
+      const destinationContents = fs
+        .readDirectory(destination)
+        .pipe(Effect.catchReason("PlatformError", "NotFound", () => Effect.succeed([])));
+      const before = yield* destinationContents;
       const refused = yield* Effect.flip(
         a.handoff.start({ threadId, environmentId: box.environmentId }),
       );
       expect(refused.reason).toBe("refused");
+      expect(refused.message).toContain("Moving No project folders is disabled in this build");
       expect((yield* a.orchestrator.getThreadProjection(threadId)).thread.handoff?.state).toBe(
         "failed",
       );
-      yield* fs.remove(link);
-      yield* Effect.flip(a.handoff.start({ threadId, environmentId: box.environmentId }));
-      yield* fs.remove(folder, { recursive: true });
-      yield* a.handoff.settle(threadId);
-      const moved = (yield* a.orchestrator.getThreadProjection(threadId)).thread.handoff;
-      expect(moved?.state).toBe("departed");
-      if (moved?.state !== "departed") return;
-      const there = yield* idle(b.orchestrator, moved.threadId);
-      expect(there.thread.runtimeMode).toBe("auto");
-      expect(there.messages.some((message) => message.text.includes("LAPTOP_QUESTION"))).toBe(true);
-      const cwd = there.thread.worktreePath!;
-      const destination = path.join(boxState, "scratch");
-      expect(path.dirname(cwd)).toBe(destination);
-      expect(yield* fs.readDirectory(destination)).toEqual([path.basename(cwd)]);
-      expect(yield* fs.readFileString(path.join(cwd, "results", "notes.md"))).toBe("# findings");
-      expect(yield* fs.exists(path.join(cwd, "private.txt"))).toBe(false);
-      expect(yield* fs.exists(path.join(cwd, "other-thread.txt"))).toBe(false);
-      expect(there.runs).toHaveLength(1);
+      expect(yield* destinationContents).toEqual(before);
+      expect(yield* fs.readFileString(note)).toBe("# findings");
     }),
   ).pipe(Effect.provide(layerTestHost)),
 );
