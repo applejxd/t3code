@@ -379,6 +379,7 @@ fork の重複を消します。意図が反映されていなければ、新し
   `policy/managedLimits.ts` の Serve 検査（fail-closed）へ流用しない。
 - 既知の残件（第 2 弾候補）: `process/externalLauncher.ts`（手動のファイル操作）、`peer/PeerNameLookup.ts`（peer DNS）、
   `provider/DocumentText.ts`（添付の文書抽出）は起動時・定常時の spawn 集中経路ではないため、直接起動のまま。
+- 取り込み時（テスト）: fork の `CheckpointStore.isGitRepository` は信頼を再検証する `detectVerified` を使うため、upstream の `CheckpointCaptureService.test.ts` の Git コマンド列 assertion に `rev-parse` が増える（`forkProbes`）。upstream がそのコマンド列を変えたら、この分だけ足して合わせる。
 - 既知の限界: ネイティブ呼び出しが永久に戻らず Worker も停止できない場合は安全側で起動チケットを保持し続ける。有限モデルはこの場合の進行を保証しない。
 
 ### 22. MCP OAuth の自動更新と No project 移動の安全策

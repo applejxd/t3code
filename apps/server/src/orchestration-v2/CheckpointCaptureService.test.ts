@@ -918,9 +918,12 @@ it.layer(layerProjectionStoreTest)("CheckpointCaptureServiceV2", (it) => {
         const publish = ["log", "commit-tree", "update-ref"];
         const snapshot = [...stage, "write-tree", "diff-tree", ...publish];
 
+        // Fork: CheckpointStore.isGitRepository re-verifies trust with detectVerified instead of the
+        // cached probe, which costs these extra rev-parse calls (fork-maintenance.md, patch 21).
+        const forkProbes = ["rev-parse", "rev-parse"];
         assert.deepEqual(yield* capture(2, thread.write(`${root}/README.md`, "# two\n")), {
           files: ["README.md"],
-          commands: [...snapshot, "diff"],
+          commands: [...forkProbes, ...snapshot, "rev-parse", "diff", "rev-parse"],
         });
         // Some Git versions invalidate the index's TREE extension even on a no-op add.
         // That costs a write-tree, but identical trees never need an attributes diff.
@@ -928,8 +931,8 @@ it.layer(layerProjectionStoreTest)("CheckpointCaptureServiceV2", (it) => {
         assert.deepEqual(unchanged.files, []);
         assert.deepInclude(
           [
-            [...stage, ...publish],
-            [...stage, "write-tree", ...publish],
+            [...forkProbes, ...stage, ...publish],
+            [...forkProbes, ...stage, "write-tree", ...publish],
           ],
           unchanged.commands,
         );
@@ -945,6 +948,9 @@ it.layer(layerProjectionStoreTest)("CheckpointCaptureServiceV2", (it) => {
         assert.deepEqual(
           committed.commands.toSorted(),
           [
+            ...forkProbes,
+            "rev-parse",
+            "rev-parse",
             ...snapshot,
             "diff",
             "version",
