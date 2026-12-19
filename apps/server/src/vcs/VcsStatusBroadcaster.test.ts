@@ -182,6 +182,7 @@ function layerTestFor(state: {
   repositoryRoot?: string;
   headPathCalls?: number;
   beforeHeadPath?: Effect.Effect<void, GitCommandError>;
+  beforeRepositoryRoot?: Effect.Effect<void, GitCommandError>;
   failLocalStatus?: boolean;
   onLocalStatusFailure?: Effect.Effect<void>;
 }) {
@@ -230,8 +231,12 @@ function layerTestFor(state: {
               );
             }),
           repositoryRoot: () =>
-            Effect.sync(() =>
-              state.currentLocalStatus.isRepo ? (state.repositoryRoot ?? "/repo") : null,
+            (state.beforeRepositoryRoot ?? Effect.void).pipe(
+              Effect.andThen(
+                Effect.sync(() =>
+                  state.currentLocalStatus.isRepo ? (state.repositoryRoot ?? "/repo") : null,
+                ),
+              ),
             ),
           currentBranch: () =>
             state.branchRead
@@ -1834,17 +1839,32 @@ describe("VcsStatusBroadcaster", () => {
     }),
   );
 
-  it.effect.each(["initial", "re-registration"] as const)(
-    "keeps watching after the %s HEAD probe exhausts its retry",
+  it.effect.each(["initial .git directory", "initial gitfile", "re-registration"] as const)(
+    "recovers a nested cwd after both Git probes fail: %s",
     (stage) =>
       Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const root = yield* fs.realPath(yield* fs.makeTempDirectoryScoped());
+        const nested = path.join(root, "nested");
+        const cwd = path.join(nested, "subdir");
+        const dotGit = path.join(root, ".git");
+        const headDir = stage === "initial .git directory" ? dotGit : path.join(root, "gitdir");
+        yield* fs.makeDirectory(cwd, { recursive: true });
+        yield* fs.makeDirectory(headDir);
+        if (stage === "initial gitfile") yield* fs.writeFileString(dotGit, "gitdir: gitdir\n");
         const layoutEvents = yield* Queue.unbounded<FileSystem.WatchEvent>();
         const headEvents = yield* Queue.unbounded<FileSystem.WatchEvent>();
         const retryStarted = yield* Deferred.make<void>();
-        const exhausted = yield* Deferred.make<void>();
-        const watching = yield* Deferred.make<void>();
-        const headDir = "/repo/gitdir";
-        let failProbe = stage === "initial";
+        const restored = yield* Deferred.make<void>();
+        const probeFailed = (operation: string) =>
+          new GitCommandError({
+            operation,
+            command: "git rev-parse",
+            cwd,
+            detail: "temporarily unavailable",
+          });
+        let failProbe = stage !== "re-registration";
         let failures = 0;
         const state: Parameters<typeof layerTestFor>[0] = {
           currentLocalStatus: { ...baseLocalStatus, refName: "main" },
@@ -1853,24 +1873,22 @@ describe("VcsStatusBroadcaster", () => {
           remoteStatusCalls: 0,
           localInvalidationCalls: 0,
           remoteInvalidationCalls: 0,
-          headPath: `${headDir}/HEAD`,
+          headPath: path.join(headDir, "HEAD"),
+          repositoryRoot: root,
+          path,
+          beforeRepositoryRoot: Effect.suspend(() =>
+            failProbe ? Effect.fail(probeFailed("repositoryRoot")) : Effect.void,
+          ),
           beforeHeadPath: Effect.gen(function* () {
             if (!failProbe) return;
             failures++;
             if (failures === 2) yield* Deferred.succeed(retryStarted, undefined);
-            if (failures === 3) yield* Deferred.succeed(exhausted, undefined);
-            return yield* new GitCommandError({
-              operation: "headPath",
-              command: "git rev-parse",
-              cwd: "/repo",
-              detail: "temporarily unavailable",
-            });
+            return yield* probeFailed("headPath");
           }),
-          fileSystem: FileSystem.makeNoop({
-            realPath: (target) => Effect.succeed(target),
-            exists: () => Effect.succeed(true),
+          fileSystem: {
+            ...fs,
             watch: (target, options) =>
-              (target === "/repo"
+              (target === nested
                 ? Stream.fromQueue(layoutEvents)
                 : target === headDir
                   ? Stream.fromQueue(headEvents)
@@ -1879,34 +1897,32 @@ describe("VcsStatusBroadcaster", () => {
                 Stream.onStart(
                   Effect.sync(() => {
                     options?.onReady?.();
-                    if (target === headDir && failures > 0)
-                      Deferred.doneUnsafe(watching, Exit.void);
+                    if (target === headDir && options?.onReady && failures > 0)
+                      Deferred.doneUnsafe(restored, Exit.void);
                   }),
                 ),
               ),
-          }),
+          },
         };
         yield* Effect.gen(function* () {
           const broadcaster = yield* VcsStatusBroadcaster.VcsStatusBroadcaster;
-          const branches = yield* Stream.toPull(broadcaster.streamBranchStatus({ cwd: "/repo" }));
+          const branches = yield* Stream.toPull(broadcaster.streamBranchStatus({ cwd }));
           assert.deepEqual(yield* branches, [{ refName: "main", isRepo: true }]);
           if (stage === "re-registration") {
             failProbe = true;
-            yield* Queue.offer(layoutEvents, { _tag: "Update", path: ".git" });
+            // Git had resolved HEAD outside .git; now only the previous watch knows its path.
+            yield* Queue.offer(layoutEvents, { _tag: "Remove", path: ".git" });
           }
           yield* Deferred.await(retryStarted);
-          yield* TestClock.adjust("4 seconds");
-          yield* Deferred.await(exhausted);
-          yield* TestClock.adjust("10 seconds");
+          yield* TestClock.adjust("14 seconds");
           assert.equal(failures, 3);
           failProbe = false;
-          yield* Queue.offer(layoutEvents, { _tag: "Update", path: ".git" });
-          yield* Deferred.await(watching);
           state.currentLocalStatus = { ...baseLocalStatus, refName: "next" };
           yield* Queue.offer(headEvents, { _tag: "Update", path: "HEAD" });
+          yield* Deferred.await(restored);
           assert.deepEqual(yield* branches, [{ refName: "next", isRepo: true }]);
         }).pipe(Effect.provide(layerTestFor(state)), Effect.scoped);
-      }),
+      }).pipe(Effect.provide(NodeServices.layer)),
   );
 
   it.effect("does not publish or reuse divergence read before a same-branch layout change", () =>
@@ -1975,6 +1991,66 @@ describe("VcsStatusBroadcaster", () => {
         yield* broadcaster.refreshPullRequestStatus("/repo");
         assert.notInclude(changes, 7);
         assert.isUndefined(state.remoteStatusDetails?.at(-1));
+      }).pipe(Effect.provide(layerTestFor(state)), Effect.scoped);
+    }),
+  );
+
+  it.effect("does not combine new divergence with an old PR on the same branch", () =>
+    Effect.gen(function* () {
+      const layoutEvents = yield* Queue.unbounded<FileSystem.WatchEvent>();
+      const remoteReadStarted = yield* Deferred.make<void>();
+      const finishRemoteRead = yield* Deferred.make<void>();
+      const state: Parameters<typeof layerTestFor>[0] = {
+        currentLocalStatus: { ...baseLocalStatus, refName: "main" },
+        currentRemoteStatus: remoteStatusWithPr,
+        localStatusCalls: 0,
+        remoteStatusCalls: 0,
+        localInvalidationCalls: 0,
+        remoteInvalidationCalls: 0,
+        headPath: "/repo/old/HEAD",
+        fileSystem: FileSystem.makeNoop({
+          realPath: (target) => Effect.succeed(target),
+          exists: () => Effect.succeed(true),
+          watch: (target, options) =>
+            (target === "/repo" ? Stream.fromQueue(layoutEvents) : Stream.never).pipe(
+              Stream.onStart(Effect.sync(() => options?.onReady?.())),
+            ),
+        }),
+      };
+      yield* Effect.gen(function* () {
+        const broadcaster = yield* VcsStatusBroadcaster.VcsStatusBroadcaster;
+        const subscribed = yield* Deferred.make<void>();
+        const freshRemote = yield* Deferred.make<void>();
+        const updates: Array<VcsStatusRemoteResult | null> = [];
+        yield* Stream.runForEach(
+          broadcaster.streamStatus({ cwd: "/repo", includeRemote: false }),
+          (event) => {
+            if (event._tag === "snapshot") return Deferred.succeed(subscribed, undefined);
+            if (event._tag !== "remoteUpdated") return Effect.void;
+            updates.push(event.remote);
+            return event.remote?.aheadCount === 2 && event.remote.pr === null
+              ? Deferred.succeed(freshRemote, undefined)
+              : Effect.void;
+          },
+        ).pipe(Effect.forkScoped);
+        yield* Deferred.await(subscribed);
+        assert.deepEqual(
+          (yield* broadcaster.getStatus({ cwd: "/repo" })).pr,
+          remoteStatusWithPr.pr,
+        );
+
+        const newRemote = { ...baseRemoteStatus, aheadCount: 2 };
+        state.currentRemoteStatus = newRemote;
+        state.beforeRemoteStatus = Deferred.succeed(remoteReadStarted, undefined).pipe(
+          Effect.andThen(Deferred.await(finishRemoteRead)),
+        );
+        state.headPath = "/repo/new/HEAD";
+        yield* Queue.offer(layoutEvents, { _tag: "Update", path: ".git" });
+        yield* Deferred.await(remoteReadStarted);
+        yield* broadcaster.refreshLocalStatus("/repo");
+        yield* Deferred.succeed(finishRemoteRead, undefined);
+        yield* Deferred.await(freshRemote);
+        assert.deepEqual(updates, [newRemote]);
       }).pipe(Effect.provide(layerTestFor(state)), Effect.scoped);
     }),
   );

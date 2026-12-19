@@ -14,6 +14,7 @@ import {
   VcsProcessTimeoutError,
 } from "@t3tools/contracts";
 import { ChildProcessSpawner } from "effect/process";
+import * as HostProcess from "@t3tools/shared/HostProcess";
 
 import * as VcsProcess from "./VcsProcess.ts";
 import * as VcsDriverRegistry from "./VcsDriverRegistry.ts";
@@ -112,34 +113,53 @@ describe("VcsDriverRegistry", () => {
     }).pipe(Effect.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))),
   );
 
-  it.effect("does not report an existing .git as absent when the Git executable is missing", () =>
-    Effect.gen(function* () {
-      const fs = yield* FileSystem.FileSystem;
-      const path = yield* Path.Path;
-      const cwd = yield* fs.makeTempDirectoryScoped();
-      const missing = new VcsProcessSpawnError({
-        operation: "GitVcsDriver.detectRepository",
-        command: "git",
-        cwd,
-        cause: PlatformError.systemError({
-          _tag: "NotFound",
-          module: "ChildProcess",
-          method: "spawn",
-        }),
-      });
-      const calls: string[] = [];
-      yield* Effect.gen(function* () {
-        const registry = yield* VcsDriverRegistry.VcsDriverRegistry;
-        assert.isNull(yield* registry.detectVerified({ cwd }));
-        assert.lengthOf(calls, 0);
-        yield* fs.makeDirectory(path.join(cwd, ".git"));
-        assert.deepEqual(
-          yield* registry.detectVerified({ cwd }).pipe(Effect.result),
-          Result.fail(missing),
+  it.effect.each(["linux", "win32"] as const)(
+    "reports a missing Git executable for verified detection, with legacy display on POSIX: %s",
+    (platform) =>
+      Effect.gen(function* () {
+        const fs = yield* FileSystem.FileSystem;
+        const path = yield* Path.Path;
+        const cwd = yield* fs.makeTempDirectoryScoped();
+        const missing = new VcsProcessSpawnError({
+          operation: "GitVcsDriver.detectRepository",
+          command: "git",
+          cwd,
+          cause: PlatformError.systemError({
+            _tag: "NotFound",
+            module: "ChildProcess",
+            method: "spawn",
+          }),
+        });
+        const calls: string[] = [];
+        let available = false;
+        yield* Effect.gen(function* () {
+          const registry = yield* VcsDriverRegistry.VcsDriverRegistry;
+          assert.isNull(yield* registry.detectVerified({ cwd }));
+          assert.lengthOf(calls, 0);
+          yield* fs.makeDirectory(path.join(cwd, ".git"));
+          assert.deepEqual(
+            yield* registry.detectVerified({ cwd }).pipe(Effect.result),
+            Result.fail(missing),
+          );
+          assert.lengthOf(calls, 1);
+          assert.deepEqual(
+            yield* registry.detect({ cwd }).pipe(Effect.result),
+            platform === "win32" ? Result.fail(missing) : Result.succeed(null),
+          );
+          available = true;
+          if (platform === "win32") {
+            assert.deepEqual(
+              yield* registry.detect({ cwd }).pipe(Effect.result),
+              Result.fail(missing),
+            );
+            yield* TestClock.adjust("4 seconds");
+          }
+          assert.equal((yield* registry.detect({ cwd }))?.repository.rootPath, cwd);
+        }).pipe(
+          Effect.provide(makeDiskBackedLayer(cwd, calls, () => (available ? undefined : missing))),
+          Effect.provideService(HostProcess.Platform, platform),
         );
-        assert.lengthOf(calls, 1);
-      }).pipe(Effect.provide(makeDiskBackedLayer(cwd, calls, () => missing)));
-    }).pipe(Effect.provide(NodeServices.layer)),
+      }).pipe(Effect.provide(NodeServices.layer)),
   );
 
   it.effect("rechecks Git trust after a successful display lookup without a layout change", () =>

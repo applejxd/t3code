@@ -5,9 +5,12 @@ import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { assert, it } from "@effect/vitest";
 import type { ResolvedMcpServer } from "@t3tools/contracts";
+import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
+import * as Exit from "effect/Exit";
 import * as Fiber from "effect/Fiber";
 import * as Layer from "effect/Layer";
+import * as Logger from "effect/Logger";
 import * as TestClock from "effect/testing/TestClock";
 import { FetchHttpClient } from "effect/http";
 
@@ -473,6 +476,40 @@ it.effect("refreshes an idle sign-in ahead of its expiry", () =>
   }).pipe(Effect.scoped, Effect.provide(layer)),
 );
 
+it.effect.each(["response", "timeout"] as const)(
+  "serializes a settings save with an in-flight scheduled refresh until the %s",
+  (finish) =>
+    Effect.gen(function* () {
+      const mock = yield* oauthServer();
+      const settings = yield* Settings.ServerSettingsService;
+      const server = {
+        name: "idle",
+        transport: { type: "http", url: mock.url, headers: [] },
+      } satisfies ResolvedMcpServer;
+      yield* settings.updateSettings({
+        mcpGatewayEnabled: true,
+        mcpServers: { idle: { enabled: true, transport: server.transport } },
+      });
+      yield* signedIn(server);
+      const arrived = Promise.withResolvers<void>();
+      const release = Promise.withResolvers<void>();
+      yield* Effect.addFinalizer(() => Effect.sync(() => release.resolve()));
+      mock.held = { arrived: arrived.resolve, release: release.promise };
+      mock.refresh = { status: 200, body: { access_token: "second", expires_in: 3600 } };
+      yield* TestClock.adjust("1 minute");
+      yield* Effect.promise(() => arrived.promise);
+
+      const save = yield* settings
+        .updateSettings({ mcpServers: { idle: null } })
+        .pipe(Effect.forkChild({ startImmediately: true }));
+      assert.isUndefined(save.pollUnsafe(), "the settings save overtook the refresh POST");
+      assert.isDefined((yield* settings.getSettings).mcpServers.idle);
+      if (finish === "response") release.resolve();
+      else yield* TestClock.adjust("15 seconds");
+      assert.isUndefined((yield* Fiber.join(save)).mcpServers.idle);
+    }).pipe(Effect.scoped, Effect.provide(layer)),
+);
+
 it.effect.each([
   "issuer",
   "tokenEndpoint",
@@ -500,7 +537,18 @@ it.effect.each([
       mcpGatewayEnabled: true,
       mcpServers: { idle: { enabled: true, transport } },
     });
-    yield* signedIn(server);
+    const stopped = yield* Deferred.make<Fiber.Fiber<unknown, unknown>>();
+    yield* signedIn(server).pipe(
+      Effect.provide(
+        Logger.layer([
+          Logger.make(({ message, fiber }) => {
+            if (Array.isArray(message) && message[0] === "mcp-client-oauth.refresh-stopped") {
+              Deferred.doneUnsafe(stopped, Exit.succeed(fiber));
+            }
+          }),
+        ]),
+      ),
+    );
     const oauth = {
       ...transport.oauth,
       ...(changed === "issuer" ? { issuer: `${mock.base}/other-issuer` } : {}),
@@ -522,6 +570,7 @@ it.effect.each([
       },
     });
     yield* TestClock.adjust("2 minutes");
+    assert.isTrue(Exit.isSuccess(yield* Fiber.await(yield* Deferred.await(stopped))));
     assert.deepStrictEqual(mock.grants, ["authorization_code"]);
   }).pipe(Effect.scoped, Effect.provide(layer)),
 );

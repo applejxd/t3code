@@ -684,41 +684,48 @@ const make = Effect.gen(function* () {
     yield* keepFresh(key, server, grant);
   });
 
-  const resolveRefreshServer = Effect.fn("McpClientOAuth.resolveRefreshServer")(function* (
+  const withRefreshSettings = Effect.fn("McpClientOAuth.withRefreshSettings")(function* <A>(
     previous: ResolvedMcpServer,
     token: StoredToken,
+    sendRefresh: (server: ResolvedMcpServer) => Effect.Effect<A>,
   ) {
     if (Option.isNone(settings)) return undefined;
-    const read = settings.value.getSettings.pipe(Effect.option);
-    let current = yield* read;
-    if (Option.isNone(current)) return undefined;
-    let candidates = configuredRefreshServers(current.value, previous.name);
     const env = yield* HostProcess.Environment;
-    const unset = environmentReferenceNames(candidates).filter((name) => env[name] === undefined);
     let shell: Partial<Record<string, string>> = {};
-    if (unset.length !== 0 && Option.isSome(spawner)) {
-      shell = yield* readLoginShellVariables(unset).pipe(
-        Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, spawner.value),
-      );
-      // Shell probing may take time, during which the user can save another configuration.
-      current = yield* read;
+    if (Option.isSome(spawner)) {
+      const current = yield* settings.value.getSettings.pipe(Effect.option);
       if (Option.isNone(current)) return undefined;
-      candidates = configuredRefreshServers(current.value, previous.name);
+      const candidates = configuredRefreshServers(current.value, previous.name);
+      const unset = environmentReferenceNames(candidates).filter((name) => env[name] === undefined);
+      if (unset.length !== 0) {
+        shell = yield* readLoginShellVariables(unset).pipe(
+          Effect.provideService(ChildProcessSpawner.ChildProcessSpawner, spawner.value),
+        );
+      }
     }
     const previousOAuth = configuredOAuth(previous);
-    return expandEnvironmentReferences(candidates, (name) => env[name] ?? shell[name]).servers.find(
-      (server) => {
-        const oauth = configuredOAuth(server);
-        return (
-          urlOf(server) === token.url &&
-          oauth?.issuer === previousOAuth?.issuer &&
-          oauth?.tokenEndpoint === previousOAuth?.tokenEndpoint &&
-          oauth?.clientId === previousOAuth?.clientId &&
-          configuredSecret(server) === configuredSecret(previous) &&
-          grantMatches(server, token)
+    // Hold the settings write lock through the bounded POST, not through shell discovery.
+    return yield* settings.value
+      .withSettingsSnapshot((current) => {
+        const candidates = configuredRefreshServers(current, previous.name);
+        const { servers } = expandEnvironmentReferences(
+          candidates,
+          (name) => env[name] ?? shell[name],
         );
-      },
-    );
+        const matched = servers.find((server) => {
+          const oauth = configuredOAuth(server);
+          return (
+            urlOf(server) === token.url &&
+            oauth?.issuer === previousOAuth?.issuer &&
+            oauth?.tokenEndpoint === previousOAuth?.tokenEndpoint &&
+            oauth?.clientId === previousOAuth?.clientId &&
+            configuredSecret(server) === configuredSecret(previous) &&
+            grantMatches(server, token)
+          );
+        });
+        return matched === undefined ? Effect.undefined : sendRefresh(matched);
+      })
+      .pipe(Effect.orElseSucceed(() => undefined));
   });
 
   /**
@@ -753,34 +760,36 @@ const make = Effect.gen(function* () {
               ) {
                 return token;
               }
-              if (token.refreshToken === undefined) {
+              const refreshToken = token.refreshToken;
+              if (refreshToken === undefined) {
                 // A token that still works lasts until it expires; then the user signs in again.
                 if (!rejected && token.expiresAt !== undefined && token.expiresAt > now)
                   return token;
                 yield* forget(server);
                 return undefined;
               }
-              const refreshServer = background
-                ? yield* resolveRefreshServer(server, token)
-                : server;
-              if (refreshServer === undefined) {
+              const sendRefresh = (refreshServer: ResolvedMcpServer) =>
+                tokenRequest(
+                  refreshServer,
+                  token.tokenEndpoint,
+                  {
+                    grant_type: "refresh_token",
+                    refresh_token: refreshToken,
+                    resource: token.resource,
+                  },
+                  { id: token.clientId, secret: clientSecretOf(refreshServer, token) },
+                  token.basicAuth === true,
+                ).pipe(Effect.result);
+              const refreshed = background
+                ? yield* withRefreshSettings(server, token, sendRefresh)
+                : yield* sendRefresh(server);
+              if (refreshed === undefined) {
                 yield* Effect.logInfo("mcp-client-oauth.refresh-stopped", {
                   server: server.name,
                   reason: "current settings no longer authorize the grant or could not be read",
                 });
                 return undefined;
               }
-              const refreshed = yield* tokenRequest(
-                refreshServer,
-                token.tokenEndpoint,
-                {
-                  grant_type: "refresh_token",
-                  refresh_token: token.refreshToken,
-                  resource: token.resource,
-                },
-                { id: token.clientId, secret: clientSecretOf(refreshServer, token) },
-                token.basicAuth === true,
-              ).pipe(Effect.result);
               if (refreshed._tag === "Failure") {
                 // The request took time: the old token must still be good now, not when it began.
                 const after = yield* Clock.currentTimeMillis;

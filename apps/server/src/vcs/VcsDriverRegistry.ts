@@ -12,6 +12,8 @@ const encodeLayoutToken = Schema.encodeSync(Schema.fromJsonString(Schema.Unknown
 
 import type { VcsDriverKind, VcsError, VcsRepositoryIdentity } from "@t3tools/contracts";
 import { VcsUnsupportedOperationError } from "@t3tools/contracts";
+import * as HostProcess from "@t3tools/shared/HostProcess";
+import { isMissingExecutable } from "@t3tools/source-control-core/server/discovery";
 import * as GitVcsDriver from "./GitVcsDriver.ts";
 import {
   foldersBelowRoot,
@@ -73,6 +75,7 @@ function parseDetectionCacheKey(key: string): {
 const make = Effect.gen(function* () {
   const fileSystem = yield* FileSystem.FileSystem;
   const path = yield* Path.Path;
+  const platform = yield* HostProcess.Platform;
   const projectConfig = yield* VcsProjectConfig.VcsProjectConfig;
   const git = yield* GitVcsDriver.makeVcsDriver;
   const drivers: Partial<Record<VcsDriverKind, VcsDriver.VcsDriver["Service"]>> = {
@@ -185,6 +188,8 @@ const make = Effect.gen(function* () {
     Effect.flatMap(VcsProcess.CheckpointPreparation, (preparing) =>
       preparing ? probeDetection(key) : Cache.get(verifiedDetections, key),
     );
+  const isPosixMissingExecutable = (error: VcsError) =>
+    platform !== "win32" && isMissingExecutable(error);
   // Display can reuse a layout, but protected Git config can change without touching it.
   const detectionCache = yield* Cache.makeWith(
     (key: string) => Cache.get(verifiedDetections, key),
@@ -196,7 +201,9 @@ const make = Effect.gen(function* () {
           : exit.value.kind === "present"
             ? DETECTION_CACHE_TTL
             : exit.value.kind === "unavailable"
-              ? Duration.seconds(3)
+              ? isPosixMissingExecutable(exit.value.error)
+                ? Duration.zero
+                : Duration.seconds(3)
               : Duration.millis(500),
     },
   );
@@ -233,7 +240,7 @@ const make = Effect.gen(function* () {
     return yield* detectedHandle(cached);
   });
 
-  // A work tree Git rejects reads as none for display, but a timeout is not absence.
+  // Display keeps the POSIX missing-executable fallback; verified detection retains the error.
   const detectOrNone: VcsDriverRegistry["Service"]["detect"] = (input) =>
     detect(input).pipe(
       Effect.catchTags({
@@ -242,6 +249,8 @@ const make = Effect.gen(function* () {
           error.operation === GitVcsDriver.WORK_TREE_PROBE_OPERATION
             ? Effect.succeed(null)
             : Effect.fail(error),
+        VcsProcessSpawnError: (error) =>
+          isPosixMissingExecutable(error) ? Effect.succeed(null) : Effect.fail(error),
       }),
     );
 

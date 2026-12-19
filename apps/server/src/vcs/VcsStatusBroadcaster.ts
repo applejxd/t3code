@@ -41,6 +41,7 @@ import { resolveProjectSettings } from "@t3tools/shared/projectSettings";
 import * as BackgroundPolicy from "../background/BackgroundPolicy.ts";
 import * as GitWorkflowService from "../git/GitWorkflowService.ts";
 import * as ProjectStore from "../orchestration-v2/ProjectStore.ts";
+import { parseGitfileTarget } from "../project/worktreeContainer.ts";
 import * as ServerSettings from "../serverSettings.ts";
 import type * as GitVcsDriver from "./GitVcsDriver.ts";
 import { VcsAutomaticFetchInterval } from "./VcsAutomaticFetchInterval.ts";
@@ -209,9 +210,16 @@ interface CachedValue<T> {
   readonly value: T;
 }
 
-interface CachedRemoteStatus extends CachedValue<VcsStatusRemoteResult | null> {
+interface RemoteStatusRead extends CachedValue<VcsStatusRemoteResult | null> {
   readonly branch: string | null;
 }
+
+interface CachedRemoteStatus extends RemoteStatusRead {
+  readonly generation: number;
+}
+
+const remoteInGeneration = (cached: CachedVcsStatus | null, generation: number) =>
+  cached?.remote?.generation === generation ? cached.remote : null;
 
 interface CachedLocalStatus extends CachedValue<VcsStatusLocalResult> {
   readonly includesBranchChanges: boolean;
@@ -220,6 +228,12 @@ interface CachedLocalStatus extends CachedValue<VcsStatusLocalResult> {
 interface CachedVcsStatus {
   readonly local: CachedLocalStatus | null;
   readonly remote: CachedRemoteStatus | null;
+}
+
+interface HeadWatchDirectories {
+  readonly layout: ReadonlyArray<string>;
+  readonly git: ReadonlyArray<string>;
+  readonly reftable: ReadonlyArray<string>;
 }
 
 interface ActiveHeadWatcher {
@@ -396,12 +410,11 @@ export const make = Effect.gen(function* () {
     const activity = pollerActivity.get(cwd);
     if (activity) activity.changes += 1;
   };
-  const publishChange = (cwd: string, event: VcsStatusStreamEvent, generation?: number) =>
-    Effect.suspend(() => {
-      if (generation !== undefined && currentLayoutGeneration(cwd) !== generation)
-        return Effect.void;
+  const publishChange = (cwd: string, event: VcsStatusStreamEvent, generation: number) =>
+    Effect.sync(() => {
+      if (currentLayoutGeneration(cwd) !== generation) return;
       noteActivity(cwd);
-      return PubSub.publish(changesPubSub, { cwd, revision: ++statusRevision, event });
+      PubSub.publishUnsafe(changesPubSub, { cwd, revision: ++statusRevision, event });
     });
   const branchChangesPubSub = yield* Effect.acquireRelease(
     PubSub.unbounded<{
@@ -431,24 +444,27 @@ export const make = Effect.gen(function* () {
   let nextLayoutGeneration = 0;
   const layoutGenerations = new Map<string, number>();
   const currentLayoutGeneration = (cwd: string) => layoutGenerations.get(cwd) ?? 0;
-  const publishBranch = Effect.fn("VcsStatusBroadcaster.publishBranch")(function* (
-    cwd: string,
-    { refName, isRepo }: { readonly refName: string | null; readonly isRepo: boolean },
-    observation: number,
-    layoutGeneration: number,
-  ) {
-    if (currentLayoutGeneration(cwd) !== layoutGeneration) return;
-    const previous = branches.get(cwd);
-    if (previous && previous.observation > observation) return;
-    if (previous?.refName === refName && previous.isRepo === isRepo) {
-      branches.set(cwd, { ...previous, observation });
-      return;
-    }
-    const revision = ++branchRevision;
-    branches.set(cwd, { refName, isRepo, revision, observation });
-    noteActivity(cwd);
-    yield* PubSub.publish(branchChangesPubSub, { cwd, refName, isRepo, revision });
-  });
+  const publishBranch = Effect.fn("VcsStatusBroadcaster.publishBranch")(
+    (
+      cwd: string,
+      { refName, isRepo }: { readonly refName: string | null; readonly isRepo: boolean },
+      observation: number,
+      layoutGeneration: number,
+    ) =>
+      Effect.sync(() => {
+        if (currentLayoutGeneration(cwd) !== layoutGeneration) return;
+        const previous = branches.get(cwd);
+        if (previous && previous.observation > observation) return;
+        if (previous?.refName === refName && previous.isRepo === isRepo) {
+          branches.set(cwd, { ...previous, observation });
+          return;
+        }
+        const revision = ++branchRevision;
+        branches.set(cwd, { refName, isRepo, revision, observation });
+        noteActivity(cwd);
+        PubSub.publishUnsafe(branchChangesPubSub, { cwd, refName, isRepo, revision });
+      }),
+  );
   const localRefreshLocks = yield* KeyedLock.make<string>();
   const cacheRef = yield* Ref.make(new Map<string, CachedVcsStatus>());
   // One permit per cwd for remote reads that write the cache. Without it a
@@ -578,15 +594,13 @@ export const make = Effect.gen(function* () {
       layoutGeneration: number,
     ) {
       const { local, includesBranchChanges } = read;
-      if (currentLayoutGeneration(cwd) !== layoutGeneration) {
-        return (yield* getCachedStatus(cwd))?.local?.value ?? local;
-      }
       const nextLocal = {
         fingerprint: fingerprintStatusPart(local),
         value: local,
         includesBranchChanges,
       };
-      const [localChanged, remoteCleared] = yield* Ref.modify(cacheRef, (cache) => {
+      const change = yield* Ref.modify(cacheRef, (cache) => {
+        if (currentLayoutGeneration(cwd) !== layoutGeneration) return [null, cache] as const;
         const previous = cache.get(cwd) ?? { local: null, remote: null };
         const remote = previous.remote?.branch === local.refName ? previous.remote : null;
         return [
@@ -594,30 +608,40 @@ export const make = Effect.gen(function* () {
           retainCachedStatus(cache, cwd, { local: nextLocal, remote }),
         ] as const;
       });
+      if (change === null) return (yield* getCachedStatus(cwd))?.local?.value ?? local;
+      const [localChanged, remoteCleared] = change;
       yield* publishBranch(cwd, local, observation, layoutGeneration);
       if (options?.publish && remoteCleared) {
-        yield* publishChange(cwd, { _tag: "remoteUpdated", remote: null });
+        yield* publishChange(cwd, { _tag: "remoteUpdated", remote: null }, layoutGeneration);
       }
       if (options?.publish && localChanged) {
-        yield* publishChange(cwd, { _tag: "localUpdated", local });
+        yield* publishChange(cwd, { _tag: "localUpdated", local }, layoutGeneration);
       }
       return local;
     },
   );
 
   const updateCachedRemoteStatus = Effect.fn("VcsStatusBroadcaster.updateCachedRemoteStatus")(
-    function* (cwd: string, remote: CachedRemoteStatus | null, options?: { publish?: boolean }) {
+    function* (cwd: string, remote: RemoteStatusRead | null, options?: { publish?: boolean }) {
       const observed = yield* RemoteReadGeneration;
-      const generation = observed?.cwd === cwd ? observed.generation : undefined;
+      const generation = observed?.cwd === cwd ? observed.generation : currentLayoutGeneration(cwd);
       const [changed, value] = yield* Ref.modify(cacheRef, (cache) => {
         const previous = cache.get(cwd) ?? { local: null, remote: null };
-        if (generation !== undefined && currentLayoutGeneration(cwd) !== generation) {
-          return [[false, previous.remote?.value ?? null], cache] as const;
+        const current = currentLayoutGeneration(cwd);
+        if (current !== generation) {
+          return [[false, remoteInGeneration(previous, current)?.value ?? null], cache] as const;
         }
         upstreamReads.delete(cwd);
-        const next = remote?.branch === previous.local?.value.refName ? remote : null;
+        const next =
+          remote && remote.branch === previous.local?.value.refName
+            ? { ...remote, generation }
+            : null;
         return [
-          [previous.remote?.fingerprint !== next?.fingerprint, next?.value ?? null],
+          [
+            previous.remote?.fingerprint !== next?.fingerprint ||
+              previous.remote?.generation !== next?.generation,
+            next?.value ?? null,
+          ],
           retainCachedStatus(cache, cwd, { ...previous, remote: next }),
         ] as const;
       });
@@ -689,7 +713,10 @@ export const make = Effect.gen(function* () {
   const getStatusParts = Effect.fn("VcsStatusBroadcaster.getStatusParts")(function* (cwd: string) {
     const cached = yield* getCachedStatus(cwd);
     if (cached?.local) {
-      return { local: cached.local.value, remote: cached.remote?.value ?? null };
+      return {
+        local: cached.local.value,
+        remote: remoteInGeneration(cached, currentLayoutGeneration(cwd))?.value ?? null,
+      };
     }
     return { local: yield* getOrLoadLocalStatus(cwd), remote: null };
   });
@@ -703,16 +730,19 @@ export const make = Effect.gen(function* () {
     yield* acquireBranchChangesDemand(cwd);
     yield* getOrLoadLocalStatus(cwd);
     const cached = yield* getCachedStatus(cwd);
-    if (cached?.local && cached.remote) {
-      return mergeGitStatusParts(cached.local.value, cached.remote.value);
+    const cachedRemote = remoteInGeneration(cached, currentLayoutGeneration(cwd));
+    if (cached?.local && cachedRemote) {
+      return mergeGitStatusParts(cached.local.value, cachedRemote.value);
     }
     return yield* withRemoteWriteLock(
       cwd,
       Effect.gen(function* () {
         const latest = yield* getCachedStatus(cwd);
-        const refreshUpstream = !Duration.isZero(yield* automaticFetchInterval);
-        const remote = latest?.remote ?? (yield* readRemoteStatus(cwd, { refreshUpstream })).remote;
-        yield* updateCachedRemoteStatus(cwd, remote);
+        if (!remoteInGeneration(latest, currentLayoutGeneration(cwd))) {
+          const refreshUpstream = !Duration.isZero(yield* automaticFetchInterval);
+          const { remote } = yield* readRemoteStatus(cwd, { refreshUpstream });
+          yield* updateCachedRemoteStatus(cwd, remote);
+        }
         const parts = yield* getStatusParts(cwd);
         return mergeGitStatusParts(parts.local, parts.remote);
       }),
@@ -760,19 +790,19 @@ export const make = Effect.gen(function* () {
     upstreamReads.delete(cwd);
     const local = yield* refreshLocalStatusCore(cwd);
     const cached = yield* getCachedStatus(cwd);
+    const generation = currentLayoutGeneration(cwd);
     // Divergence is local Git data; a slow forge lookup must not delay turn-end updates.
-    if (cached?.remote?.value?.hasUpstream) {
-      const generation = currentLayoutGeneration(cwd);
+    if (remoteInGeneration(cached, generation)?.value?.hasUpstream) {
       const divergence = yield* workflow.upstreamDivergence(cwd);
-      const latest = yield* getCachedStatus(cwd);
+      const latest = remoteInGeneration(yield* getCachedStatus(cwd), generation);
       if (
         divergence &&
-        latest?.remote?.value &&
-        latest.remote.branch === divergence.refName &&
+        latest?.value &&
+        latest.branch === divergence.refName &&
         currentLayoutGeneration(cwd) === generation
       ) {
         const value = {
-          ...latest.remote.value,
+          ...latest.value,
           aheadCount: divergence.aheadCount,
           behindCount: divergence.behindCount,
         };
@@ -796,10 +826,11 @@ export const make = Effect.gen(function* () {
     options?: Parameters<GitWorkflowService.GitWorkflowService["Service"]["remoteStatus"]>[1],
     readPollInputs = false,
   ) {
+    const generation = (yield* RemoteReadGeneration)?.generation ?? currentLayoutGeneration(cwd);
     const branch = yield* workflow.currentBranch(cwd);
     // GitManager's remote TTL cache is keyed by cwd, not the checked-out branch.
     yield* workflow.invalidateRemoteStatus(cwd);
-    const previousRemote = (yield* getCachedStatus(cwd))?.remote;
+    const previousRemote = remoteInGeneration(yield* getCachedStatus(cwd), generation);
     const { statusDetails, ...remoteOptions } = options ?? {};
     const poll = readPollInputs
       ? yield* workflow.readStatusPoll(cwd, branch, remoteOptions.refreshUpstream !== false)
@@ -813,10 +844,10 @@ export const make = Effect.gen(function* () {
         ...(details?.branch === branch ? { statusDetails: details } : {}),
       },
     );
-    const latest = yield* getCachedStatus(cwd);
+    const latest = remoteInGeneration(yield* getCachedStatus(cwd), generation);
     // An overlapping turn refresh and fetch can both move divergence during the forge lookup.
     const refreshed =
-      remote?.hasUpstream && latest?.remote !== previousRemote && latest?.remote?.branch === branch
+      remote?.hasUpstream && latest !== previousRemote && latest?.branch === branch
         ? yield* workflow.upstreamDivergence(cwd)
         : null;
     // Lets open branch pickers reload once a background fetch has moved refs.
@@ -852,7 +883,7 @@ export const make = Effect.gen(function* () {
 
   const maybeAutoPull = Effect.fn("VcsStatusBroadcaster.maybeAutoPull")(function* (
     cwd: string,
-    remoteRead: CachedRemoteStatus | null,
+    remoteRead: RemoteStatusRead | null,
     policyCwds: ReadonlyArray<string>,
   ) {
     const remote = remoteRead?.value;
@@ -1022,7 +1053,8 @@ export const make = Effect.gen(function* () {
         cwd,
         Effect.gen(function* () {
           const cached = yield* getCachedStatus(cwd);
-          if (!cached || cached.remote?.value === null) return null;
+          if (!cached || remoteInGeneration(cached, currentLayoutGeneration(cwd))?.value === null)
+            return null;
           // Turn completion must update divergence even when background polling is paused.
           const statusDetails = upstreamReads.get(cwd);
           upstreamReads.delete(cwd);
@@ -1384,7 +1416,7 @@ export const make = Effect.gen(function* () {
     cwd: string,
     ready: Deferred.Deferred<void>,
     retryFailedProbe: boolean,
-    fallbackDirs: ReadonlyArray<string>,
+    fallbackDirs: HeadWatchDirectories | undefined,
   ) {
     const directoryReady = Deferred.makeUnsafe<void>();
     const cwdEvents = fs
@@ -1403,25 +1435,32 @@ export const make = Effect.gen(function* () {
         ),
         Stream.filter((event) => path.basename(event.path) === ".git" && event._tag !== "Remove"),
       );
-    const events = fallbackDirs.reduce(
-      (merged, dir) =>
-        Stream.merge(
-          merged,
-          fs.watch(dir).pipe(
-            Stream.filter((event) =>
-              path.basename(dir) === ".git"
-                ? ["HEAD", "HEAD.lock", "index", "index.lock", "commondir"].includes(
-                    path.basename(event.path),
-                  )
-                : path.basename(event.path) === ".git",
-            ),
-            Stream.catch(() => Stream.empty),
-            Stream.catchDefect(() => Stream.empty),
-          ),
-          { haltStrategy: "left" },
+    const watchFallback = (dir: string, names: ReadonlyArray<string>) =>
+      fs.watch(dir).pipe(
+        Stream.takeUntilEffect((event) =>
+          event._tag === "Remove"
+            ? fs.exists(dir).pipe(Effect.map((exists) => !exists))
+            : Effect.succeed(false),
         ),
-      cwdEvents,
-    );
+        Stream.filter((event) => names.includes(path.basename(event.path))),
+        Stream.catch(() => Stream.empty),
+        Stream.catchDefect(() => Stream.empty),
+      );
+    const events =
+      fallbackDirs === undefined
+        ? cwdEvents
+        : [
+            ...fallbackDirs.layout
+              .filter((dir) => dir !== cwd)
+              .map((dir) => watchFallback(dir, [".git"])),
+            ...fallbackDirs.git.map((dir) =>
+              watchFallback(dir, ["HEAD", "HEAD.lock", "index", "index.lock", "commondir"]),
+            ),
+            ...fallbackDirs.reftable.map((dir) => watchFallback(dir, ["tables.list"])),
+          ].reduce(
+            (merged, watch) => Stream.merge(merged, watch, { haltStrategy: "left" }),
+            cwdEvents,
+          );
     return yield* Stream.merge(
       events.pipe(Stream.map(() => undefined)),
       // A repository created before registration sent no event. A failed initial lookup can be
@@ -1473,6 +1512,7 @@ export const make = Effect.gen(function* () {
     cwd: string,
     ready: Deferred.Deferred<void>,
     watching: Deferred.Deferred<void>,
+    previousWatch: { dirs?: HeadWatchDirectories },
   ) {
     const repositoryRoot = workflow.repositoryRoot(cwd).pipe(Effect.orElseSucceed(() => null));
     const root = yield* repositoryRoot;
@@ -1490,21 +1530,54 @@ export const make = Effect.gen(function* () {
     const initial = yield* Effect.result(workflow.headPath(cwd));
     const existingHead = Result.isSuccess(initial) ? initial.success : null;
     const retryFailedProbe = Result.isFailure(initial);
-    const fallbackDirs = retryFailedProbe
-      ? [
-          ...layoutCandidates.filter((dir) => dir !== cwd),
-          ...(yield* Effect.filter(
-            dotGitBeforeProbe.map((dir) => path.join(dir, ".git")),
-            isDir,
-          )),
-        ]
-      : [];
+    let fallbackDirs: HeadWatchDirectories | undefined;
+    if (retryFailedProbe) {
+      let layout = new Set([...layoutCandidates, ...(previousWatch.dirs?.layout ?? [])]);
+      if (root !== null) {
+        layout.add(root);
+      } else if (previousWatch.dirs === undefined) {
+        // These paths can wake another Git probe; they do not establish repository trust.
+        const filesystemRoot = path.parse(path.resolve(cwd)).root;
+        const ancestors = new Set([...foldersBelowRoot(path, cwd, filesystemRoot), filesystemRoot]);
+        const outermost = (yield* findDotGitDirs([...ancestors])).at(-1);
+        if (outermost !== undefined)
+          layout = new Set([...foldersBelowRoot(path, cwd, outermost), outermost]);
+      }
+      const gitDirs = yield* Effect.forEach(yield* findDotGitDirs([...layout]), (dir) =>
+        Effect.gen(function* () {
+          const entry = path.join(dir, ".git");
+          const info = yield* fs.stat(entry).pipe(Effect.option);
+          if (Option.isNone(info)) return undefined;
+          if (info.value.type === "Directory") return entry;
+          if (info.value.type !== "File" || info.value.size > 16_384n) return undefined;
+          const target = yield* fs.readFileString(entry).pipe(
+            Effect.map(parseGitfileTarget),
+            Effect.orElseSucceed(() => undefined),
+          );
+          if (target === undefined) return undefined;
+          const gitDir = path.resolve(dir, target);
+          return (yield* isDir(gitDir)) ? gitDir : undefined;
+        }),
+      );
+      fallbackDirs = {
+        layout: [...layout],
+        git: [
+          ...new Set([
+            ...(previousWatch.dirs?.git ?? []),
+            ...gitDirs.filter((dir) => dir !== undefined),
+          ]),
+        ],
+        reftable: previousWatch.dirs?.reftable ?? [],
+      };
+    }
     const headPath =
       existingHead ?? (yield* awaitInitializedHead(cwd, ready, retryFailedProbe, fallbackDirs));
     if (headPath === null) return false;
-    const layoutDirs = retryFailedProbe
-      ? foldersBelowRoot(path, cwd, (yield* repositoryRoot) ?? cwd)
-      : layoutCandidates;
+    const layoutRoot = retryFailedProbe ? yield* repositoryRoot : root;
+    const layoutDirs =
+      layoutRoot === null
+        ? (fallbackDirs?.layout ?? previousWatch.dirs?.layout ?? layoutCandidates)
+        : foldersBelowRoot(path, cwd, layoutRoot);
     const existingDotGitDirs = new Set(
       retryFailedProbe ? yield* findDotGitDirs(layoutDirs) : dotGitBeforeProbe,
     );
@@ -1527,7 +1600,9 @@ export const make = Effect.gen(function* () {
       [...existingDotGitDirs].map((dir) => path.join(dir, ".git")),
       (dir) => (path.relative(headDirectory, dir) === "" ? Effect.succeed(false) : isDir(dir)),
     );
-    const watchDirs = new Set([...layoutDirs, headDirectory, ...reftableDirs, ...pendingGitDirs]);
+    const gitDirs = [headDirectory, ...pendingGitDirs];
+    previousWatch.dirs = { layout: layoutDirs, git: gitDirs, reftable: reftableDirs };
+    const watchDirs = new Set([...layoutDirs, ...gitDirs, ...reftableDirs]);
     const readyDirs = new Set<string>();
     const registered = Deferred.makeUnsafe<void>();
     const markReady = (dir: string) => {
@@ -1785,9 +1860,11 @@ export const make = Effect.gen(function* () {
     ready: Deferred.Deferred<void>,
     watching: Deferred.Deferred<void>,
   ) =>
-    watchHeadOnce(cwd, ready, watching).pipe(
-      Effect.repeat({ while: (changed) => changed }),
-      Effect.asVoid,
+    Effect.suspend(() =>
+      watchHeadOnce(cwd, ready, watching, {}).pipe(
+        Effect.repeat({ while: (changed) => changed }),
+        Effect.asVoid,
+      ),
     );
 
   const retainHeadWatcher = Effect.fn("VcsStatusBroadcaster.retainHeadWatcher")(function* (
@@ -1879,21 +1956,24 @@ export const make = Effect.gen(function* () {
         const loadedLocal = yield* getOrLoadLocalStatus(cwd, { reload: firstSubscriber });
         // Read the snapshot and the last published revision together: every earlier change is
         // already in this cache, so replaying it could only roll the snapshot back.
-        const [snapshotRevision, cachedStatus] = yield* Ref.modify(cacheRef, (cache) => {
-          const cached = cache.get(cwd) ?? null;
-          return [
-            [statusRevision, cached] as const,
-            cached ? retainCachedStatus(cache, cwd, cached) : cache,
-          ] as const;
-        });
+        const [snapshotRevision, cachedStatus, cachedRemote] = yield* Ref.modify(
+          cacheRef,
+          (cache) => {
+            const cached = cache.get(cwd) ?? null;
+            return [
+              [
+                statusRevision,
+                cached,
+                remoteInGeneration(cached, currentLayoutGeneration(cwd)),
+              ] as const,
+              cached ? retainCachedStatus(cache, cwd, cached) : cache,
+            ] as const;
+          },
+        );
         const initialLocal = cachedStatus?.local?.value ?? loadedLocal;
-        const initialRemote = cachedStatus?.remote?.value ?? null;
+        const initialRemote = cachedRemote?.value ?? null;
         if (input.includeRemote !== false) {
-          yield* retainRemotePoller(
-            cwd,
-            input.cwd,
-            cachedStatus?.remote === null || cachedStatus?.remote === undefined,
-          );
+          yield* retainRemotePoller(cwd, input.cwd, cachedRemote === null);
         }
         const release =
           input.includeRemote === false

@@ -423,11 +423,15 @@ const layerHttpServer = Layer.unwrap(
     const migrationProgress = yield* DatabaseMigrationProgress.DatabaseMigrationProgress;
     // Before binding: a host the policy does not allow must never listen, not even briefly.
     const policy = yield* ManagedPolicy.ManagedPolicy;
-    const bindHost = yield* ManagedLimits.checkServerReachability(policy, {
-      authPolicy: EnvironmentAuthPolicy.resolveServerAuthPolicy(config),
-      host: config.host,
-      tailscaleServeEnabled: config.tailscaleServeEnabled,
-      privateNetworkOnly: config.privateNetworkOnly,
+    const bindHost = yield* Effect.gen(function* () {
+      const host = yield* ManagedLimits.checkServerReachability(policy, {
+        authPolicy: EnvironmentAuthPolicy.resolveServerAuthPolicy(config),
+        host: config.host,
+        tailscaleServeEnabled: config.tailscaleServeEnabled,
+        privateNetworkOnly: config.privateNetworkOnly,
+      });
+      yield* ManagedLimits.closeTailscaleServeTo(policy, { host, port: config.port });
+      return host;
     }).pipe(
       Effect.catchTags({
         ManagedPolicyRefusedError: (error) =>
@@ -440,7 +444,6 @@ const layerHttpServer = Layer.unwrap(
           ),
       }),
     );
-    yield* ManagedLimits.closeTailscaleServeTo(policy, { host: bindHost, port: config.port });
     const runSync = Effect.runSyncWith(yield* Effect.context<never>());
     let httpServer: NodeHttp.Server | undefined;
     const layerListen = NodeHttpServer.layer(

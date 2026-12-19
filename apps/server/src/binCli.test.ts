@@ -25,9 +25,14 @@ const CliTestLayer = Layer.mergeAll(
   FetchHttpClient.layer,
 );
 
-it.live.each(["win32", "linux"] as const)(
-  "fails closed when policy refuses desktop startup: %s",
-  (platform) =>
+it.live.each([
+  { platform: "win32", mode: "desktop" },
+  { platform: "linux", mode: "desktop" },
+  { platform: "win32", mode: "web" },
+  { platform: "linux", mode: "web" },
+] as const)(
+  "fails closed when policy refuses startup on $platform in $mode mode",
+  ({ platform, mode }) =>
     Effect.gen(function* () {
       const fs = yield* FileSystem.FileSystem;
       const path = yield* Path.Path;
@@ -41,9 +46,15 @@ it.live.each(["win32", "linux"] as const)(
           limits: { clients: ["local-browser"] },
         }),
       );
-      const refused = yield* runCliWith(["serve", "--mode", "desktop", "--base-dir", home], {
-        version: "0.0.0",
-      }).pipe(
+      const net = yield* NetService.NetService;
+      const refused = yield* runCliWith(
+        ["serve", "--mode", mode, "--host", "127.0.0.1", "--port", "3773", "--base-dir", home],
+        { version: "0.0.0" },
+      ).pipe(
+        Effect.provideService(NetService.NetService, {
+          ...net,
+          canListenOnHost: () => Effect.succeed(false),
+        }),
         Effect.provideService(HostProcess.Platform, platform),
         Effect.provideService(HostProcess.Environment, { HOME: home }),
         Effect.provideService(PosixShellProbeExecFile, () => ""),
@@ -55,7 +66,12 @@ it.live.each(["win32", "linux"] as const)(
         ),
         Effect.flip,
       );
-      assert.include(refused.message, "Example's policy does not allow the desktop app");
+      assert.include(
+        refused.message,
+        mode === "desktop"
+          ? "Example's policy does not allow the desktop app"
+          : "if another app holds that port, the server would take over its Tailscale Serve routes",
+      );
       assert.strictEqual(
         Runtime.getErrorExitCode(refused),
         platform === "win32" ? SERVER_EXIT_CODE_MANAGED_POLICY : 1,
