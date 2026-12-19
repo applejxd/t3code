@@ -1,11 +1,15 @@
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { assert, it } from "@effect/vitest";
 import * as HostProcess from "@t3tools/shared/HostProcess";
-import { CommandAvailability, WindowsShellEnvironment } from "@t3tools/shared/shell";
+import { WindowsPathRegistry, WindowsShellEnvironment } from "@t3tools/shared/shell";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
+import * as Layer from "effect/Layer";
+import * as NodeWorkerThreads from "node:worker_threads";
+import { vi } from "vite-plus/test";
 
 import { fixPath, PosixShellProbeExecFile, refreshWindowsPath } from "./os-jank.ts";
+import * as SpawnWorker from "./process/SpawnWorker.ts";
 
 it.effect("hydrates PATH when the desktop handoff is absent", () =>
   Effect.gen(function* () {
@@ -106,11 +110,10 @@ it.effect("replaces a Path-spelled Windows PATH instead of adding a second key",
       Effect.provideService(HostProcess.Platform, "win32"),
       Effect.provideService(HostProcess.Environment, env),
       Effect.provideService(WindowsShellEnvironment, () => Effect.succeed({ PATH: "C:\\Tools" })),
-      Effect.provideService(CommandAvailability, () => Effect.succeed(true)),
       Effect.provide(NodeServices.layer),
     );
 
-    assert.deepEqual(env, { PATH: "C:\\Tools;C:\\Windows" });
+    assert.deepEqual(env, { PATH: "C:\\Windows;C:\\Tools" });
   }),
 );
 
@@ -125,6 +128,7 @@ it.effect("adds a directory an installer wrote to the registry after launch", ()
       Effect.provideService(WindowsShellEnvironment, () =>
         Effect.succeed({ PATH: `C:\\Windows;${installed}` }),
       ),
+      Effect.provide(NodeServices.layer),
     );
 
     assert.deepEqual(env, { PATH: `C:\\Tools;C:\\Windows;${installed}` });
@@ -145,6 +149,51 @@ it.effect("does not load a Windows profile after the desktop handoff even when o
       Effect.provide(NodeServices.layer),
     );
     assert.deepEqual(profiles, [false]);
-    assert.equal(env.PATH, "C:\\Tools;C:\\Windows");
+    assert.equal(env.PATH, "C:\\Windows;C:\\Tools");
+  }),
+);
+
+it.live("uses the admitted NoProfile PowerShell fallback for startup and refresh", () =>
+  Effect.gen(function* () {
+    const env: NodeJS.ProcessEnv = { PATH: "C:\\Inherited" };
+    const paths = ["C:\\Previous", "C:\\Installed"];
+    const probeCount: string[] = [];
+    const prototype = NodeWorkerThreads.Worker.prototype;
+    const post = prototype.postMessage;
+    using _worker = vi.spyOn(prototype, "postMessage").mockImplementation(function (
+      this: NodeWorkerThreads.Worker,
+      message: { type: string; command?: string; args?: ReadonlyArray<string> },
+      transfer,
+    ) {
+      if (message.type !== "spawn") return post.call(this, message, transfer);
+      assert.match(message.command ?? "", /(?:^|[\\/])pwsh\.exe$/i);
+      assert.include(message.args ?? [], "-NoProfile");
+      assert.notInclude(message.args?.at(-1) ?? "", "'PATH','Process'");
+      probeCount.push(message.command!);
+      const output = `__T3CODE_ENV_PATH_START__\n${paths.shift()}\n__T3CODE_ENV_PATH_END__\n`;
+      post.call(
+        this,
+        {
+          ...message,
+          command: process.execPath,
+          args: ["-e", `process.stdout.write(${JSON.stringify(output)})`],
+        },
+        transfer,
+      );
+    });
+    yield* Effect.gen(function* () {
+      yield* fixPath();
+      assert.deepEqual(env, { PATH: "C:\\Inherited;C:\\Previous" });
+      assert.isTrue(yield* refreshWindowsPath());
+      assert.deepEqual(env, { PATH: "C:\\Inherited;C:\\Installed" });
+    }).pipe(
+      Effect.provideService(WindowsPathRegistry, () =>
+        Promise.reject(new Error("registry unavailable")),
+      ),
+      Effect.provideService(HostProcess.Environment, env),
+      Effect.provide(SpawnWorker.layer.pipe(Layer.provideMerge(NodeServices.layer))),
+      Effect.provideService(HostProcess.Platform, "win32"),
+    );
+    assert.lengthOf(probeCount, 2);
   }),
 );

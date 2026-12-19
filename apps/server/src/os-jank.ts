@@ -1,3 +1,4 @@
+import { ProcessScopeCloseDeadline } from "@t3tools/provider-core/server/collectStreamText";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import {
   buildEnvironmentCaptureCommand,
@@ -11,6 +12,7 @@ import {
   readPathFromLaunchctl,
   resolveWindowsEnvironment,
   setWindowsPath,
+  WindowsEnvironmentProbe,
   WindowsPathRegistry,
   WindowsShellEnvironment,
 } from "@t3tools/shared/shell";
@@ -27,6 +29,8 @@ import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
 import * as NodeChildProcess from "node:child_process";
 import * as NodeModule from "node:module";
 import * as NodeOS from "node:os";
+
+import * as ProcessRunner from "./processRunner.ts";
 
 // A single-executable server resolves packages on disk only through `require`.
 const requireForKoffi = NodeModule.createRequire(import.meta.url);
@@ -175,9 +179,33 @@ function hydratePosixHome(
 
 const lastWindowsRegistryPath = new WeakMap<NodeJS.ProcessEnv, string>();
 
+const withServerWindowsPathReader = Effect.fn("os-jank.withServerWindowsPathReader")(function* <
+  A,
+  E,
+  R,
+>(effect: Effect.Effect<A, E, R>) {
+  const registry = (yield* WindowsPathRegistry) ?? readWindowsPath;
+  const runner = yield* ProcessRunner.make();
+  return yield* effect.pipe(
+    Effect.provideService(WindowsPathRegistry, registry),
+    Effect.provideService(WindowsEnvironmentProbe, (command, args, { timeout }) =>
+      runner.run({ command, args, timeout, maxOutputBytes: 1024 * 1024 }).pipe(
+        // The shared probe gives cleanup one second beyond the execution timeout.
+        Effect.provideService(ProcessScopeCloseDeadline, "1 second"),
+        Effect.map((result) => (result.code === 0 ? Option.some(result.stdout) : Option.none())),
+        Effect.orElseSucceed(() => Option.none()),
+      ),
+    ),
+  );
+});
+
 export const fixPath = Effect.fn("fixPath")(function* (options?: {
   readonly shellEnvironmentPrepared?: boolean | undefined;
-}): Effect.fn.Return<void, never, FileSystem.FileSystem | Path.Path> {
+}): Effect.fn.Return<
+  void,
+  never,
+  FileSystem.FileSystem | Path.Path | ChildProcessSpawner.ChildProcessSpawner
+> {
   const platform = yield* HostProcess.Platform;
   const env = yield* HostProcess.Environment;
 
@@ -186,18 +214,19 @@ export const fixPath = Effect.fn("fixPath")(function* (options?: {
     const repairedEnvironment = yield* resolveWindowsEnvironment(env, {
       loadProfile:
         options?.shellEnvironmentPrepared !== true && env.T3CODE_LOAD_POWERSHELL_PROFILE === "1",
+      registryPathOnly: true,
     }).pipe(
-      Effect.provideService(WindowsPathRegistry, readWindowsPath),
       Effect.provideService(WindowsShellEnvironment, (names, options) =>
-        configuredReader(names, { ...options, registryPathOnly: !options?.loadProfile }).pipe(
+        configuredReader(names, options).pipe(
           Effect.tap((values) =>
             Effect.sync(() => {
-              if (values.PATH !== undefined && !options?.loadProfile)
+              if (values.PATH !== undefined && options?.registryPathOnly)
                 lastWindowsRegistryPath.set(env, values.PATH);
             }),
           ),
         ),
       ),
+      withServerWindowsPathReader,
       Effect.catchDefect((defect) =>
         Effect.sync(() => {
           logPathHydrationWarning("Failed to hydrate PATH from the user environment.", defect);
@@ -324,7 +353,7 @@ export const refreshWindowsPath = Effect.fn("refreshWindowsPath")(function* () {
   const { PATH: registryPath } = yield* readEnvironment(["PATH"], {
     loadProfile: false,
     registryPathOnly: true,
-  }).pipe(Effect.provideService(WindowsPathRegistry, readWindowsPath));
+  }).pipe(withServerWindowsPathReader);
   const currentPath = env.PATH ?? env.Path ?? env.path;
   if (registryPath === undefined) return false;
   const normalizeEntry = (entry: string) => entry.trim().toLowerCase();

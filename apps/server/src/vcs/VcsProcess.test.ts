@@ -56,6 +56,36 @@ const captureProcessResult = (
   );
 
 describe("VcsProcess.run", () => {
+  it.effect.each(["linux", "win32"] as const)(
+    "only defaults Git optional locks off on Windows: %s",
+    (platform) =>
+      Effect.gen(function* () {
+        const values: Array<string | undefined> = [];
+        const service = yield* makeVcsProcess.pipe(
+          Effect.provideService(HostProcess.Platform, platform),
+          Effect.provideService(ProcessRunner.ProcessRunner, {
+            run: (input) =>
+              Effect.sync(() => {
+                values.push(input.env?.GIT_OPTIONAL_LOCKS);
+                return {
+                  code: ChildProcessSpawner.ExitCode(0),
+                  stdout: "",
+                  stderr: "",
+                  timedOut: false,
+                  stdoutTruncated: false,
+                  stderrTruncated: false,
+                  stdoutInvalidUtf8: false,
+                  stderrInvalidUtf8: false,
+                };
+              }),
+          }),
+        );
+        yield* service.run(baseInput);
+        yield* service.run({ ...baseInput, env: { GIT_OPTIONAL_LOCKS: "1" } });
+        expect(values).toEqual([platform === "win32" ? "0" : undefined, "1"]);
+      }),
+  );
+
   it.effect("fences Windows Git writes by linked worktree, not by the caller's subdirectory", () =>
     Effect.gen(function* () {
       const fs = yield* FileSystem.FileSystem;

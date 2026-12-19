@@ -22,6 +22,7 @@ import * as References from "effect/References";
 import * as Schema from "effect/Schema";
 import { Argument, Command, Flag, GlobalFlag } from "effect/cli";
 import { HttpClient, HttpClientError } from "effect/http";
+import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
 
 import * as EnvironmentAuth from "../auth/EnvironmentAuth.ts";
 import * as ServerSecretStore from "../auth/ServerSecretStore.ts";
@@ -29,6 +30,7 @@ import * as ServerSecretStore from "../auth/ServerSecretStore.ts";
 import * as ServerConfig from "../config.ts";
 import * as SqlitePersistence from "../persistence/Sqlite.ts";
 import type * as RuntimeLayer from "../orchestration-v2/runtimeLayer.ts";
+import * as SpawnWorker from "../process/SpawnWorker.ts";
 import * as ProjectEnrichmentService from "../project/ProjectEnrichmentService.ts";
 import * as ProjectFaviconResolver from "../project/ProjectFaviconResolver.ts";
 import * as RepositoryIdentityResolver from "../project/RepositoryIdentityResolver.ts";
@@ -261,6 +263,14 @@ const projectCommandUuid = SecureRandom.SecureRandom.pipe(
   ),
 );
 
+const layerProjectCliSpawner = Layer.unwrap(
+  Effect.gen(function* () {
+    if ((yield* HostProcess.Platform) === "win32") return SpawnWorker.layer;
+    const spawner = yield* ChildProcessSpawner.ChildProcessSpawner;
+    return Layer.succeed(ChildProcessSpawner.ChildProcessSpawner, spawner);
+  }),
+);
+
 const makeProjectCliRuntimeLayer = (layerProjectService: typeof RuntimeLayer.layerProjectService) =>
   layerProjectService.pipe(
     Layer.provideMerge(ProjectEnrichmentService.layer),
@@ -279,6 +289,7 @@ const makeProjectCliRuntimeLayer = (layerProjectService: typeof RuntimeLayer.lay
     ),
     // Built after acquireServerOwnership; layerCliConfig would contend with this process's own lock.
     Layer.provideMerge(SqlitePersistence.layerConfig),
+    Layer.provide(layerProjectCliSpawner),
   );
 
 const normalizeWorkspaceRootForProjectCommand = Effect.fn(

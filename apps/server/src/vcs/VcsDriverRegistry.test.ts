@@ -5,9 +5,14 @@ import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Path from "effect/Path";
+import * as PlatformError from "effect/PlatformError";
 import * as Result from "effect/Result";
 import * as TestClock from "effect/testing/TestClock";
-import { VcsProcessExitError, VcsProcessTimeoutError } from "@t3tools/contracts";
+import {
+  VcsProcessExitError,
+  VcsProcessSpawnError,
+  VcsProcessTimeoutError,
+} from "@t3tools/contracts";
 import { ChildProcessSpawner } from "effect/process";
 
 import * as VcsProcess from "./VcsProcess.ts";
@@ -30,7 +35,7 @@ describe("VcsDriverRegistry", () => {
   const makeDiskBackedLayer = (
     rootDir: string,
     calls: string[],
-    onProbe?: () => VcsProcessTimeoutError | VcsProcessExitError | undefined,
+    onProbe?: () => VcsProcessTimeoutError | VcsProcessExitError | VcsProcessSpawnError | undefined,
   ) =>
     VcsDriverRegistry.layer.pipe(
       Layer.provide(
@@ -105,6 +110,36 @@ describe("VcsDriverRegistry", () => {
         Effect.provide(makeDiskBackedLayer(cwd, calls, () => (failing ? timeout : undefined))),
       );
     }).pipe(Effect.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer))),
+  );
+
+  it.effect("does not report an existing .git as absent when the Git executable is missing", () =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const cwd = yield* fs.makeTempDirectoryScoped();
+      const missing = new VcsProcessSpawnError({
+        operation: "GitVcsDriver.detectRepository",
+        command: "git",
+        cwd,
+        cause: PlatformError.systemError({
+          _tag: "NotFound",
+          module: "ChildProcess",
+          method: "spawn",
+        }),
+      });
+      const calls: string[] = [];
+      yield* Effect.gen(function* () {
+        const registry = yield* VcsDriverRegistry.VcsDriverRegistry;
+        assert.isNull(yield* registry.detectVerified({ cwd }));
+        assert.lengthOf(calls, 0);
+        yield* fs.makeDirectory(path.join(cwd, ".git"));
+        assert.deepEqual(
+          yield* registry.detectVerified({ cwd }).pipe(Effect.result),
+          Result.fail(missing),
+        );
+        assert.lengthOf(calls, 1);
+      }).pipe(Effect.provide(makeDiskBackedLayer(cwd, calls, () => missing)));
+    }).pipe(Effect.provide(NodeServices.layer)),
   );
 
   it.effect("rechecks Git trust after a successful display lookup without a layout change", () =>

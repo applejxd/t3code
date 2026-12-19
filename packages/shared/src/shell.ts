@@ -517,6 +517,11 @@ const execWindowsEnvironmentProbe = (
     });
   });
 
+export const WindowsEnvironmentProbe = Context.Reference<typeof execWindowsEnvironmentProbe>(
+  "@t3tools/shared/shell/WindowsEnvironmentProbe",
+  { defaultValue: () => execWindowsEnvironmentProbe },
+);
+
 // HKEY_LOCAL_MACHINE then HKEY_CURRENT_USER, as in windowsEnvironmentValueCommand.
 const WINDOWS_PATH_REGISTRY_KEYS = [
   [-0x7ffffffe, "SYSTEM\\CurrentControlSet\\Control\\Session Manager\\Environment"],
@@ -633,7 +638,7 @@ export const readEnvironmentFromWindowsShell = Effect.fn("shell.readEnvironmentF
   function* (
     names: ReadonlyArray<string>,
     options: WindowsEnvironmentProbeOptions = {},
-    execFile: typeof execWindowsEnvironmentProbe = execWindowsEnvironmentProbe,
+    execFile?: typeof execWindowsEnvironmentProbe,
   ) {
     if (names.length === 0) return {};
     if (!options.loadProfile && names.length === 1 && names[0] === "PATH") {
@@ -652,8 +657,9 @@ export const readEnvironmentFromWindowsShell = Effect.fn("shell.readEnvironmentF
       "-Command",
       command,
     ];
+    const probe = execFile ?? (yield* WindowsEnvironmentProbe);
     for (const shell of WINDOWS_SHELL_CANDIDATES) {
-      const output = yield* execFile(shell, args, {
+      const output = yield* probe(shell, args, {
         encoding: "utf8",
         timeout: WINDOWS_SHELL_PROBE_TIMEOUT_MS,
       }).pipe(Effect.timeoutOption(WINDOWS_SHELL_PROBE_DEADLINE), Effect.map(Option.flatten));
@@ -1632,13 +1638,18 @@ function mergeWindowsEnv(
 
 export const resolveWindowsEnvironment = Effect.fn("shell.resolveWindowsEnvironment")(function* (
   env: NodeJS.ProcessEnv,
-  options?: { readonly loadProfile?: boolean },
+  options?: WindowsEnvironmentProbeOptions,
 ): Effect.fn.Return<Partial<NodeJS.ProcessEnv>, never, FileSystem.FileSystem | Path.Path> {
   const readEnvironment = yield* WindowsShellEnvironment;
   const commandAvailable = yield* CommandAvailability;
   const inheritedPath = readEnvPath(env);
-  const shellPath = (yield* readEnvironment(["PATH"], { loadProfile: false })).PATH;
-  const mergedPath = mergePathValues(shellPath, inheritedPath, "win32");
+  const shellPath = (yield* readEnvironment(["PATH"], {
+    loadProfile: false,
+    ...(options?.registryPathOnly ? { registryPathOnly: true } : {}),
+  })).PATH;
+  const mergedPath = options?.registryPathOnly
+    ? mergePathValues(inheritedPath, shellPath, "win32")
+    : mergePathValues(shellPath, inheritedPath, "win32");
   const knownCliPath = resolveKnownWindowsCliDirs(env).join(WINDOWS_PATH_DELIMITER);
   const baselinePath = mergePathValues(mergedPath, knownCliPath, "win32");
   const baselinePatch: Partial<NodeJS.ProcessEnv> = baselinePath ? { PATH: baselinePath } : {};

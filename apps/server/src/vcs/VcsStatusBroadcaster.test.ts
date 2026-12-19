@@ -169,6 +169,8 @@ function layerTestFor(state: {
   backgroundWorkEnabled?: boolean;
   automaticFetchInterval?: Effect.Effect<Duration.Duration>;
   beforeRemoteStatus?: Effect.Effect<void, GitManagerError>;
+  afterDivergenceRead?: Effect.Effect<void>;
+  remoteStatusDetails?: Array<GitVcsDriver.GitRemoteStatusDetails | undefined>;
   beforeLocalStatus?: Effect.Effect<void>;
   beforeCurrentBranch?: Effect.Effect<void>;
   refsGeneration?: number;
@@ -293,7 +295,7 @@ function layerTestFor(state: {
                   aheadOfDefaultCount: aheadCount,
                 },
               };
-            }),
+            }).pipe(Effect.tap(() => state.afterDivergenceRead ?? Effect.void)),
           remoteStatus: (_input, options) =>
             Effect.suspend(() => {
               return (state.beforeRemoteStatus ?? Effect.void).pipe(
@@ -301,6 +303,7 @@ function layerTestFor(state: {
                   Effect.sync(() => {
                     state.remoteStatusCalls += 1;
                     state.remoteStatusRefreshUpstreamValues?.push(options?.refreshUpstream);
+                    state.remoteStatusDetails?.push(options?.statusDetails);
                     return state.currentRemoteStatus;
                   }),
                 ),
@@ -1827,6 +1830,151 @@ describe("VcsStatusBroadcaster", () => {
         yield* Queue.offer(events, { _tag: "Remove", path: "index.lock" });
         yield* Deferred.await(checkedOut);
         assert.strictEqual(state.localStatusCalls, failedCalls + 1);
+      }).pipe(Effect.provide(layerTestFor(state)), Effect.scoped);
+    }),
+  );
+
+  it.effect.each(["initial", "re-registration"] as const)(
+    "keeps watching after the %s HEAD probe exhausts its retry",
+    (stage) =>
+      Effect.gen(function* () {
+        const layoutEvents = yield* Queue.unbounded<FileSystem.WatchEvent>();
+        const headEvents = yield* Queue.unbounded<FileSystem.WatchEvent>();
+        const retryStarted = yield* Deferred.make<void>();
+        const exhausted = yield* Deferred.make<void>();
+        const watching = yield* Deferred.make<void>();
+        const headDir = "/repo/gitdir";
+        let failProbe = stage === "initial";
+        let failures = 0;
+        const state: Parameters<typeof layerTestFor>[0] = {
+          currentLocalStatus: { ...baseLocalStatus, refName: "main" },
+          currentRemoteStatus: null,
+          localStatusCalls: 0,
+          remoteStatusCalls: 0,
+          localInvalidationCalls: 0,
+          remoteInvalidationCalls: 0,
+          headPath: `${headDir}/HEAD`,
+          beforeHeadPath: Effect.gen(function* () {
+            if (!failProbe) return;
+            failures++;
+            if (failures === 2) yield* Deferred.succeed(retryStarted, undefined);
+            if (failures === 3) yield* Deferred.succeed(exhausted, undefined);
+            return yield* new GitCommandError({
+              operation: "headPath",
+              command: "git rev-parse",
+              cwd: "/repo",
+              detail: "temporarily unavailable",
+            });
+          }),
+          fileSystem: FileSystem.makeNoop({
+            realPath: (target) => Effect.succeed(target),
+            exists: () => Effect.succeed(true),
+            watch: (target, options) =>
+              (target === "/repo"
+                ? Stream.fromQueue(layoutEvents)
+                : target === headDir
+                  ? Stream.fromQueue(headEvents)
+                  : Stream.never
+              ).pipe(
+                Stream.onStart(
+                  Effect.sync(() => {
+                    options?.onReady?.();
+                    if (target === headDir && failures > 0)
+                      Deferred.doneUnsafe(watching, Exit.void);
+                  }),
+                ),
+              ),
+          }),
+        };
+        yield* Effect.gen(function* () {
+          const broadcaster = yield* VcsStatusBroadcaster.VcsStatusBroadcaster;
+          const branches = yield* Stream.toPull(broadcaster.streamBranchStatus({ cwd: "/repo" }));
+          assert.deepEqual(yield* branches, [{ refName: "main", isRepo: true }]);
+          if (stage === "re-registration") {
+            failProbe = true;
+            yield* Queue.offer(layoutEvents, { _tag: "Update", path: ".git" });
+          }
+          yield* Deferred.await(retryStarted);
+          yield* TestClock.adjust("4 seconds");
+          yield* Deferred.await(exhausted);
+          yield* TestClock.adjust("10 seconds");
+          assert.equal(failures, 3);
+          failProbe = false;
+          yield* Queue.offer(layoutEvents, { _tag: "Update", path: ".git" });
+          yield* Deferred.await(watching);
+          state.currentLocalStatus = { ...baseLocalStatus, refName: "next" };
+          yield* Queue.offer(headEvents, { _tag: "Update", path: "HEAD" });
+          assert.deepEqual(yield* branches, [{ refName: "next", isRepo: true }]);
+        }).pipe(Effect.provide(layerTestFor(state)), Effect.scoped);
+      }),
+  );
+
+  it.effect("does not publish or reuse divergence read before a same-branch layout change", () =>
+    Effect.gen(function* () {
+      const layoutEvents = yield* Queue.unbounded<FileSystem.WatchEvent>();
+      const registered = yield* Deferred.make<void>();
+      const oldRead = yield* Deferred.make<void>();
+      const releaseOldRead = yield* Deferred.make<void>();
+      const freshRemote = yield* Deferred.make<void>();
+      const state: Parameters<typeof layerTestFor>[0] = {
+        currentLocalStatus: { ...baseLocalStatus, refName: "main" },
+        currentRemoteStatus: baseRemoteStatus,
+        localStatusCalls: 0,
+        remoteStatusCalls: 0,
+        localInvalidationCalls: 0,
+        remoteInvalidationCalls: 0,
+        backgroundWorkEnabled: false,
+        remoteStatusDetails: [],
+        headPath: "/repo/old/HEAD",
+        fileSystem: FileSystem.makeNoop({
+          realPath: (target) => Effect.succeed(target),
+          exists: () => Effect.succeed(true),
+          watch: (target, options) =>
+            (target === "/repo" ? Stream.fromQueue(layoutEvents) : Stream.never).pipe(
+              Stream.onStart(
+                Effect.sync(() => {
+                  options?.onReady?.();
+                  if (target === "/repo/new") Deferred.doneUnsafe(registered, Exit.void);
+                }),
+              ),
+            ),
+        }),
+      };
+      yield* Effect.gen(function* () {
+        const broadcaster = yield* VcsStatusBroadcaster.VcsStatusBroadcaster;
+        const changes: Array<number | undefined> = [];
+        const subscribed = yield* Deferred.make<void>();
+        yield* Stream.runForEach(
+          broadcaster.streamStatus({ cwd: "/repo", includeRemote: false }),
+          (event) => {
+            if (event._tag === "snapshot") return Deferred.succeed(subscribed, undefined);
+            if (event._tag !== "remoteUpdated") return Effect.void;
+            changes.push(event.remote?.aheadCount);
+            return event.remote?.aheadCount === 2
+              ? Deferred.succeed(freshRemote, undefined)
+              : Effect.void;
+          },
+        ).pipe(Effect.forkScoped);
+        yield* Deferred.await(subscribed);
+        assert.equal((yield* broadcaster.getStatus({ cwd: "/repo" })).aheadCount, 0);
+        state.currentRemoteStatus = { ...baseRemoteStatus, aheadCount: 7 };
+        state.afterDivergenceRead = Deferred.succeed(oldRead, undefined).pipe(
+          Effect.andThen(Deferred.await(releaseOldRead)),
+        );
+        const turn = yield* broadcaster.refreshLocalStatus("/repo").pipe(Effect.forkScoped);
+        yield* Deferred.await(oldRead);
+        state.afterDivergenceRead = Effect.void;
+        state.currentRemoteStatus = { ...baseRemoteStatus, aheadCount: 2 };
+        state.headPath = "/repo/new/HEAD";
+        yield* Queue.offer(layoutEvents, { _tag: "Update", path: ".git" });
+        yield* Deferred.await(freshRemote);
+        yield* Deferred.await(registered);
+        yield* Deferred.succeed(releaseOldRead, undefined);
+        yield* Fiber.join(turn);
+        assert.equal((yield* broadcaster.getStatus({ cwd: "/repo" })).aheadCount, 2);
+        yield* broadcaster.refreshPullRequestStatus("/repo");
+        assert.notInclude(changes, 7);
+        assert.isUndefined(state.remoteStatusDetails?.at(-1));
       }).pipe(Effect.provide(layerTestFor(state)), Effect.scoped);
     }),
   );

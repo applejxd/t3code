@@ -42,7 +42,6 @@ import {
   type VcsStatusResult,
   type WorktreeSubmodules,
 } from "@t3tools/contracts";
-import { isMissingExecutable } from "@t3tools/source-control-core/server/discovery";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import { quoteGitPatchPath } from "@t3tools/shared/gitPatchPath";
 import { parseGitfileTarget } from "../project/worktreeContainer.ts";
@@ -795,8 +794,7 @@ export const makeVcsDriverShape = Effect.fn("makeGitVcsDriverShape")(function* (
       env: { LC_ALL: "C", ...env },
       allowNonZeroExit: true,
       maxOutputBytes,
-    }).pipe(Effect.catchIf(isMissingExecutable, () => Effect.succeed(null)));
-    if (result === null) return null;
+    });
     if (result.exitCode === 0) return result.stdout;
     // Git before 2.38 answers "false" for a bare repo, then fails on --show-toplevel.
     // Match line prefixes only: a path inside a diagnostic may contain the same words.

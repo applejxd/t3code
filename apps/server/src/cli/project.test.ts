@@ -4,6 +4,8 @@ import { DEFAULT_SIGNAL_EXPORT } from "@t3tools/shared/observability";
 import * as NodeFS from "node:fs";
 import * as NodeOS from "node:os";
 import * as NodePath from "node:path";
+import * as NodeWorkerThreads from "node:worker_threads";
+import { vi } from "vite-plus/test";
 
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as NodeServices from "@effect/platform-node/NodeServices";
@@ -18,6 +20,7 @@ import {
 } from "@t3tools/contracts";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as NetService from "@t3tools/shared/Net";
+import * as ConfigProvider from "effect/ConfigProvider";
 import * as DateTime from "effect/DateTime";
 import * as Effect from "effect/Effect";
 import * as FileSystem from "effect/FileSystem";
@@ -119,6 +122,51 @@ const withProjectService = <A, E>(
 
 const readProjects = (baseDir: string) =>
   withProjectService(baseDir, (projects) => projects.snapshot);
+
+it.live("admits Git probes for offline Windows project commands through the spawn worker", () =>
+  Effect.gen(function* () {
+    const fs = yield* FileSystem.FileSystem;
+    const baseDir = yield* fs.makeTempDirectoryScoped();
+    const cwd = yield* fs.makeTempDirectoryScoped();
+    const calls: Array<ReadonlyArray<string>> = [];
+    const prototype = NodeWorkerThreads.Worker.prototype;
+    const post = prototype.postMessage;
+    using _worker = vi.spyOn(prototype, "postMessage").mockImplementation(function (
+      this: NodeWorkerThreads.Worker,
+      message: { type: string; id: number; args?: ReadonlyArray<string> },
+      transfer,
+    ) {
+      if (message.type === "spawn" && message.args?.includes("rev-parse")) {
+        calls.push(message.args);
+        queueMicrotask(() =>
+          this.emit("message", {
+            type: "error",
+            id: message.id,
+            error: { code: "ENOENT", message: "fixture has no Git" },
+          }),
+        );
+      } else post.call(this, message, transfer);
+    });
+    yield* fs.makeDirectory(NodePath.join(cwd, ".git"));
+    yield* Effect.gen(function* () {
+      yield* runCli(["project", "add", cwd, "--title", "Before", "--base-dir", baseDir]);
+      yield* runCli(["project", "rename", cwd, "After", "--base-dir", baseDir]);
+    }).pipe(
+      Effect.provideService(HostProcess.Platform, "win32"),
+      Effect.provide(
+        ConfigProvider.layer(
+          ConfigProvider.fromEnv({
+            env: {
+              T3CODE_DEV_MANAGED_POLICY_PATH: NodePath.join(baseDir, "no-policy.json"),
+            },
+          }),
+        ),
+      ),
+    );
+    assert.include(calls[0] ?? [], "--show-toplevel");
+    assert.equal((yield* readProjects(baseDir)).projects[0]?.title, "After");
+  }).pipe(Effect.provide(NodeServices.layer), Effect.scoped),
+);
 
 it.effect(
   "adds, renames, and removes projects, and tracks folders on add, through the V2 project CLI domain",

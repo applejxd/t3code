@@ -250,6 +250,43 @@ describe("runProcess", () => {
     }),
   );
 
+  it.effect.each([
+    { platform: "linux", overflow: false },
+    { platform: "linux", overflow: true },
+    { platform: "win32", overflow: false },
+    { platform: "win32", overflow: true },
+  ] as const)(
+    "bounds finalization only on Windows after a regular process result: %j",
+    ({ platform, overflow }) =>
+      Effect.gen(function* () {
+        const closing = yield* Deferred.make<void>();
+        const release = yield* Deferred.make<void>();
+        yield* Effect.addFinalizer(() => Deferred.succeed(release, undefined));
+        const spawner = ChildProcessSpawner.make(() =>
+          Effect.acquireRelease(Effect.succeed(makeHandle({ stdout: "output" })), () =>
+            Deferred.succeed(closing, undefined).pipe(Effect.andThen(Deferred.await(release))),
+          ),
+        );
+        const run = yield* runWith(spawner)({
+          command: "probe",
+          args: [],
+          maxOutputBytes: overflow ? 1 : 10,
+        }).pipe(
+          Effect.provideService(HostProcess.Platform, platform),
+          Effect.provideService(ProcessScopeCloseDeadline, "0 millis"),
+          Effect.result,
+          Effect.forkDetach,
+        );
+        yield* Deferred.await(closing);
+        if (platform === "linux") {
+          yield* TestClock.adjust("10 seconds");
+          expect(run.pollUnsafe()).toBeUndefined();
+          yield* Deferred.succeed(release, undefined);
+        }
+        expect((yield* Fiber.join(run))._tag).toBe(overflow ? "Failure" : "Success");
+      }),
+  );
+
   // macOS `U` and Linux `D` states survive SIGKILL, so the spawner's release never sees an exit.
   it.effect("times out on time even when the child never exits after being killed", () =>
     Effect.gen(function* () {

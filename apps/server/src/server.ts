@@ -19,7 +19,12 @@ import * as NodeHttp from "node:http";
 import * as NodeHttpServer from "@effect/platform-node/NodeHttpServer";
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as NodeServices from "@effect/platform-node/NodeServices";
-import { EnvironmentHttpApi, type RepositoryIdentity } from "@t3tools/contracts";
+import {
+  EnvironmentHttpApi,
+  SERVER_EXIT_CODE_MANAGED_POLICY,
+  type RepositoryIdentity,
+} from "@t3tools/contracts";
+import * as Runtime from "effect/Runtime";
 import { isAgentMcpServerOff } from "@t3tools/shared/agentTools";
 import * as FeatureFlags from "@t3tools/shared/FeatureFlags";
 import * as HostProcess from "@t3tools/shared/HostProcess";
@@ -423,7 +428,18 @@ const layerHttpServer = Layer.unwrap(
       host: config.host,
       tailscaleServeEnabled: config.tailscaleServeEnabled,
       privateNetworkOnly: config.privateNetworkOnly,
-    });
+    }).pipe(
+      Effect.catchTags({
+        ManagedPolicyRefusedError: (error) =>
+          Effect.flatMap(HostProcess.Platform, (platform) =>
+            Effect.fail(
+              platform === "win32"
+                ? Object.assign(error, { [Runtime.errorExitCode]: SERVER_EXIT_CODE_MANAGED_POLICY })
+                : error,
+            ),
+          ),
+      }),
+    );
     yield* ManagedLimits.closeTailscaleServeTo(policy, { host: bindHost, port: config.port });
     const runSync = Effect.runSyncWith(yield* Effect.context<never>());
     let httpServer: NodeHttp.Server | undefined;

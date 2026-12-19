@@ -58,6 +58,8 @@ const MAX_FAILURE_DIAGNOSTIC_VALUE_LENGTH = 128;
 const GIT_INIT_PROBE_INTERVAL = Duration.millis(100);
 const GIT_INIT_PROBE_RETRY = 50;
 const PENDING_GIT_PROBE_ATTEMPTS = 4;
+// GitWorkflowService caches HEAD lookup failures for 3 seconds.
+const HEAD_PROBE_BACKOFF = "3100 millis";
 
 function boundedDiagnosticValue(value: string): string {
   return value.slice(0, MAX_FAILURE_DIAGNOSTIC_VALUE_LENGTH);
@@ -394,8 +396,10 @@ export const make = Effect.gen(function* () {
     const activity = pollerActivity.get(cwd);
     if (activity) activity.changes += 1;
   };
-  const publishChange = (cwd: string, event: VcsStatusStreamEvent) =>
+  const publishChange = (cwd: string, event: VcsStatusStreamEvent, generation?: number) =>
     Effect.suspend(() => {
+      if (generation !== undefined && currentLayoutGeneration(cwd) !== generation)
+        return Effect.void;
       noteActivity(cwd);
       return PubSub.publish(changesPubSub, { cwd, revision: ++statusRevision, event });
     });
@@ -604,12 +608,13 @@ export const make = Effect.gen(function* () {
   const updateCachedRemoteStatus = Effect.fn("VcsStatusBroadcaster.updateCachedRemoteStatus")(
     function* (cwd: string, remote: CachedRemoteStatus | null, options?: { publish?: boolean }) {
       const observed = yield* RemoteReadGeneration;
-      if (observed?.cwd === cwd && currentLayoutGeneration(cwd) !== observed.generation) {
-        return (yield* getCachedStatus(cwd))?.remote?.value ?? null;
-      }
-      upstreamReads.delete(cwd);
+      const generation = observed?.cwd === cwd ? observed.generation : undefined;
       const [changed, value] = yield* Ref.modify(cacheRef, (cache) => {
         const previous = cache.get(cwd) ?? { local: null, remote: null };
+        if (generation !== undefined && currentLayoutGeneration(cwd) !== generation) {
+          return [[false, previous.remote?.value ?? null], cache] as const;
+        }
+        upstreamReads.delete(cwd);
         const next = remote?.branch === previous.local?.value.refName ? remote : null;
         return [
           [previous.remote?.fingerprint !== next?.fingerprint, next?.value ?? null],
@@ -617,7 +622,7 @@ export const make = Effect.gen(function* () {
         ] as const;
       });
       if (options?.publish && changed) {
-        yield* publishChange(cwd, { _tag: "remoteUpdated", remote: value });
+        yield* publishChange(cwd, { _tag: "remoteUpdated", remote: value }, generation);
       }
       return value;
     },
@@ -757,9 +762,15 @@ export const make = Effect.gen(function* () {
     const cached = yield* getCachedStatus(cwd);
     // Divergence is local Git data; a slow forge lookup must not delay turn-end updates.
     if (cached?.remote?.value?.hasUpstream) {
+      const generation = currentLayoutGeneration(cwd);
       const divergence = yield* workflow.upstreamDivergence(cwd);
       const latest = yield* getCachedStatus(cwd);
-      if (divergence && latest?.remote?.value && latest.remote.branch === divergence.refName) {
+      if (
+        divergence &&
+        latest?.remote?.value &&
+        latest.remote.branch === divergence.refName &&
+        currentLayoutGeneration(cwd) === generation
+      ) {
         const value = {
           ...latest.remote.value,
           aheadCount: divergence.aheadCount,
@@ -773,8 +784,8 @@ export const make = Effect.gen(function* () {
             fingerprint: fingerprintStatusPart(value),
           },
           { publish: true },
-        );
-        upstreamReads.set(cwd, divergence.details);
+        ).pipe(Effect.provideService(RemoteReadGeneration, { cwd, generation }));
+        if (currentLayoutGeneration(cwd) === generation) upstreamReads.set(cwd, divergence.details);
       }
     }
     return local;
@@ -1372,33 +1383,69 @@ export const make = Effect.gen(function* () {
   const awaitInitializedHead = Effect.fnUntraced(function* (
     cwd: string,
     ready: Deferred.Deferred<void>,
+    retryFailedProbe: boolean,
+    fallbackDirs: ReadonlyArray<string>,
   ) {
-    return yield* fs.watch(cwd, { onReady: () => Deferred.doneUnsafe(ready, Exit.void) }).pipe(
-      // On Windows a watch outlives its deleted directory and reports it ~150k times a second.
-      Stream.takeUntilEffect((event) =>
-        event._tag === "Remove"
-          ? fs.exists(cwd).pipe(Effect.map((exists) => !exists))
-          : Effect.succeed(false),
-      ),
-      Stream.filter((event) => path.basename(event.path) === ".git" && event._tag !== "Remove"),
-      Stream.map(() => GIT_INIT_PROBE_RETRY),
-      // A repository created before the watch registered sent it no event, and may still be partial.
-      (events) =>
-        Stream.merge(
-          Stream.fromEffect(
-            Deferred.await(ready).pipe(
-              Effect.andThen(fs.exists(path.join(cwd, ".git"))),
-              Effect.orElseSucceed(() => false),
-              Effect.map((exists) => (exists ? GIT_INIT_PROBE_RETRY : 0)),
-            ),
-          ).pipe(Stream.filter((times) => times > 0)),
-          events,
+    const directoryReady = Deferred.makeUnsafe<void>();
+    const cwdEvents = fs
+      .watch(cwd, {
+        onReady: () => {
+          Deferred.doneUnsafe(ready, Exit.void);
+          Deferred.doneUnsafe(directoryReady, Exit.void);
+        },
+      })
+      .pipe(
+        // On Windows a watch outlives its deleted directory and reports it ~150k times a second.
+        Stream.takeUntilEffect((event) =>
+          event._tag === "Remove"
+            ? fs.exists(cwd).pipe(Effect.map((exists) => !exists))
+            : Effect.succeed(false),
         ),
-      Stream.mapEffect((times) =>
+        Stream.filter((event) => path.basename(event.path) === ".git" && event._tag !== "Remove"),
+      );
+    const events = fallbackDirs.reduce(
+      (merged, dir) =>
+        Stream.merge(
+          merged,
+          fs.watch(dir).pipe(
+            Stream.filter((event) =>
+              path.basename(dir) === ".git"
+                ? ["HEAD", "HEAD.lock", "index", "index.lock", "commondir"].includes(
+                    path.basename(event.path),
+                  )
+                : path.basename(event.path) === ".git",
+            ),
+            Stream.catch(() => Stream.empty),
+            Stream.catchDefect(() => Stream.empty),
+          ),
+          { haltStrategy: "left" },
+        ),
+      cwdEvents,
+    );
+    return yield* Stream.merge(
+      events.pipe(Stream.map(() => undefined)),
+      // A repository created before registration sent no event. A failed initial lookup can be
+      // cached even when the repository was already present.
+      Stream.fromEffect(
+        Deferred.await(directoryReady).pipe(
+          Effect.andThen(
+            retryFailedProbe ? Effect.succeed(true) : fs.exists(path.join(cwd, ".git")),
+          ),
+          Effect.orElseSucceed(() => false),
+        ),
+      ).pipe(
+        Stream.filter(Boolean),
+        Stream.map(() => undefined),
+      ),
+      { haltStrategy: "left" },
+    ).pipe(
+      Stream.buffer({ capacity: 1, strategy: "sliding" }),
+      Stream.mapEffect(() =>
         workflow.headPath(cwd).pipe(
+          Effect.retry({ schedule: Schedule.spaced(HEAD_PROBE_BACKOFF), times: 1 }),
           Effect.repeat({
             schedule: Schedule.spaced(GIT_INIT_PROBE_INTERVAL),
-            times,
+            times: GIT_INIT_PROBE_RETRY,
             until: (headPath) => headPath !== null,
           }),
           Effect.catch((error) =>
@@ -1427,26 +1474,45 @@ export const make = Effect.gen(function* () {
     ready: Deferred.Deferred<void>,
     watching: Deferred.Deferred<void>,
   ) {
-    const root = yield* workflow.repositoryRoot(cwd).pipe(Effect.orElseSucceed(() => null));
-    const layoutDirs = foldersBelowRoot(path, cwd, root ?? cwd);
-    const existingDotGitDirs = new Set(
-      yield* Effect.filter(layoutDirs, (dir) =>
-        fs.exists(path.join(dir, ".git")).pipe(Effect.orElseSucceed(() => false)),
-      ),
-    );
-    const existingHead = yield* workflow.headPath(cwd);
-    const headPath = existingHead ?? (yield* awaitInitializedHead(cwd, ready));
-    if (headPath === null) return false;
-    let layoutChanged = false;
-    let retryAfterIndexUnlock = false;
-    let indexUnlockSeq = 0;
-    let reconciling = false;
-    const headDirectory = path.dirname(headPath);
+    const repositoryRoot = workflow.repositoryRoot(cwd).pipe(Effect.orElseSucceed(() => null));
+    const root = yield* repositoryRoot;
     const isDir = (dir: string) =>
       fs.stat(dir).pipe(
         Effect.map((info) => info.type === "Directory"),
         Effect.orElseSucceed(() => false),
       );
+    const findDotGitDirs = (dirs: ReadonlyArray<string>) =>
+      Effect.filter(dirs, (dir) =>
+        fs.exists(path.join(dir, ".git")).pipe(Effect.orElseSucceed(() => false)),
+      );
+    const layoutCandidates = foldersBelowRoot(path, cwd, root ?? cwd);
+    const dotGitBeforeProbe = yield* findDotGitDirs(layoutCandidates);
+    const initial = yield* Effect.result(workflow.headPath(cwd));
+    const existingHead = Result.isSuccess(initial) ? initial.success : null;
+    const retryFailedProbe = Result.isFailure(initial);
+    const fallbackDirs = retryFailedProbe
+      ? [
+          ...layoutCandidates.filter((dir) => dir !== cwd),
+          ...(yield* Effect.filter(
+            dotGitBeforeProbe.map((dir) => path.join(dir, ".git")),
+            isDir,
+          )),
+        ]
+      : [];
+    const headPath =
+      existingHead ?? (yield* awaitInitializedHead(cwd, ready, retryFailedProbe, fallbackDirs));
+    if (headPath === null) return false;
+    const layoutDirs = retryFailedProbe
+      ? foldersBelowRoot(path, cwd, (yield* repositoryRoot) ?? cwd)
+      : layoutCandidates;
+    const existingDotGitDirs = new Set(
+      retryFailedProbe ? yield* findDotGitDirs(layoutDirs) : dotGitBeforeProbe,
+    );
+    let layoutChanged = false;
+    let retryAfterIndexUnlock = false;
+    let indexUnlockSeq = 0;
+    let reconciling = false;
+    const headDirectory = path.dirname(headPath);
     const reftableDirs: Array<string> = [];
     const headReftable = path.resolve(headDirectory, "reftable");
     if (yield* isDir(headReftable)) {
@@ -1463,9 +1529,11 @@ export const make = Effect.gen(function* () {
     );
     const watchDirs = new Set([...layoutDirs, headDirectory, ...reftableDirs, ...pendingGitDirs]);
     const readyDirs = new Set<string>();
+    const registered = Deferred.makeUnsafe<void>();
     const markReady = (dir: string) => {
       readyDirs.add(dir);
       if (readyDirs.size !== watchDirs.size) return;
+      Deferred.doneUnsafe(registered, Exit.void);
       Deferred.doneUnsafe(watching, Exit.void);
       Deferred.doneUnsafe(ready, Exit.void);
     };
@@ -1580,9 +1648,8 @@ export const make = Effect.gen(function* () {
                 const probe = workflow.headPath(cwd);
                 const result = yield* Effect.result(probe);
                 if (Result.isFailure(result)) {
-                  // GitWorkflowService caches HEAD lookup failures for 3 seconds.
                   const candidate = yield* probe.pipe(
-                    Effect.delay("3100 millis"),
+                    Effect.delay(HEAD_PROBE_BACKOFF),
                     Effect.orElseSucceed(() => null),
                   );
                   return isNewHead(candidate);
@@ -1640,12 +1707,15 @@ export const make = Effect.gen(function* () {
           layoutChanged = true;
           layoutGenerations.set(cwd, ++nextLayoutGeneration);
           localRefreshResults.delete(cwd);
+          upstreamReads.delete(cwd);
           return true;
         }),
         // A new repository may have moved HEAD before its watch was ready, so it reads once then.
         (headEvents) =>
           existingHead === null
-            ? Stream.merge(headEvents, Stream.fromEffect(Deferred.await(watching)))
+            ? Stream.merge(headEvents, Stream.fromEffect(Deferred.await(registered)), {
+                haltStrategy: "left",
+              })
             : headEvents,
         // On arrival: the cache keeps the old branch until reads below land, and they can retry.
         Stream.tap(() =>
@@ -1775,6 +1845,7 @@ export const make = Effect.gen(function* () {
       if (branchConfirmedUnder.get(cwd) === existing.fiber) branchConfirmedUnder.delete(cwd);
       headGenerations.delete(cwd);
       layoutGenerations.set(cwd, ++nextLayoutGeneration);
+      upstreamReads.delete(cwd);
       return [existing.fiber, nextWatchers] as const;
     });
     if (watcherToInterrupt) {

@@ -363,7 +363,8 @@ export const make = Effect.gen(function* () {
             : {}),
           // Failures are read by English patterns; without LANG, macOS Git follows the system language.
           // LANGUAGE leaves LC_CTYPE, which hooks inherit, alone.
-          ...(isGit ? { LANGUAGE: "C", GIT_OPTIONAL_LOCKS: "0" } : {}),
+          ...(isGit ? { LANGUAGE: "C" } : {}),
+          ...(isGit && hostPlatform === "win32" ? { GIT_OPTIONAL_LOCKS: "0" } : {}),
           ...input.env,
           ...serverGitConfigEnv({ ...process.env, ...input.env }, hostPlatform),
           ...(input.command === "git" && Option.isSome(baseDir)
