@@ -77,6 +77,7 @@ function layer(input: {
           get: () => Effect.succeed(provider),
           resolveHandle: () => Effect.succeed({ provider, context: null }),
           resolve: () => Effect.succeed(provider),
+          invalidateContext: () => Effect.void,
           discover: Effect.succeed([]),
         }),
       ),

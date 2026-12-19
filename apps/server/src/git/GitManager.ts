@@ -4305,6 +4305,7 @@ export const make = Effect.gen(function* () {
       yield* invalidateLocalStatusResultCache(cwd);
       yield* invalidateRemoteStatusResultCache(cwd);
       const cacheKey = yield* normalizeStatusCacheKey(cwd);
+      if (options?.layoutChanged) yield* sourceControlProviders.invalidateContext(cacheKey);
       prLookupEpochByCwd.set(cacheKey, prLookupEpoch(cacheKey) + 1);
       if (options?.layoutChanged) {
         for (const key of lastKnownPrByBranchKey.keys()) {

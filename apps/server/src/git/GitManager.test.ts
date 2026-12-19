@@ -2,6 +2,7 @@ import {
   type PullRequestActionInput,
   type PullRequestDetail,
   type PullRequestSummary,
+  type ServerSettingsError,
   SourceControlProviderKind,
 } from "@t3tools/contracts";
 // oxlint-disable effecttsgo/node-builtin-import -- builds real git repositories on disk with synchronous writes and git child processes
@@ -78,6 +79,8 @@ import type {
   SourceControlRefSelector,
 } from "@t3tools/source-control-core/server/SourceControlProvider";
 import * as SourceControlRateLimit from "@t3tools/source-control-core/server/SourceControlRateLimit";
+import { fakeDiscovery } from "@t3tools/source-control-testing/fakeSourceControlDriver";
+import * as TestSourceControlHost from "@t3tools/source-control-testing/TestSourceControlHost";
 import * as SourceControlProviderRegistry from "../sourceControl/SourceControlProviderRegistry.ts";
 import * as ServerConfig from "../config.ts";
 import * as ProjectionStore from "../orchestration-v2/ProjectionStore.ts";
@@ -705,6 +708,11 @@ function makeManager(input?: {
   providerScenario?: FakeProviderScenario;
   pullRequests?: Partial<PullRequestService.PullRequestService["Service"]>;
   sourceControlProvider?: SourceControlProvider["Service"];
+  sourceControlRegistry?: Layer.Layer<
+    SourceControlProviderRegistry.SourceControlProviderRegistry,
+    ServerSettingsError,
+    ServerConfig.ServerConfig | VcsDriverRegistry.VcsDriverRegistry
+  >;
   /** Other forges, reached by kind, beside the one the checkout's remotes resolve to. */
   providersByKind?: Readonly<Record<string, SourceControlProvider["Service"]>>;
   textGeneration?: Partial<FakeGitTextGeneration>;
@@ -790,7 +798,7 @@ function makeManager(input?: {
     Layer.provideMerge(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer)),
     Layer.provideMerge(layerServerConfig),
   );
-  const layerSourceControlRegistry = Layer.effect(
+  const stubSourceControlRegistry = Layer.effect(
     SourceControlProviderRegistry.SourceControlProviderRegistry,
     Effect.gen(function* () {
       const context = yield* Effect.context<GitVcsDriver.GitVcsDriver>();
@@ -816,11 +824,22 @@ function makeManager(input?: {
             );
           },
           resolve: () => Effect.succeed(provider),
+          invalidateContext: () => Effect.void,
           discover: Effect.succeed([]),
         }),
       ),
     ),
   );
+
+  const layerSourceControlRegistry: Layer.Layer<
+    SourceControlProviderRegistry.SourceControlProviderRegistry,
+    ServerSettingsError,
+    | GitVcsDriver.GitVcsDriver
+    | ServerConfig.ServerConfig
+    | Layer.Services<typeof VcsDriverRegistry.layer>
+  > =
+    input?.sourceControlRegistry?.pipe(Layer.provide(VcsDriverRegistry.layer)) ??
+    stubSourceControlRegistry;
 
   const layerProviderRegistry = Layer.effect(
     ProviderRegistry.ProviderRegistry,
@@ -875,7 +894,7 @@ const layerGitManagerTest = layerGitFixtureTemplates.pipe(
 );
 
 it.layer(layerGitManagerTest)("GitManager", (it) => {
-  it.effect("status selects the branch's PR and drops it when the checkout is replaced", () =>
+  it.effect("status refreshes the PR and Forgejo context when the checkout is replaced", () =>
     Effect.gen(function* () {
       const fs = yield* FileSystem.FileSystem;
       const repoDir = yield* fs.realPath(yield* makeTempDir("t3code-git-manager-"));
@@ -885,36 +904,66 @@ it.layer(layerGitManagerTest)("GitManager", (it) => {
       yield* runGit(repoDir, ["remote", "add", "origin", remoteDir]);
       yield* runGit(repoDir, ["push", "-u", "origin", "feature/status-valid-pr-entry"]);
 
-      const options: { providerScenario: FakeProviderScenario } = {
-        providerScenario: {
-          prListSequence: [
-            [
-              {
-                number: 14,
-                title: "Another branch",
-                url: "https://github.com/pingdotgg/codething-mvp/pull/14",
-                baseRefName: "main",
-                headRefName: "feature/another-branch",
-              },
-              {
-                number: 15,
-                title: "Valid PR title",
-                url: "https://github.com/pingdotgg/codething-mvp/pull/15",
-                baseRefName: "main",
-                headRefName: "feature/status-valid-pr-entry",
-              },
-            ],
+      const remoteA = "https://codeberg.org/owner/A";
+      const remoteB = "https://codeberg.org/owner/B";
+      yield* runGit(repoDir, ["remote", "set-url", "origin", remoteA]);
+      const prA = {
+        number: 15,
+        title: "Valid PR title",
+        url: `${remoteA}/pulls/15`,
+        baseRefName: "main",
+        headRefName: "feature/status-valid-pr-entry",
+        isCrossRepository: false,
+        headRepositoryNameWithOwner: "owner/A",
+      };
+      const scenario: FakeProviderScenario = {
+        kind: "forgejo",
+        prListByRepository: {
+          [remoteA]: [
+            {
+              ...prA,
+              number: 14,
+              url: `${remoteA}/pulls/14`,
+              headRefName: "feature/another-branch",
+            },
+            prA,
+          ],
+          [remoteB]: [
+            {
+              ...prA,
+              number: 115,
+              url: `${remoteB}/pulls/115`,
+              headRepositoryNameWithOwner: "owner/B",
+            },
           ],
         },
       };
-      const { manager, providerCalls } = yield* makeManager(options);
+      const { service } = createFakeSourceControlProvider(scenario);
+      const queried: string[] = [];
+      const provider: SourceControlProvider["Service"] = {
+        ...service,
+        listChangeRequests: Effect.fnUntraced(function* (input) {
+          const repository = input.context?.remoteUrl;
+          if (repository === undefined) return yield* Effect.die("Missing forge context");
+          queried.push(repository);
+          return yield* service.listChangeRequests({ ...input, repository });
+        }),
+      };
+      const sourceControlRegistry = Layer.effect(
+        SourceControlProviderRegistry.SourceControlProviderRegistry,
+        SourceControlProviderRegistry.makeWithProviders([
+          { kind: provider.kind, provider, discovery: fakeDiscovery("forgejo") },
+        ]),
+      ).pipe(
+        Layer.provide(Layer.mergeAll(TestSourceControlHost.layer(), ServerSettings.layerTest())),
+      );
+      const { manager } = yield* makeManager({ sourceControlRegistry });
+      const status = yield* manager.remoteStatus({ cwd: repoDir }, { refreshUpstream: false });
 
-      const status = yield* manager.status({ cwd: repoDir });
-
-      expect(status.pr).toEqual({
+      expect(status?.pr).toEqual({
         number: 15,
         title: "Valid PR title",
-        url: "https://github.com/pingdotgg/codething-mvp/pull/15",
+        url: `${remoteA}/pulls/15`,
         baseRef: "main",
         headRef: "feature/status-valid-pr-entry",
         state: "open",
@@ -942,6 +991,14 @@ it.layer(layerGitManagerTest)("GitManager", (it) => {
       const noFetch = Effect.succeed(Duration.zero);
       yield* Effect.gen(function* () {
         const broadcaster = yield* VcsStatusBroadcaster.VcsStatusBroadcaster;
+        expect((yield* broadcaster.getStatus({ cwd: repoDir })).pr?.number).toBe(15);
+        yield* runGit(repoDir, ["remote", "set-url", "origin", remoteB]);
+        const lookupsBefore = queried.length;
+        yield* manager.invalidateStatus(repoDir);
+        expect((yield* broadcaster.refreshPullRequestStatus(repoDir))?.pr?.number).toBe(15);
+        expect(queried.slice(lookupsBefore)).toEqual([remoteA]);
+        yield* runGit(repoDir, ["remote", "set-url", "origin", remoteA]);
+
         const updates = yield* Stream.toPull(
           Stream.filter(
             broadcaster.streamStatus({ cwd: repoDir, includeRemote: false }),
@@ -950,16 +1007,28 @@ it.layer(layerGitManagerTest)("GitManager", (it) => {
         );
         expect((yield* updates)[0]._tag).toBe("snapshot");
         expect((yield* broadcaster.getStatus({ cwd: repoDir })).pr?.number).toBe(15);
-        const callsBefore = providerCalls.length;
+        const callsBefore = queried.length;
 
         yield* fs.rename(dotGit, NodePath.join(replacement, "old.git"));
         yield* fs.rename(replacementGit, dotGit);
-        options.providerScenario.failWith = "The forge could not be reached.";
+        scenario.failWith = "The forge could not be reached.";
         yield* Queue.offer(layoutEvents, { _tag: "Update", path: ".git" });
         expect((yield* updates)[0]).toMatchObject({ _tag: "remoteUpdated", remote: { pr: null } });
-        expect(
-          providerCalls.slice(callsBefore).some((call) => call.operation === "listChangeRequests"),
-        ).toBe(true);
+        expect(queried.slice(callsBefore)).toContain(remoteA);
+
+        delete scenario.failWith;
+        yield* fs.copy(dotGit, replacementGit);
+        yield* runGit(replacement, ["remote", "set-url", "origin", remoteB]);
+        yield* fs.rename(dotGit, NodePath.join(replacement, "old-same-remote.git"));
+        yield* fs.rename(replacementGit, dotGit);
+        const queriedBefore = queried.length;
+        yield* Queue.offer(layoutEvents, { _tag: "Update", path: ".git" });
+        expect((yield* updates)[0]).toMatchObject({
+          _tag: "remoteUpdated",
+          remote: { pr: { number: 115, url: `${remoteB}/pulls/115` } },
+        });
+        expect(queried.slice(queriedBefore)).toEqual([remoteB]);
+        expect((yield* broadcaster.getStatus({ cwd: repoDir })).pr?.number).toBe(115);
       }).pipe(
         Effect.provide(
           VcsStatusBroadcaster.layer.pipe(Layer.provide(workflow), Layer.provide(background)),

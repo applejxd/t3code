@@ -301,7 +301,7 @@ const make = Effect.gen(function* () {
   const discovered = new Map<string, { readonly at: number; readonly value: Discovery | null }>();
   // Per server, so one slow sign-in server never holds another server's requests.
   const refreshLock = yield* KeyedLock.make<string>();
-  const scheduledRefreshPermit = yield* Semaphore.make(1);
+  const scheduledRefreshQueue = yield* Semaphore.make(1);
   /** Grants a refresh rotated that couldn't be saved yet; they stay authoritative until saved. */
   const unsaved = new Map<string, StoredToken>();
   /** Sign-outs per server, so a start that began before one never publishes its attempt. */
@@ -691,12 +691,12 @@ const make = Effect.gen(function* () {
     token: StoredToken,
     sendRefresh: (server: ResolvedMcpServer) => Effect.Effect<A>,
   ) {
-    if (Option.isNone(settings)) return Option.some(undefined);
+    if (Option.isNone(settings)) return undefined;
     const env = yield* HostProcess.Environment;
     let shell: Partial<Record<string, string>> = {};
     if (Option.isSome(spawner)) {
       const current = yield* settings.value.getSettings.pipe(Effect.option);
-      if (Option.isNone(current)) return Option.some(undefined);
+      if (Option.isNone(current)) return undefined;
       const candidates = configuredRefreshServers(current.value, previous.name);
       const unset = environmentReferenceNames(candidates).filter((name) => env[name] === undefined);
       if (unset.length !== 0) {
@@ -727,11 +727,7 @@ const make = Effect.gen(function* () {
         });
         return matched === undefined ? Effect.undefined : sendRefresh(matched);
       })
-      .pipe(
-        Effect.orElseSucceed(() => undefined),
-        // Never queue another scheduled POST ahead of a settings save.
-        scheduledRefreshPermit.withPermitsIfAvailable(1),
-      );
+      .pipe(Effect.orElseSucceed(() => undefined));
   });
 
   /**
@@ -786,12 +782,9 @@ const make = Effect.gen(function* () {
                   { id: token.clientId, secret: clientSecretOf(refreshServer, token) },
                   token.basicAuth === true,
                 ).pipe(Effect.result);
-              const refresh = background
+              const refreshed = background
                 ? yield* withRefreshSettings(server, token, sendRefresh)
-                : yield* Effect.asSome(sendRefresh(server));
-              // Returning the unchanged grant lets refreshAhead try again at its next deadline.
-              if (Option.isNone(refresh)) return token;
-              const refreshed = refresh.value;
+                : yield* sendRefresh(server);
               if (refreshed === undefined) {
                 yield* Effect.logInfo("mcp-client-oauth.refresh-stopped", {
                   server: server.name,
@@ -866,11 +859,18 @@ const make = Effect.gen(function* () {
     for (;;) {
       const due = expiresAt - REFRESH_MARGIN_MS - (yield* Clock.currentTimeMillis);
       yield* Effect.sleep(Duration.millis(Math.max(due, BACKGROUND_RETRY_MS)));
-      const grant = backgroundGrants.get(key);
-      if (grant?.expiresAt !== expiresAt) return;
+      // The keyed refresh fiber queues once, before either the grant or settings lock.
+      const refreshed = yield* scheduledRefreshQueue.withPermit(
+        Effect.suspend(() => {
+          const grant = backgroundGrants.get(key);
+          return grant?.expiresAt === expiresAt
+            ? freshToken(grant.server, undefined, true)
+            : Effect.undefined;
+        }),
+      );
       // Only an unchanged grant (the issuer was unreachable) is retried here; a new one has
       // its own refresh, and a lapsed one has none.
-      if ((yield* freshToken(grant.server, undefined, true))?.expiresAt !== expiresAt) return;
+      if (refreshed?.expiresAt !== expiresAt) return;
     }
   });
 
