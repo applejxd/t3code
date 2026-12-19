@@ -114,7 +114,7 @@ describe("VcsDriverRegistry", () => {
   );
 
   it.effect.each(["linux", "win32"] as const)(
-    "reports a missing Git executable for verified detection, with legacy display on POSIX: %s",
+    "treats missing Git as absence only on POSIX: %s",
     (platform) =>
       Effect.gen(function* () {
         const fs = yield* FileSystem.FileSystem;
@@ -137,15 +137,11 @@ describe("VcsDriverRegistry", () => {
           assert.isNull(yield* registry.detectVerified({ cwd }));
           assert.lengthOf(calls, 0);
           yield* fs.makeDirectory(path.join(cwd, ".git"));
-          assert.deepEqual(
-            yield* registry.detectVerified({ cwd }).pipe(Effect.result),
-            Result.fail(missing),
-          );
-          assert.lengthOf(calls, 1);
-          assert.deepEqual(
-            yield* registry.detect({ cwd }).pipe(Effect.result),
-            platform === "win32" ? Result.fail(missing) : Result.succeed(null),
-          );
+          const expected = platform === "win32" ? Result.fail(missing) : Result.succeed(null);
+          const driver = yield* registry.get("git");
+          assert.deepEqual(yield* driver.detectRepository(cwd).pipe(Effect.result), expected);
+          assert.deepEqual(yield* registry.detectVerified({ cwd }).pipe(Effect.result), expected);
+          assert.deepEqual(yield* registry.detect({ cwd }).pipe(Effect.result), expected);
           available = true;
           if (platform === "win32") {
             assert.deepEqual(

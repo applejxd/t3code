@@ -1839,7 +1839,7 @@ describe("VcsStatusBroadcaster", () => {
     }),
   );
 
-  it.effect.each(["initial .git directory", "initial gitfile", "re-registration"] as const)(
+  it.effect.each(["directory", "gitfile", "known HEAD", "outer repository"] as const)(
     "recovers a nested cwd after both Git probes fail: %s",
     (stage) =>
       Effect.gen(function* () {
@@ -1847,12 +1847,19 @@ describe("VcsStatusBroadcaster", () => {
         const path = yield* Path.Path;
         const root = yield* fs.realPath(yield* fs.makeTempDirectoryScoped());
         const nested = path.join(root, "nested");
-        const cwd = path.join(nested, "subdir");
+        const movingOutward = stage === "outer repository";
+        const cwd = movingOutward ? nested : path.join(nested, "subdir");
         const dotGit = path.join(root, ".git");
-        const headDir = stage === "initial .git directory" ? dotGit : path.join(root, "gitdir");
+        const registeringAgain = stage === "known HEAD" || movingOutward;
+        const previousHeadDir = path.join(root, "gitdir");
+        const headDir = stage === "directory" || movingOutward ? dotGit : previousHeadDir;
         yield* fs.makeDirectory(cwd, { recursive: true });
         yield* fs.makeDirectory(headDir);
-        if (stage === "initial gitfile") yield* fs.writeFileString(dotGit, "gitdir: gitdir\n");
+        if (stage === "gitfile") yield* fs.writeFileString(dotGit, "gitdir: gitdir\n");
+        if (movingOutward) {
+          yield* fs.makeDirectory(previousHeadDir);
+          yield* fs.writeFileString(path.join(nested, ".git"), "gitdir: ../gitdir\n");
+        }
         const layoutEvents = yield* Queue.unbounded<FileSystem.WatchEvent>();
         const headEvents = yield* Queue.unbounded<FileSystem.WatchEvent>();
         const retryStarted = yield* Deferred.make<void>();
@@ -1864,8 +1871,9 @@ describe("VcsStatusBroadcaster", () => {
             cwd,
             detail: "temporarily unavailable",
           });
-        let failProbe = stage !== "re-registration";
+        let failProbe = !registeringAgain;
         let failures = 0;
+        let watchingFallbackHead = false;
         const state: Parameters<typeof layerTestFor>[0] = {
           currentLocalStatus: { ...baseLocalStatus, refName: "main" },
           currentRemoteStatus: null,
@@ -1873,8 +1881,8 @@ describe("VcsStatusBroadcaster", () => {
           remoteStatusCalls: 0,
           localInvalidationCalls: 0,
           remoteInvalidationCalls: 0,
-          headPath: path.join(headDir, "HEAD"),
-          repositoryRoot: root,
+          headPath: path.join(movingOutward ? previousHeadDir : headDir, "HEAD"),
+          repositoryRoot: movingOutward ? nested : root,
           path,
           beforeRepositoryRoot: Effect.suspend(() =>
             failProbe ? Effect.fail(probeFailed("repositoryRoot")) : Effect.void,
@@ -1897,8 +1905,9 @@ describe("VcsStatusBroadcaster", () => {
                 Stream.onStart(
                   Effect.sync(() => {
                     options?.onReady?.();
-                    if (target === headDir && options?.onReady && failures > 0)
-                      Deferred.doneUnsafe(restored, Exit.void);
+                    if (target !== headDir) return;
+                    if (!options?.onReady) watchingFallbackHead = true;
+                    else if (failures > 0) Deferred.doneUnsafe(restored, Exit.void);
                   }),
                 ),
               ),
@@ -1908,14 +1917,19 @@ describe("VcsStatusBroadcaster", () => {
           const broadcaster = yield* VcsStatusBroadcaster.VcsStatusBroadcaster;
           const branches = yield* Stream.toPull(broadcaster.streamBranchStatus({ cwd }));
           assert.deepEqual(yield* branches, [{ refName: "main", isRepo: true }]);
-          if (stage === "re-registration") {
+          if (registeringAgain) {
             failProbe = true;
-            // Git had resolved HEAD outside .git; now only the previous watch knows its path.
+            if (movingOutward) {
+              yield* fs.remove(path.join(nested, ".git"));
+              state.repositoryRoot = root;
+              state.headPath = path.join(headDir, "HEAD");
+            }
             yield* Queue.offer(layoutEvents, { _tag: "Remove", path: ".git" });
           }
           yield* Deferred.await(retryStarted);
           yield* TestClock.adjust("14 seconds");
           assert.equal(failures, 3);
+          assert.isTrue(watchingFallbackHead);
           failProbe = false;
           state.currentLocalStatus = { ...baseLocalStatus, refName: "next" };
           yield* Queue.offer(headEvents, { _tag: "Update", path: "HEAD" });

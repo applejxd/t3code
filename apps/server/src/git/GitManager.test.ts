@@ -16,6 +16,7 @@ import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
 import * as Schema from "effect/Schema";
 import * as Deferred from "effect/Deferred";
+import * as Duration from "effect/Duration";
 import * as Fiber from "effect/Fiber";
 import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
@@ -24,6 +25,7 @@ import * as PlatformError from "effect/PlatformError";
 import * as Queue from "effect/Queue";
 import * as Result from "effect/Result";
 import * as Scope from "effect/Scope";
+import * as Stream from "effect/Stream";
 import * as TestClock from "effect/testing/TestClock";
 import * as Clock from "effect/Clock";
 import { ChildProcessSpawner } from "effect/process";
@@ -60,6 +62,10 @@ import {
 import * as GitVcsDriver from "../vcs/GitVcsDriver.ts";
 import * as VcsProcess from "../vcs/VcsProcess.ts";
 import * as VcsDriverRegistry from "../vcs/VcsDriverRegistry.ts";
+import * as VcsStatusBroadcaster from "../vcs/VcsStatusBroadcaster.ts";
+import * as VcsAutomaticFetchInterval from "../vcs/VcsAutomaticFetchInterval.ts";
+import * as BackgroundPolicy from "../background/BackgroundPolicy.ts";
+import * as HostPowerMonitor from "../background/HostPowerMonitor.ts";
 import * as VcsProjectConfig from "../vcs/VcsProjectConfig.ts";
 import * as GitWorkflowService from "./GitWorkflowService.ts";
 import {
@@ -869,16 +875,17 @@ const layerGitManagerTest = layerGitFixtureTemplates.pipe(
 );
 
 it.layer(layerGitManagerTest)("GitManager", (it) => {
-  it.effect("status reports the listed PR whose head is the branch", () =>
+  it.effect("status selects the branch's PR and drops it when the checkout is replaced", () =>
     Effect.gen(function* () {
-      const repoDir = yield* makeTempDir("t3code-git-manager-");
+      const fs = yield* FileSystem.FileSystem;
+      const repoDir = yield* fs.realPath(yield* makeTempDir("t3code-git-manager-"));
       yield* initRepo(repoDir);
       yield* runGit(repoDir, ["checkout", "-b", "feature/status-valid-pr-entry"]);
       const remoteDir = yield* createBareRemote();
       yield* runGit(repoDir, ["remote", "add", "origin", remoteDir]);
       yield* runGit(repoDir, ["push", "-u", "origin", "feature/status-valid-pr-entry"]);
 
-      const { manager } = yield* makeManager({
+      const options: { providerScenario: FakeProviderScenario } = {
         providerScenario: {
           prListSequence: [
             [
@@ -899,7 +906,8 @@ it.layer(layerGitManagerTest)("GitManager", (it) => {
             ],
           ],
         },
-      });
+      };
+      const { manager, providerCalls } = yield* makeManager(options);
 
       const status = yield* manager.status({ cwd: repoDir });
 
@@ -912,6 +920,54 @@ it.layer(layerGitManagerTest)("GitManager", (it) => {
         state: "open",
         updatedAt: null,
       });
+
+      const dotGit = NodePath.join(repoDir, ".git");
+      const replacement = yield* makeTempDir("t3-pr-layout-replacement-");
+      const replacementGit = NodePath.join(replacement, ".git");
+      // A different metadata directory with identical refs, tracking configuration and remote.
+      yield* fs.copy(dotGit, replacementGit);
+      const layoutEvents = yield* Queue.unbounded<FileSystem.WatchEvent>();
+      const watchFs: FileSystem.FileSystem = {
+        ...fs,
+        watch: (target, options) =>
+          (target === repoDir ? Stream.fromQueue(layoutEvents) : Stream.never).pipe(
+            Stream.onStart(Effect.sync(() => options?.onReady?.())),
+          ),
+      };
+      const background = BackgroundPolicy.layer.pipe(
+        Layer.provide(Layer.effect(HostPowerMonitor.HostPowerMonitor, HostPowerMonitor.make())),
+        Layer.provide(ServerSettings.layerTest()),
+      );
+      const workflow = GitWorkflowService.layer.pipe(Layer.provide(VcsDriverRegistry.layer));
+      const noFetch = Effect.succeed(Duration.zero);
+      yield* Effect.gen(function* () {
+        const broadcaster = yield* VcsStatusBroadcaster.VcsStatusBroadcaster;
+        const updates = yield* Stream.toPull(
+          Stream.filter(
+            broadcaster.streamStatus({ cwd: repoDir, includeRemote: false }),
+            (event) => event._tag !== "localUpdated",
+          ),
+        );
+        expect((yield* updates)[0]._tag).toBe("snapshot");
+        expect((yield* broadcaster.getStatus({ cwd: repoDir })).pr?.number).toBe(15);
+        const callsBefore = providerCalls.length;
+
+        yield* fs.rename(dotGit, NodePath.join(replacement, "old.git"));
+        yield* fs.rename(replacementGit, dotGit);
+        options.providerScenario.failWith = "The forge could not be reached.";
+        yield* Queue.offer(layoutEvents, { _tag: "Update", path: ".git" });
+        expect((yield* updates)[0]).toMatchObject({ _tag: "remoteUpdated", remote: { pr: null } });
+        expect(
+          providerCalls.slice(callsBefore).some((call) => call.operation === "listChangeRequests"),
+        ).toBe(true);
+      }).pipe(
+        Effect.provide(
+          VcsStatusBroadcaster.layer.pipe(Layer.provide(workflow), Layer.provide(background)),
+        ),
+        Effect.provideService(GitManager.GitManager, manager),
+        Effect.provideService(FileSystem.FileSystem, watchFs),
+        Effect.provideService(VcsAutomaticFetchInterval.VcsAutomaticFetchInterval, noFetch),
+      );
     }),
   );
 

@@ -275,7 +275,10 @@ export class GitManager extends Context.Service<
     >;
     readonly invalidateLocalStatus: (cwd: string) => Effect.Effect<void, never>;
     readonly invalidateRemoteStatus: (cwd: string) => Effect.Effect<void, never>;
-    readonly invalidateStatus: (cwd: string) => Effect.Effect<void, never>;
+    readonly invalidateStatus: (
+      cwd: string,
+      options?: { readonly layoutChanged?: boolean },
+    ) => Effect.Effect<void, never>;
     readonly resolvePullRequest: (
       input: GitPullRequestRefInput,
     ) => Effect.Effect<GitResolvePullRequestResult, GitManagerServiceError>;
@@ -1669,12 +1672,6 @@ export const make = Effect.gen(function* () {
     );
   const prLookupEpochByCwd = new Map<string, number>();
   const prLookupEpoch = (cwd: string) => prLookupEpochByCwd.get(cwd) ?? 0;
-  const bumpPrLookupEpoch = (cwd: string) =>
-    normalizeStatusCacheKey(cwd).pipe(
-      Effect.map((cacheKey) => {
-        prLookupEpochByCwd.set(cacheKey, prLookupEpoch(cacheKey) + 1);
-      }),
-    );
   const isActivePrLookupGitReads = (
     shared: SharedPrLookupGitReads | null,
     cwd: string,
@@ -1907,6 +1904,7 @@ export const make = Effect.gen(function* () {
   ) {
     // Upstream changes must not orphan the same branch's fallback value.
     const branchKey = `${cwd}\u0000${details.branch}`;
+    const epoch = prLookupEpoch(cwd);
     const cacheKey = prLookupCacheKey(cwd, details);
     if (refreshMissingPullRequest) {
       const cached = yield* Cache.getOption(prLookupCache, cacheKey).pipe(
@@ -1926,7 +1924,8 @@ export const make = Effect.gen(function* () {
         return { pr: toStatusPr(latest), headSha: latest.headSha ?? null, headContext };
       }),
       Effect.tap(({ pr, headSha, headContext }) =>
-        Effect.sync(() =>
+        Effect.sync(() => {
+          if (prLookupEpoch(cwd) !== epoch) return;
           rememberLastKnownPr(branchKey, {
             pr,
             headSha,
@@ -1934,8 +1933,8 @@ export const make = Effect.gen(function* () {
             headBranch: headContext.headBranch,
             remoteName: headContext.remoteName,
             headRemoteUrlKey: headContext.headRemoteUrlKey,
-          }),
-        ),
+          });
+        }),
       ),
       Effect.map(({ pr, headSha }) => ({ pr, headSha })),
       Effect.catch((error) => {
@@ -4302,10 +4301,16 @@ export const make = Effect.gen(function* () {
     yield* invalidateRemoteStatusResultCache(cwd);
   });
   const invalidateStatus: GitManager["Service"]["invalidateStatus"] = Effect.fn("invalidateStatus")(
-    function* (cwd) {
+    function* (cwd, options) {
       yield* invalidateLocalStatusResultCache(cwd);
       yield* invalidateRemoteStatusResultCache(cwd);
-      yield* bumpPrLookupEpoch(cwd);
+      const cacheKey = yield* normalizeStatusCacheKey(cwd);
+      prLookupEpochByCwd.set(cacheKey, prLookupEpoch(cacheKey) + 1);
+      if (options?.layoutChanged) {
+        for (const key of lastKnownPrByBranchKey.keys()) {
+          if (key.startsWith(`${cacheKey}\u0000`)) lastKnownPrByBranchKey.delete(key);
+        }
+      }
       yield* forgetPrLookupGitState(cwd);
     },
   );

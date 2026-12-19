@@ -11,6 +11,7 @@ import * as Exit from "effect/Exit";
 import * as Fiber from "effect/Fiber";
 import * as Layer from "effect/Layer";
 import * as Logger from "effect/Logger";
+import * as Option from "effect/Option";
 import * as TestClock from "effect/testing/TestClock";
 import { FetchHttpClient } from "effect/http";
 
@@ -161,12 +162,14 @@ const approve = (authorizationUrl: string) => {
   return callback;
 };
 
-const layer = McpClientOAuth.layer.pipe(
-  Layer.provideMerge(ServerSecretStore.layer),
-  Layer.provideMerge(Settings.layerTest()),
-  Layer.provideMerge(ServerConfig.layerTest(process.cwd(), { prefix: "t3-mcp-oauth-test-" })),
-  Layer.provideMerge(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer, FetchHttpClient.layer)),
-);
+const layerWithSecretStore = (store: typeof ServerSecretStore.layer) =>
+  McpClientOAuth.layer.pipe(
+    Layer.provideMerge(store),
+    Layer.provideMerge(Settings.layerTest()),
+    Layer.provideMerge(ServerConfig.layerTest(process.cwd(), { prefix: "t3-mcp-oauth-test-" })),
+    Layer.provideMerge(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer, FetchHttpClient.layer)),
+  );
+const layer = layerWithSecretStore(ServerSecretStore.layer);
 
 it.effect("signs a server in, hands sessions its token and refreshes it before it expires", () =>
   Effect.gen(function* () {
@@ -476,21 +479,45 @@ it.effect("refreshes an idle sign-in ahead of its expiry", () =>
   }).pipe(Effect.scoped, Effect.provide(layer)),
 );
 
+const layerWithSynchronousGrantReads = layerWithSecretStore(
+  Layer.effect(
+    ServerSecretStore.ServerSecretStore,
+    Effect.gen(function* () {
+      const store = yield* ServerSecretStore.ServerSecretStore;
+      const grants = new Map<string, Uint8Array>();
+      return {
+        ...store,
+        get: (name) => Effect.sync(() => Option.fromNullishOr(grants.get(name))),
+        set: (name, value) =>
+          Effect.sync(() => {
+            grants.set(name, value);
+          }),
+        remove: (name) =>
+          Effect.sync(() => {
+            grants.delete(name);
+          }),
+      };
+    }),
+  ).pipe(Layer.provide(ServerSecretStore.layer)),
+);
+
 it.effect.each(["response", "timeout"] as const)(
-  "serializes a settings save with an in-flight scheduled refresh until the %s",
+  "serializes a settings save with competing scheduled refreshes until the first %s",
   (finish) =>
     Effect.gen(function* () {
       const mock = yield* oauthServer();
       const settings = yield* Settings.ServerSettingsService;
-      const server = {
-        name: "idle",
-        transport: { type: "http", url: mock.url, headers: [] },
-      } satisfies ResolvedMcpServer;
+      const servers = ["idle", "other", "third"].map((name) => ({
+        name,
+        transport: { type: "http" as const, url: mock.url, headers: [] },
+      }));
       yield* settings.updateSettings({
         mcpGatewayEnabled: true,
-        mcpServers: { idle: { enabled: true, transport: server.transport } },
+        mcpServers: Object.fromEntries(
+          servers.map(({ name, transport }) => [name, { enabled: true, transport }]),
+        ),
       });
-      yield* signedIn(server);
+      yield* Effect.forEach(servers, signedIn, { discard: true });
       const arrived = Promise.withResolvers<void>();
       const release = Promise.withResolvers<void>();
       yield* Effect.addFinalizer(() => Effect.sync(() => release.resolve()));
@@ -500,14 +527,22 @@ it.effect.each(["response", "timeout"] as const)(
       yield* Effect.promise(() => arrived.promise);
 
       const save = yield* settings
-        .updateSettings({ mcpServers: { idle: null } })
+        .updateSettings({ mcpGatewayEnabled: false })
         .pipe(Effect.forkChild({ startImmediately: true }));
       assert.isUndefined(save.pollUnsafe(), "the settings save overtook the refresh POST");
-      assert.isDefined((yield* settings.getSettings).mcpServers.idle);
-      if (finish === "response") release.resolve();
-      else yield* TestClock.adjust("15 seconds");
-      assert.isUndefined((yield* Fiber.join(save)).mcpServers.idle);
-    }).pipe(Effect.scoped, Effect.provide(layer)),
+      assert.isTrue((yield* settings.getSettings).mcpGatewayEnabled);
+      if (finish === "response") {
+        release.resolve();
+      } else {
+        yield* TestClock.adjust("15 seconds");
+        assert.isDefined(save.pollUnsafe(), "the save waited past the first POST deadline");
+      }
+      assert.isFalse((yield* Fiber.join(save)).mcpGatewayEnabled);
+      assert.deepStrictEqual(mock.grants, [
+        ...servers.map(() => "authorization_code"),
+        "refresh_token",
+      ]);
+    }).pipe(Effect.scoped, Effect.provide(layerWithSynchronousGrantReads)),
 );
 
 it.effect.each([

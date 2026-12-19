@@ -15,6 +15,7 @@ import { FetchHttpClient, HttpClient, HttpClientRequest } from "effect/http";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Schema from "effect/Schema";
+import * as Semaphore from "effect/Semaphore";
 import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
 import * as Stream from "effect/Stream";
 
@@ -300,6 +301,7 @@ const make = Effect.gen(function* () {
   const discovered = new Map<string, { readonly at: number; readonly value: Discovery | null }>();
   // Per server, so one slow sign-in server never holds another server's requests.
   const refreshLock = yield* KeyedLock.make<string>();
+  const scheduledRefreshPermit = yield* Semaphore.make(1);
   /** Grants a refresh rotated that couldn't be saved yet; they stay authoritative until saved. */
   const unsaved = new Map<string, StoredToken>();
   /** Sign-outs per server, so a start that began before one never publishes its attempt. */
@@ -689,12 +691,12 @@ const make = Effect.gen(function* () {
     token: StoredToken,
     sendRefresh: (server: ResolvedMcpServer) => Effect.Effect<A>,
   ) {
-    if (Option.isNone(settings)) return undefined;
+    if (Option.isNone(settings)) return Option.some(undefined);
     const env = yield* HostProcess.Environment;
     let shell: Partial<Record<string, string>> = {};
     if (Option.isSome(spawner)) {
       const current = yield* settings.value.getSettings.pipe(Effect.option);
-      if (Option.isNone(current)) return undefined;
+      if (Option.isNone(current)) return Option.some(undefined);
       const candidates = configuredRefreshServers(current.value, previous.name);
       const unset = environmentReferenceNames(candidates).filter((name) => env[name] === undefined);
       if (unset.length !== 0) {
@@ -725,7 +727,11 @@ const make = Effect.gen(function* () {
         });
         return matched === undefined ? Effect.undefined : sendRefresh(matched);
       })
-      .pipe(Effect.orElseSucceed(() => undefined));
+      .pipe(
+        Effect.orElseSucceed(() => undefined),
+        // Never queue another scheduled POST ahead of a settings save.
+        scheduledRefreshPermit.withPermitsIfAvailable(1),
+      );
   });
 
   /**
@@ -780,9 +786,12 @@ const make = Effect.gen(function* () {
                   { id: token.clientId, secret: clientSecretOf(refreshServer, token) },
                   token.basicAuth === true,
                 ).pipe(Effect.result);
-              const refreshed = background
+              const refresh = background
                 ? yield* withRefreshSettings(server, token, sendRefresh)
-                : yield* sendRefresh(server);
+                : yield* Effect.asSome(sendRefresh(server));
+              // Returning the unchanged grant lets refreshAhead try again at its next deadline.
+              if (Option.isNone(refresh)) return token;
+              const refreshed = refresh.value;
               if (refreshed === undefined) {
                 yield* Effect.logInfo("mcp-client-oauth.refresh-stopped", {
                   server: server.name,

@@ -7,7 +7,9 @@ import {
   ProviderDriverKind,
   ProviderInstanceId,
   ThreadId,
+  VcsProcessSpawnError,
 } from "@t3tools/contracts";
+import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as Cause from "effect/Cause";
 import * as DateTime from "effect/DateTime";
 import * as Deferred from "effect/Deferred";
@@ -17,10 +19,12 @@ import * as FileSystem from "effect/FileSystem";
 import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Path from "effect/Path";
+import * as PlatformError from "effect/PlatformError";
 import * as Result from "effect/Result";
 import * as Stream from "effect/Stream";
 
 import * as McpToolkitSupport from "../../testkit/McpToolkitSupport.ts";
+import * as CheckpointStore from "../checkpointing/CheckpointStore.ts";
 import * as ServerConfig from "../config.ts";
 import * as ManagedProjectFolders from "../project/ManagedProjectFolders.ts";
 import * as ProjectService from "../project/ProjectService.ts";
@@ -29,6 +33,8 @@ import * as WorktreeSetupTracker from "../project/WorktreeSetupTracker.ts";
 import type * as ServerSettings from "../serverSettings.ts";
 import * as TextGeneration from "../textGeneration/TextGeneration.ts";
 import * as GitVcsDriver from "../vcs/GitVcsDriver.ts";
+import * as VcsDriverRegistry from "../vcs/VcsDriverRegistry.ts";
+import * as VcsProcess from "../vcs/VcsProcess.ts";
 import * as TaskFolders from "../workspace/TaskFolders.ts";
 import {
   approveLayoutCommands,
@@ -61,6 +67,7 @@ interface LaunchFixtureOptions {
   readonly workspaceRoot: string;
   readonly runSetup?: ProjectSetupScriptRunner.ProjectSetupScriptRunner["Service"]["runForThread"];
   readonly taskFolders?: Layer.Layer<TaskFolders.TaskFolders>;
+  readonly checkpointStore?: Layer.Layer<CheckpointStore.CheckpointStore>;
   readonly generateBranchName?: TextGeneration.TextGeneration["Service"]["generateBranchName"];
   readonly serverSettings?: Parameters<typeof ServerSettings.layerTest>[0];
 }
@@ -142,7 +149,13 @@ const makeLaunchFixture = (options: LaunchFixtureOptions) => {
       ),
     ),
   ).pipe(Layer.provideMerge(base));
-  const layerLaunch = Layer.fresh(ThreadLaunch.layer).pipe(Layer.provideMerge(overrides));
+  const layerLaunch = Layer.fresh(ThreadLaunch.layer).pipe(
+    Layer.provideMerge(
+      options.checkpointStore === undefined
+        ? overrides
+        : Layer.merge(overrides, options.checkpointStore),
+    ),
+  );
   return {
     setupCalls,
     layer: Layer.merge(layerLaunch, EffectOutbox.layer.pipe(Layer.provide(overrides))),
@@ -357,6 +370,55 @@ it.live(
           repositories: [{ path: repo }],
         });
       }),
+    ),
+);
+
+it.effect.each(["linux", "win32"] as const)(
+  "resolves a worktree launch with a .git candidate but no Git executable on %s",
+  (platform) =>
+    Effect.gen(function* () {
+      const fs = yield* FileSystem.FileSystem;
+      const path = yield* Path.Path;
+      const cwd = yield* fs.makeTempDirectoryScoped();
+      yield* fs.makeDirectory(path.join(cwd, ".git"));
+      const missing = new VcsProcessSpawnError({
+        operation: "GitVcsDriver.detectRepository",
+        command: "git",
+        cwd,
+        cause: PlatformError.systemError({
+          _tag: "NotFound",
+          module: "ChildProcess",
+          method: "spawn",
+        }),
+      });
+      const checkpointStore = CheckpointStore.layer.pipe(
+        Layer.provide(VcsDriverRegistry.layer),
+        Layer.provide(Layer.succeed(VcsProcess.VcsProcess, { run: () => Effect.fail(missing) })),
+        Layer.provide(Layer.mergeAll(NodeServices.layer, NodeCrypto.layer)),
+      );
+      yield* Effect.gen(function* () {
+        const checkpoints = yield* CheckpointStore.CheckpointStore;
+        const launches = yield* ThreadLaunch.ThreadLaunchService;
+        const request = { projectId, workspaceStrategy: { type: "worktree" } } as const;
+        if (platform === "linux") {
+          assert.isFalse(yield* checkpoints.isGitRepository(cwd));
+          assert.deepEqual(yield* launches.resolveClientWorkspaceStrategy(request), {
+            type: "root",
+          });
+        } else {
+          assert.deepEqual(
+            yield* checkpoints.isGitRepository(cwd).pipe(Effect.result),
+            Result.fail(missing),
+          );
+          assert.instanceOf(
+            yield* launches.resolveClientWorkspaceStrategy(request).pipe(Effect.flip),
+            ThreadLaunch.ThreadLaunchBaseRefRequiredError,
+          );
+        }
+      }).pipe(Effect.provide(makeLaunchFixture({ workspaceRoot: cwd, checkpointStore }).layer));
+    }).pipe(
+      Effect.provideService(HostProcess.Platform, platform),
+      Effect.provide(NodeServices.layer),
     ),
 );
 

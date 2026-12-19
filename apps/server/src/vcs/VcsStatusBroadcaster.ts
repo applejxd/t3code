@@ -442,8 +442,8 @@ export const make = Effect.gen(function* () {
   // A slow detailed read must not replace a newer HEAD-only observation.
   let branchObservation = 0;
   let nextLayoutGeneration = 0;
-  const layoutGenerations = new Map<string, number>();
-  const currentLayoutGeneration = (cwd: string) => layoutGenerations.get(cwd) ?? 0;
+  const layoutGenerations = new Map<string, { generation: number; invalidatePr: boolean }>();
+  const currentLayoutGeneration = (cwd: string) => layoutGenerations.get(cwd)?.generation ?? 0;
   const publishBranch = Effect.fn("VcsStatusBroadcaster.publishBranch")(
     (
       cwd: string,
@@ -828,8 +828,14 @@ export const make = Effect.gen(function* () {
   ) {
     const generation = (yield* RemoteReadGeneration)?.generation ?? currentLayoutGeneration(cwd);
     const branch = yield* workflow.currentBranch(cwd);
-    // GitManager's remote TTL cache is keyed by cwd, not the checked-out branch.
-    yield* workflow.invalidateRemoteStatus(cwd);
+    const layout = layoutGenerations.get(cwd);
+    if (layout?.generation === generation && layout.invalidatePr) {
+      yield* workflow.invalidateStatus(cwd, { layoutChanged: true });
+      layout.invalidatePr = false;
+    } else {
+      // GitManager's remote TTL cache is keyed by cwd, not the checked-out branch.
+      yield* workflow.invalidateRemoteStatus(cwd);
+    }
     const previousRemote = remoteInGeneration(yield* getCachedStatus(cwd), generation);
     const { statusDetails, ...remoteOptions } = options ?? {};
     const poll = readPollInputs
@@ -1532,16 +1538,18 @@ export const make = Effect.gen(function* () {
     const retryFailedProbe = Result.isFailure(initial);
     let fallbackDirs: HeadWatchDirectories | undefined;
     if (retryFailedProbe) {
-      let layout = new Set([...layoutCandidates, ...(previousWatch.dirs?.layout ?? [])]);
+      const layout = new Set([...layoutCandidates, ...(previousWatch.dirs?.layout ?? [])]);
       if (root !== null) {
         layout.add(root);
-      } else if (previousWatch.dirs === undefined) {
+      } else {
         // These paths can wake another Git probe; they do not establish repository trust.
         const filesystemRoot = path.parse(path.resolve(cwd)).root;
         const ancestors = new Set([...foldersBelowRoot(path, cwd, filesystemRoot), filesystemRoot]);
         const outermost = (yield* findDotGitDirs([...ancestors])).at(-1);
-        if (outermost !== undefined)
-          layout = new Set([...foldersBelowRoot(path, cwd, outermost), outermost]);
+        if (outermost !== undefined) {
+          for (const dir of foldersBelowRoot(path, cwd, outermost)) layout.add(dir);
+          layout.add(outermost);
+        }
       }
       const gitDirs = yield* Effect.forEach(yield* findDotGitDirs([...layout]), (dir) =>
         Effect.gen(function* () {
@@ -1780,7 +1788,7 @@ export const make = Effect.gen(function* () {
           const name = path.basename(event.path);
           if (name !== ".git" && name !== "commondir") return false;
           layoutChanged = true;
-          layoutGenerations.set(cwd, ++nextLayoutGeneration);
+          layoutGenerations.set(cwd, { generation: ++nextLayoutGeneration, invalidatePr: true });
           localRefreshResults.delete(cwd);
           upstreamReads.delete(cwd);
           return true;
@@ -1921,7 +1929,10 @@ export const make = Effect.gen(function* () {
       // In this step, so a watch that registers next for cwd cannot lose its generation.
       if (branchConfirmedUnder.get(cwd) === existing.fiber) branchConfirmedUnder.delete(cwd);
       headGenerations.delete(cwd);
-      layoutGenerations.set(cwd, ++nextLayoutGeneration);
+      layoutGenerations.set(cwd, {
+        generation: ++nextLayoutGeneration,
+        invalidatePr: layoutGenerations.get(cwd)?.invalidatePr ?? false,
+      });
       upstreamReads.delete(cwd);
       return [existing.fiber, nextWatchers] as const;
     });
