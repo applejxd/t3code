@@ -1676,22 +1676,22 @@ it.layer(layerBaseSupport)("pull requests toolkit", (it) => {
         }),
       );
 
-      it.effect(
-        "pushes with hooks off for a client that did not declare elicitation, and says so",
-        () =>
-          Effect.gen(function* () {
-            const git = hooked(() => "digest-1");
-            const harness = yield* makeHarness({ thread: lowerThread(), git });
-            const result = yield* asClient(false).provide(
-              harness.call("pull_request_create", args),
-            );
-            expect(result).toMatchObject({
-              number: 43,
-              created: true,
-              note: "The repository's push hooks were not run, because this client cannot ask a person to approve them.",
-            });
-            expect(git.attempts).toEqual([{ approvedDigest: null }, "off"]);
-          }),
+      it.effect("pushes nothing for a client that did not declare elicitation", () =>
+        Effect.gen(function* () {
+          const git = hooked(() => "digest-1");
+          const harness = yield* makeHarness({ thread: lowerThread(), git });
+          const error = yield* asClient(false)
+            .provide(harness.call("pull_request_create", args))
+            .pipe(Effect.flip);
+          expect(error).toMatchObject({
+            _tag: "PullRequestForgeError",
+            local: "push-hooks-unconfirmed",
+            message:
+              "This client cannot ask a person to approve this repository's push hooks. Nothing was pushed and no PR was opened. Push this branch from a terminal.",
+          });
+          // The one attempt asked; none ran the hooks off.
+          expect(git.attempts).toEqual([{ approvedDigest: null }]);
+        }),
       );
 
       describe("in a thread whose adapter shows the request to the person", () => {

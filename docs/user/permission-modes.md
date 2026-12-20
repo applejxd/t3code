@@ -24,7 +24,7 @@ Open **Settings → Tools → T3 Code tools** to revoke an approval. On mobile, 
 When an agent below **Full access** opens a PR using T3 Code's built-in pull request tool and the push would execute local Git hooks (`pre-push`, `reference-transaction`, or `hook.<name>.command`), T3 Code prompts you every time—naming the branch and hook files/commands—before pushing.
 
 - Declining cancels the push. There is no "always allow" option, and Plan mode prompts too.
-- Providers that can't show this prompt push without running hooks and inform the agent.
+- Providers that can't show this prompt don't push: nothing is pushed and no PR is opened, and the agent is told to push the branch from a terminal.
 - Direct shell commands (`git push`, `gh pr create`) follow the provider's normal command approval rules instead.
 
 ## Provider differences

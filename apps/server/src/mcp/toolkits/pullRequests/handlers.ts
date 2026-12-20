@@ -369,8 +369,8 @@ const PUSH_HOOKS_KEPT_CHANGING =
   "This repository's push hooks kept changing while approval was asked. Nothing was pushed.";
 const LABELS_NOT_ADDED =
   "Its labels could not be added. Add them with pull_request_update, which says why if it fails.";
-const PUSH_HOOKS_SKIPPED =
-  "The repository's push hooks were not run, because this client cannot ask a person to approve them.";
+const PUSH_HOOKS_UNASKABLE =
+  "This client cannot ask a person to approve this repository's push hooks. Nothing was pushed and no PR was opened. Push this branch from a terminal.";
 
 const pushHooksRefused = (answer: "declined" | "unconfirmed") =>
   answer === "declined"
@@ -1425,7 +1425,6 @@ const make = Effect.gen(function* () {
         const fullAccess =
           TaskFolders.projectCommandsForAgent(thread.linkOrigin, thread, maxRuntimeMode) ===
           "permitted";
-        let hooksSkipped = false;
         const createOnceApproved = Effect.gen(function* () {
           // A client asked by the last call's answer is back with the reply. It is read before
           // any push: a decline pushes nothing, whatever the hooks are by now.
@@ -1464,10 +1463,11 @@ const make = Effect.gen(function* () {
               continue;
             }
             if (answer === "unavailable") {
-              hooksSkipped = true;
-              return yield* create("off").pipe(
-                Effect.catchTags({ GitPushHooksUnapprovedError: createFailure }),
-              );
+              // Never a push with the hooks off: they are the repository owner's guard.
+              return yield* new PullRequestForgeError({
+                local: "push-hooks-unconfirmed",
+                detail: PUSH_HOOKS_UNASKABLE,
+              });
             }
             return yield* answer === "asked"
               ? // Never read: the question is this call's answer.
@@ -1502,7 +1502,6 @@ const make = Effect.gen(function* () {
           ...(stacked !== null && Result.isFailure(stacked)
             ? [`It is open, but not in a native stack: ${stacked.failure.message}`]
             : []),
-          ...(hooksSkipped ? [PUSH_HOOKS_SKIPPED] : []),
           ...(created.labelsAdded === false ? [LABELS_NOT_ADDED] : []),
           ...(created.notDrafted === undefined
             ? []

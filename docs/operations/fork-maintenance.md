@@ -388,6 +388,13 @@ fork の重複を消します。意図が反映されていなければ、新し
 - `apps/server/src/peer/handoff/HandoffScratch.ts`: 検査と tar の読み取りの間に元ファイルを差し替えられるため、No project の送信元でのパックだけを拒否する。通常の Git 移動と受信は変えない。
 - 取り込み時: upstream が各対策を実装したら upstream を優先する。scratch はリンクを追わず検査済みのファイル記述子から内容を取得するようになったら、ゲートを削除して公式実装に戻す。
 
+### 23. 承認を尋ねられないクライアントでは、push フックを無効にして push せず失敗させる（`git log -S PUSH_HOOKS_UNASKABLE` で探せる）
+
+- 意図: Full access 未満の `pull_request_create` は、リポジトリの push フックを実行する前に人へ承認を尋ねる。upstream は、MCP の elicitation を宣言しないクライアント（Pi は `capabilities: {}` で初期化する）では尋ねられず、`core.hooksPath=/dev/null` でフックを無効にして push し、結果の note で知らせていた。dotfiles 側の全 repo 共通 `pre-push` を「保有しない repo への push を止めるガード」にしているので、Full access 未満の Pi のスレッドだけガードが素通りになる。尋ねられないときは fail closed にする: push も PR 作成もせず、`push-hooks-unconfirmed`（契約は増やさない）の `PullRequestForgeError` で、端末から push するよう伝える。
+- 場所: `apps/server/src/mcp/toolkits/pullRequests/handlers.ts` の `pull_request_create`、`createOnceApproved` の `answer === "unavailable"` の分岐 1 つ（新しい文面 `PUSH_HOOKS_UNASKABLE` を足し、使われなくなった `hooksSkipped` と `PUSH_HOOKS_SKIPPED` を消した）。試験は `handlers.test.ts` の「pushes nothing for a client that did not declare elicitation」、利用者向けの説明は `docs/user/permission-modes.md` の Git push hooks below Full access と `docs/internals/04_environment-auth.md`。Full access の経路（`create()`）、フックの無い repo、elicitation を宣言するクライアントの `accepted` / `declined` / `asked` は変えていない。`GitManager` の `pushHooks: "off"` は、`handlers.ts` からは使わなくなったが、`GitManager.test.ts` の契約として残してある。
+- 取り込み時: 衝突しうるのは `handlers.ts` のこの分岐と旧試験だけ。upstream が `unavailable` を別に扱っていたら、「フックを無効にした push をしない」意図が守られているかで判断する。
+- 撤去条件: upstream が同じ意図で、尋ねられないときに push しないようにしたら、fork の変更を消して upstream を優先する。upstream が Pi の承認の質問に対応する、または Pi が elicitation を宣言するようになれば、Pi ではこの分岐に来なくなるので実質的に不要になる。ただし、宣言しない他のクライアントのガードとして、この分岐は残す方が安全。消すなら、宣言しないクライアントでフックを無効にして push されないことを upstream 側で確かめてから消す。
+
 ## upstream の取り込み手順
 
 定期実行（T3 の scheduled task）は、この手順に従います。束縛したスレッドへ、実行ごとに新しいセッションで投稿されます。
