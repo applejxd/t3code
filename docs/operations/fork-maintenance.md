@@ -398,37 +398,48 @@ fork の重複を消します。意図が反映されていなければ、新し
 ## upstream の取り込み手順
 
 定期実行（T3 の scheduled task）は、この手順に従います。束縛したスレッドへ、実行ごとに新しいセッションで投稿されます。
-worktree と枝（`t3/merge-upstream-tag-into-stable`）は実行をまたいで使い回すので、枝には `stable` へ未統合の成果
-（統合待ち）が残っていることがあります。その扱いは [統合待ちのとき](#統合待ちのとき) にあります。
+エージェントがするのは、worktree での取り込みと検証、報告までです。本体の checkout への統合、push、下見ビルド、公開は、
+利用者が端末で実行します（手順 7）。worktree と枝（`t3/merge-upstream-tag-into-stable`）は実行をまたいで使い回すので、
+枝には `stable` へ未統合の成果（統合待ち）が残っていることがあります。その扱いは [統合待ちのとき](#統合待ちのとき) にあります。
+
+作業ツリーの外（本体の checkout、`~/.pi`、`.git/shallow`）は、調査のためにも読みません。外への読み取りは確認
+（Permission Required）が出て、答えが無いと run が止まります。想定外の結果になっても原因を探さず、`要確認` として報告します。
 
 1. **最新タグ**: `gh api repos/pingdotgg/t3code/releases/latest --jq .tag_name`（nightly と preview は対象外）。
-2. **fetch**: clone は浅いです。タグが数十個入るのを避けるため `--no-tags` を付け、前回の基準版（README 先頭の
-   「Based on upstream」の版。日付は `git log -1 --format=%cs <旧タグ>`）のコミット日の 2 日前から取ります。
+2. **判定**: 次の 3 つで分けます。この手順では、枝にも本体にも触れず、`git fetch` もしません。clone は浅く、履歴が切れると
+   `git merge-base --is-ancestor` は取り込み済みのタグにも 1（祖先でない）を返します（v0.1.17 の取り込み後に実際に起きました）。
+   そのため、タグと push の判定は clone の深さに依存しない GitHub API で行います。
+   - タグ: `gh api "repos/applejxd/t3code/compare/stable...pingdotgg:<新タグ>" --jq .status`。`behind` か `identical` は
+     `stable` に入っています。`ahead` か `diverged` は入っていません。エラー（404 など）は偽の結果として扱わず、`要確認` で止まります。
+     入っていないときだけ、枝に入っているかを `git merge-base --is-ancestor <新タグのコミット> HEAD` で確かめます
+     （コミットは `gh api repos/pingdotgg/t3code/commits/<新タグ> --jq .sha`。終了コードは 0 が祖先、1 が祖先でない、それ以外はエラー）。
+   - 枝の未統合: `git rev-list --count stable..HEAD`。0 より大きければ、枝に `stable` へ未統合のコミットがあります
+     （前回の取り込みでも、docs の更新でもかまいません。枝が `stable` より古いだけなら 0 です）。
+     最も古いコミットの日付（`git log --format=%cs stable..HEAD | tail -1`）を、統合の前に控えます。
+     件数が不自然に多い、または日付が古いときは、浅い履歴の誤判定です。`git fetch --no-tags --shallow-since=<30 日前> origin stable`
+     を 1 回だけ行って、再判定します。
+   - 未 push: `gh api repos/applejxd/t3code/branches/stable --jq .commit.sha` と `git rev-parse stable` を比べます。一致すれば 0 です。
+     不一致なら `gh api "repos/applejxd/t3code/compare/<リモート>...<ローカル>" --jq .status` が `ahead` か 404 のとき、未 push があります。
+   - リリース: `gh api repos/applejxd/t3code/releases` に、`<タグ>-fork.` で始まるリリース（draft を含む）があるか。
+
+   分け方は次のとおりです。
+   - タグが `stable` に入っていて、未統合が 0、未 push が 0、`<タグ>-fork.*` リリースがある: 取り込み済みです。何もせず、報告して終わります。
+   - タグが `stable` か `HEAD` に入っていて、それ以外: 前回の待ちです。マージをやり直さず、手順 4 で追いつかせ、手順 6 の検証が通ることを確かめて、
+     手順 7 に進みます。
+   - どちらにも入っていない: 新しいリリースです。手順 3 から続けます（未統合があれば、その上に）。
+
+3. **fetch**（新しいリリースのときだけ）: タグが数十個入るのを避けるため `--no-tags` を付けます。日付は、前回の基準版の 2 日前では
+   履歴が切れて誤判定になるので、30 日前にします。
 
    ```sh
-   git fetch --no-tags --shallow-since=<前回の基準版の日付 − 2 日> origin stable
+   git fetch --no-tags --shallow-since=<30 日前> origin stable
    git fetch --no-tags --shallow-since=<同じ日付> https://github.com/pingdotgg/t3code.git \
      refs/tags/<新>:refs/tags/<新> refs/tags/<旧>:refs/tags/<旧>
    ```
 
-3. **判定**: 次の 2 つで分けます。この手順では、枝にも本体にも触れません。
-   - タグ: `git merge-base --is-ancestor <新タグ> stable` と、`HEAD` に対する同じコマンド。終了コードは、
-     0 が祖先、1 が祖先でない、それ以外はエラーです（タグの fetch 不足など）。
-   - 枝の未統合: `git rev-list --count stable..HEAD`。0 より大きければ、枝に `stable` へ未統合の
-     コミットがあります（前回の取り込みでも、docs の更新でもかまいません）。枝が `stable` より古いだけなら 0 です。
-     0 より大きいときは、最も古いコミットの日付（`git log --format=%cs stable..HEAD | tail -1`）もここで取って
-     控えます。統合後は `stable..HEAD` が空になり、報告のときには取れないためです。
-
-   分け方は次のとおりです。
-   - `stable` に入っていて、未統合が 0: 取り込み済みです。何もせず、報告して終わります。
-   - `stable` か `HEAD` に入っていて、未統合が 0 より大きい: 前回の統合待ちです。マージをやり直しません。
-     手順 4 で追いつかせ、手順 6 の検証が通ることを確かめて、手順 7 の統合だけを行います。
-   - どちらにも入っていない: 新しいリリースです。手順 4 から続けます（未統合があれば、その上に）。
-
 4. **枝を stable に追いつかせる**: worktree の枝で `git merge stable` を実行します。ローカルの `stable`（未 push の分を
    含む）に追いつきます。`origin/stable` から切らず、合わせません。`stable` に未統合のコミットがある枝は、
    捨てません（`reset` や作り直しをしません）。衝突したら、手順 5 と同じく上のパッチの意図で判断します。
-   本体の checkout には、手順 7 まで触れません。
 5. **マージ**: `git merge <新タグ>`。枝に統合待ちがあれば、その上にさらにマージします（`stable` からやり直さず、
    統合は枝ごとにまとめて 1 回です）。衝突は上のパッチの意図で判断します。解決の確認は
    `git show --remerge-diff <マージコミット>` で見られます。upstream がテストを消し、fork のテストと同じ場所で衝突した
@@ -444,59 +455,60 @@ worktree と枝（`t3/merge-upstream-tag-into-stable`）は実行をまたいで
    - テレメトリ・外部通信: 既定 ON の外部送信の追加（パッチ 9 の opt-in 原則の維持）
    - 認証・権限・秘密・コマンド実行: `apps/server/src/{auth,secrets,mcp}`、provider adapter での権限バイパス・任意コマンド実行・秘密漏洩リスク
    - fork 上の定期 workflow: 新規 `schedule:`（cron）ワークフローの有無（`push` 後に `gh workflow disable` が必要）
-     重大な懸念があれば手順 7 の統合を行わず、`セキュリティ要確認` として根拠箇所を報告して止まります。問題がなければ報告に診断結果を記載します。
-7. **統合（必要なら本体の依存更新まで同じ 1 コマンドで）**:
-   - 本体に触れずに確かめます。`git worktree list` で本体が `[stable]` であること、
-     `git merge-tree --write-tree stable <枝>` が 0 で終わること（衝突があれば統合せず、報告して止まります）。
-     あわせて `git diff --quiet stable <枝> -- pnpm-lock.yaml`（0 は変更なし、1 は変更あり、それ以外はエラーとして止まります）で、
-     本体の依存更新が必要か判定します。
-   - 本体の checkout に触れるコマンドは、次の 1 回だけにします:
-     - lockfile に変更がないとき:
-       `git -C <本体の checkout> merge --no-ff -m "Merge branch '<枝>' into stable" <枝>`
-     - lockfile が変わっているとき（`--ignore-scripts` で git hooks 書き換えを避けます。本体で dev サーバやアプリが動作中だと依存が入れ替わります。`mise` で管理している機では `mise/shims/pnpm` が未設定で `vp install` が失敗するため、`mise x pnpm -- pnpm` を使います。`mise` が無ければ `pnpm` を直接使います）:
-       `git -C <本体の checkout> merge --no-ff -m "Merge branch '<枝>' into stable" <枝> && cd <本体の checkout> && mise x pnpm -- pnpm install --frozen-lockfile --ignore-scripts`
-       承認が出て答えが無ければ、繰り返さず止まります。報告は [報告の先頭](#報告の先頭) の形で書きます。
-       `merge` は通って `pnpm install` だけ失敗または中断した場合も繰り返さず、`統合済み（依存更新未完了）` として報告します
-       （`stable..HEAD` は 0 になるため、次の実行では検知しません）。
-   - push は手動です（`git push origin stable`）。
-8. **統合の後（利用者の操作）**: 定期実行は、ここから先を実行しません。本体に触れるのは手順 7 の 1 回だけで、
-   push もしません。必要なものは、報告の最後で案内します。
-   - 本体の依存更新は、手順 7 で `--ignore-scripts` 付きで済ませてあります。手順 7 で未実施のとき、または
-     Electron の postinstall 等が要るときだけ、本体で `vp i` を実行します。
-   - `git push origin stable`（`scripts/install.*` が変わっていれば、push で `publish-installers.yml` が Pages に配信します）。
-   - リリースするときは、`git push origin stable` のあとに [fork のリリース手順](#fork-のリリース手順) に従います
-     （下見ビルドと Linux x64 の動作確認はエージェントに依頼できます。draft の公開は利用者が行います）。
-     `release-fork.yml` は無効にしてあるので、タグを push しても走りません。
+     重大な懸念があれば手順 7 のコマンドを出さず、`セキュリティ要確認` として根拠箇所を報告して止まります。問題がなければ報告に診断結果を記載します。
+7. **統合から公開までのコマンドを、1 ブロックで報告します**。エージェントは、本体にも GitHub の workflow にも触れません。
+   `git push` は deny、`gh workflow enable` と `gh release edit` は ask で、定期実行が自動で行うと承認の待ちで止まるためです。
+   まず、本体に触れずに確かめます。衝突があれば、ブロックを出さず `統合不可（衝突）` で止まります。
+   - `git worktree list` で、本体が `[stable]` であること。
+   - `git merge-tree --write-tree stable <枝>` が 0 で終わること。
+   - `git diff --quiet stable <枝> -- pnpm-lock.yaml`（0 は変更なし、1 は変更あり、それ以外はエラーとして止まります）。
+
+   次の行を `&&` でつないで 1 ブロックにし、状態行（[報告の先頭](#報告の先頭)）の次に書きます。行は条件で出し分けます。
+
+   - 先頭の行（毎回、`&&` なし）: `cd <本体の checkout>`
+   - 枝に未統合があるとき: `&& git merge --no-ff -m "Merge branch '<枝>' into stable" <枝>`
+   - lockfile が変わるとき: `&& mise x pnpm -- pnpm install --frozen-lockfile --ignore-scripts`
+     （`mise` が無い機では `pnpm`。`--ignore-scripts` は git hooks の書き換えを避けます）
+   - 統合するか、未 push があるとき: `&& git push origin stable`
+     （`scripts/install.*` が変わっていれば、push で `publish-installers.yml` が Pages に配信します）
+   - `<タグ>-fork.*` リリースが無いとき（版は `<タグ>-fork.<n+1>`、初回は `.1`）: 下見ビルドから公開まで。
+     [fork のリリース手順](#fork-のリリース手順) の手順 2〜4 をつなげたものです。順に、`gh workflow enable`、
+     `gh workflow run`（`-f draft=true`）、数秒待つ、`gh workflow disable`、run ID の取得、`gh run watch --exit-status`、
+     draft の成果物が 8 件であることの確認、`gh release edit --draft=false --latest`、
+     `gh api repos/applejxd/t3code/actions/workflows/release-fork.yml --jq .state` で `disabled_manually` のままであることの表示です。
+
+   下見ビルドから公開までは、約 12〜30 分、ターミナルが塞がります。途中で失敗したら、その行で止まります。`enable` の後で
+   止まったときは、`gh workflow disable release-fork.yml -R applejxd/t3code` を実行してください。
+   - このブロックは、Linux x64 の動作確認（`sha256sum -c` と `--version`）を含みません。公開前に確かめたいときは、
+     `gh run watch` の行までで止めて、エージェントに依頼してください。
+   - 本体の依存更新は、ブロックに含めてあります。Electron の postinstall 等が要るときだけ、本体で `vp i` を実行します。
 
    枝は、統合のマージコミット分だけ `stable` より古くなります。次の実行が手順 4 で追いつかせます。
 
 ### 報告の先頭
 
-最初の行に状態を書きます。統合していないとき（承認待ち、前回の統合待ちを統合できなかったとき）は、次の行に、
-そのまま実行できる統合コマンドの全文（`<本体の checkout>` と `<枝>` を実際の値に置き換えたもの）を書きます。
+最初の行に状態を書きます。コマンドが要るときは、次の行に、そのまま実行できる 1 ブロックを書きます
+（`<本体の checkout>`、`<枝>`、版を実際の値に置き換えたもの）。
 
-- 取り込み済み: `取り込み済み` で始まる 1 行で終わります（未 push の件数などは、同じ行に添えます）。
-- 新しいリリースを統合できた: `統合済み`。続けて変更の要点と検証の結果を書きます。
-- 統合は通ったが本体の依存更新だけ失敗または中断した: `統合済み（依存更新未完了）`。次の行に、本体で実行する
-  `cd <本体の checkout> && mise x pnpm -- pnpm install --frozen-lockfile --ignore-scripts`（または `vp i`）を書きます。
-- 新しいリリースを統合できなかった（承認に答えが無かった）: `承認待ち`。次の行に統合コマンドを書きます。
-- 前回の統合待ちを見つけた: `統合待ち（<未統合の最も古いコミットの日付> から）`。日付は手順 3 で控えたものです。
-  続けて、今回の統合の結果（統合済み、または承認待ちと統合コマンド）を書きます。
-- `git merge-tree` が 0 以外（衝突）: `統合不可（衝突）`。統合コマンドは書かず、衝突したファイルを書きます。
-- セキュリティ診断で重大な懸念を見つけた: `セキュリティ要確認`。統合は行わず、該当箇所と根拠を書きます。
+- 取り込み済み: `取り込み済み` で始まる 1 行で終わります。
+- 新しいリリースを枝にマージして検証した: `検証済み（v<タグ> を取り込み）`。続けて 1 ブロック、変更の要点、検証の結果、セキュリティ診断の結果を書きます。
+- 前回の待ちを見つけた: `統合待ち（<未統合の最も古いコミットの日付> から）`。日付は手順 2 で控えたものです。未統合が 0 で、未 push かリリース待ちだけのときは、`統合待ち（push・リリース待ち）` です。続けて 1 ブロックを書きます。
+- `git merge-tree` が 0 以外（衝突）: `統合不可（衝突）`。コマンドは書かず、衝突したファイルを書きます。
+- セキュリティ診断で重大な懸念を見つけた: `セキュリティ要確認`。コマンドは書かず、該当箇所と根拠を書きます。
+- 判定が想定外（API のエラー、本体の checkout の状態が違う、など）: `要確認（<理由>）`。原因を探さず、結果と根拠を書いて止まります。
+- 想定外の確認（Permission Required）が出て、答えが無かった: `承認待ち`。繰り返さず止まります。
 
 ### 統合待ちのとき
 
-承認が間に合わなかった実行は、worktree の枝にコミットを残して止まります。`stable` も `origin/stable` も動きません。
+利用者がコマンドを実行する前は、worktree の枝にコミットが残って止まります。`stable` も `origin/stable` も動きません。
 枝に残るのは、upstream の取り込みだけではありません。docs の更新なども同じです。判定はタグではなく
-`stable..HEAD`（手順 3）を見るので、タグが取り込み済みでも、毎日の実行が未統合のコミットを見つけて統合を試みます。
+`stable..HEAD`（手順 2）を見るので、タグが取り込み済みでも、毎日の実行が未統合のコミットを見つけて、そのコマンドを報告し直します。
 タスクの表示は、run が失敗・中断・キャンセルで終わったときだけ「失敗」になります（サーバーが run の終了を待って更新します）。
-承認待ちを報告して正常に終わった run は「成功」のままなので、状態は報告の最初の行で見ます。
+状態は、報告の最初の行で見ます。
 
-- 次の実行は、手順 3 で統合待ちと判定し、統合だけを行います。新しいリリースが来ていれば、枝の上に
-  さらにマージして、まとめて統合します。
-- 自分で統合するには、報告にある統合コマンドを、自分の端末で実行します（Pi の承認は要りません）。
-  その後に push します。
+- 次の実行は、手順 2 で統合待ちと判定し、手順 4 から検証までをやり直します。新しいリリースが来ていれば、枝の上に
+  さらにマージして、まとめて報告します。
+- 利用者は、報告のブロックを端末で実行します（Pi の承認は要りません）。
 - 枝と、束縛したスレッドは、統合が済むまで削除しません。スレッドを削除するとタスクも消えます。
 
 ### toolchain と既知の失敗
@@ -518,6 +530,8 @@ worktree と枝（`t3/merge-upstream-tag-into-stable`）は実行をまたいで
 
 `v<base>-fork.<n>`（例: `v0.1.11-fork.1`）を GitHub Release に出す手順です。`release-fork.yml` が、CLI アーカイブ 3 つ、
 Windows CLI zip、`SHA256SUMS`、署名なしの Windows x64 インストーラ（`.blockmap` と `latest.yml` を含めて 8 ファイル）を作ります。
+定期実行は、新しい upstream リリースを取り込んだとき、下の手順 2〜4 をつないだコマンドを報告します
+（[取り込み手順](#upstream-の取り込み手順) の手順 7）。実行するのは利用者です。
 
 - **`release-fork.yml` は、普段は無効にしておきます**（GitHub 上の設定で、状態は `disabled_manually`）。無効のまま起動すると
   `HTTP 422: Cannot trigger a 'workflow_dispatch' on a disabled workflow` で失敗します。誰が・なぜ無効にしたかの記録は
