@@ -4,9 +4,8 @@ import {
   PreviewStopLocalServerError,
   ThreadId,
   type DiscoveredLocalServer,
-  type PreviewStopLocalServerInput,
+  type PreviewKeepSessionBoundServerInput,
 } from "@t3tools/contracts";
-import { signalProcessGroup } from "@t3tools/provider-core/server/processGroup";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import { windowsSystem32Path } from "@t3tools/shared/windowsSystem";
 import { isLoopbackHost, LSOF_LOCAL_HOST_TOKENS } from "@t3tools/shared/preview";
@@ -33,12 +32,6 @@ import * as WindowsProcessNames from "../process/windowsProcessNames.ts";
 import * as WindowsTcpListeners from "../process/windowsTcpListeners.ts";
 import * as ProcessRunner from "../processRunner.ts";
 import { withoutParentSpan } from "../serverActivation.ts";
-
-export const ProcessGroupSignaler = Context.Reference<
-  (pgid: number, signal: "SIGTERM" | "SIGKILL") => void
->("t3/preview/PortScanner/ProcessGroupSignaler", {
-  defaultValue: () => signalProcessGroup,
-});
 
 export class PortDiscovery extends Context.Service<
   PortDiscovery,
@@ -69,16 +62,8 @@ export class PortDiscovery extends Context.Service<
      * outside Effect.
      */
     readonly trackAgent: () => () => void;
-    /**
-     * Tells an agent CLI's adapter which of its commands a user stop is about to signal, so the
-     * exit is not reported to the agent as the command finishing by itself.
-     */
-    readonly watchAgentCommandStops: (
-      watcher: AgentCommandStopWatcher,
-    ) => Effect.Effect<void, never, Scope.Scope>;
-    /** Stops a listed server's process group, never this server, an agent CLI, or a shell. */
-    readonly stopServer: (
-      input: PreviewStopLocalServerInput,
+    readonly keepSessionBoundServer: (
+      input: PreviewKeepSessionBoundServerInput,
     ) => Effect.Effect<void, PreviewStopLocalServerError>;
     /**
      * Whether any of `threadIds` owns a listening local server started by an agent (not a terminal).
@@ -99,14 +84,6 @@ export const AGENT_THREAD_ENV = "T3CODE_THREAD_ID";
  * started is the server itself. Windows has no groups: there it is what an unmarked CLI started.
  */
 export const AGENT_MCP_SERVER_ENV = "T3CODE_MCP_SERVER";
-
-export interface AgentCommandStopWatcher {
-  /** The variable the CLI sets on each command it starts, naming that command. */
-  readonly variable: string;
-  readonly onStop: (command: string) => Effect.Effect<void>;
-  /** The signal never reached the command, so it is still running or ended by itself. */
-  readonly onStopAbandoned: (command: string) => Effect.Effect<void>;
-}
 
 /** `0` turns off listener discovery; configured preview URLs are still probed. */
 const PORT_DISCOVERY_ENV = "T3CODE_PORT_DISCOVERY";
@@ -142,8 +119,6 @@ const WEB_PROBE_CONCURRENCY = 16;
 const NAVIGATION_REDIRECT_STATUSES = new Set([301, 302, 303, 307, 308]);
 const PS_TIMEOUT_MS = 5_000;
 const PS_MAX_OUTPUT_BYTES = 8 * 1024 * 1024;
-const STOP_GRACE_MS = 3_000;
-const STOP_POLL_INTERVAL = Duration.millis(250);
 
 type Listener = (servers: ReadonlyArray<DiscoveredLocalServer>) => Effect.Effect<void>;
 
@@ -522,51 +497,6 @@ const windowsAgentListeners = (
 /** How far above an MCP server this server is looked for: an npm CLI is `cmd`, `node`, binary. */
 const WINDOWS_AGENT_CLI_ANCESTORS = 4;
 
-const parsePsCommandLines = (raw: string): ReadonlyMap<number, string> => {
-  const lines = new Map<number, string>();
-  for (const line of raw.split("\n")) {
-    const match = /^\s*(\d+)\s(.*)$/.exec(line);
-    if (match) lines.set(Number(match[1]), match[2]!);
-  }
-  return lines;
-};
-
-/** Splits `/proc/<pid>/environ` on NUL, or the environment macOS `ps -E` appends on spaces. */
-const parseEnvironmentVariables = (
-  raw: string,
-  separator: "\0" | RegExp,
-  names: ReadonlyArray<string>,
-): ReadonlyMap<string, string> => {
-  const variables = new Map<string, string>();
-  for (const entry of raw.split(separator)) {
-    const name = names.find((candidate) => entry.startsWith(`${candidate}=`));
-    if (name !== undefined && !variables.has(name)) {
-      variables.set(name, entry.slice(name.length + 1));
-    }
-  }
-  return variables;
-};
-
-/**
- * The agent commands that signaling a group stops, by the variable naming each. A CLI starts a
- * command as a group leader and names it in the command's environment, which the CLI itself does
- * not carry. A job the command moved to its own group inherits the name from its parent, and
- * stopping that job does not end the command.
- */
-export const agentCommandsInGroup = (
-  variables: ReadonlyMap<number, ReadonlyMap<string, string>>,
-  leader: ProcessTableRow,
-): ReadonlyMap<string, string> => {
-  const commands = new Map<string, string>();
-  const parent = variables.get(leader.ppid);
-  // An unreadable parent cannot rule out an inherited name.
-  if (parent === undefined) return commands;
-  for (const [name, command] of variables.get(leader.pid) ?? []) {
-    if (command !== "" && parent.get(name) !== command) commands.set(name, command);
-  }
-  return commands;
-};
-
 const parseProcessTable = (raw: string): ReadonlyMap<number, ProcessTableRow> => {
   const rows = new Map<number, ProcessTableRow>();
   for (const line of raw.split("\n")) {
@@ -576,40 +506,6 @@ const parseProcessTable = (raw: string): ReadonlyMap<number, ProcessTableRow> =>
     }
   }
   return rows;
-};
-
-/**
- * The process group stopping `pid` signals. Shells with job control and agent tool shells give
- * every job its own group, so the group is the job. Null when the group also holds this server,
- * a direct child of it or its process launcher (agent CLIs and terminal shells), or one of its
- * ancestors.
- */
-export const stoppableProcessGroup = (
-  table: ReadonlyMap<number, ProcessTableRow>,
-  pid: number,
-  serverPid: number,
-  launcherPid?: number,
-): number | null => {
-  const group = table.get(pid)?.pgid;
-  if (group === undefined || group <= 1) return null;
-  const guarded = new Set([serverPid]);
-  if (launcherPid !== undefined) guarded.add(launcherPid);
-  for (
-    let parent = table.get(serverPid)?.ppid;
-    parent !== undefined && parent > 1 && !guarded.has(parent);
-    parent = table.get(parent)?.ppid
-  ) {
-    guarded.add(parent);
-  }
-  for (const row of table.values()) {
-    if (
-      row.pgid === group &&
-      (guarded.has(row.pid) || isServerSpawnedChild(row.ppid, serverPid, launcherPid))
-    ) {
-      return null;
-    }
-  }
-  return group;
 };
 
 const serversEqual = (
@@ -629,16 +525,14 @@ const serversEqual = (
       a.pid !== b.pid ||
       a.terminal?.threadId !== b.terminal?.threadId ||
       a.terminal?.terminalId !== b.terminal?.terminalId ||
-      a.agent?.threadId !== b.agent?.threadId
+      a.agent?.threadId !== b.agent?.threadId ||
+      a.sessionBound !== b.sessionBound
     ) {
       return false;
     }
   }
   return true;
 };
-
-const isNoSuchProcess = (cause: unknown): boolean =>
-  typeof cause === "object" && cause !== null && "code" in cause && cause.code === "ESRCH";
 
 const isCommandNotFound = (error: ProcessRunner.ProcessSpawnError): boolean =>
   PlatformError.isPlatformError(error.cause) && error.cause.reason._tag === "NotFound";
@@ -672,7 +566,6 @@ export const make = Effect.gen(function* PortDiscoveryMake() {
   // environment, so a pid is read once while it listens. Cleared while no client retains the
   // scanner, since unscanned pids can be reused.
   const agentThreadsRef = yield* Ref.make<ReadonlyMap<number, AgentListener | null>>(new Map());
-  const agentCommandStopWatchers = new Set<AgentCommandStopWatcher>();
   let runningAgents = 0;
   // Servers can outlive their agent or a restart. Scans are serialized, and each covers
   // only requests made before its socket snapshot. An exit during a scan needs another.
@@ -1251,8 +1144,12 @@ export const make = Effect.gen(function* PortDiscoveryMake() {
         processRunner,
         netstat,
       ).pipe(
-        Effect.map((snapshot) =>
-          snapshot === null ? null : discoveredWindowsListeners(snapshot, terminalOwners),
+        Effect.flatMap((snapshot) =>
+          snapshot === null
+            ? Effect.succeed(null)
+            : resolveOwners([
+                ...new Set(snapshot.flatMap(({ pid }) => (pid === null ? [] : [pid]))),
+              ]).pipe(Effect.map((owners) => discoveredWindowsListeners(snapshot, owners))),
         ),
         Effect.catchTags({
           ProcessSpawnError: recoverWindowsProbeFailure,
@@ -1324,8 +1221,32 @@ export const make = Effect.gen(function* PortDiscoveryMake() {
     );
   });
 
+  const sessionBoundKey = (input: { threadId: ThreadId; pid: number; port: number }) =>
+    JSON.stringify([input.threadId, input.pid, input.port]);
+  const keptSessionBound = new Set<string>();
   const scanSnapshot = (configuredUrls: ReadonlyArray<string>) =>
-    scanSemaphore.withPermits(1)(scanUnlocked(configuredUrls));
+    scanSemaphore.withPermits(1)(
+      scanUnlocked(configuredUrls).pipe(
+        Effect.map((snapshot) => {
+          const observed = new Set<string>();
+          const discovered = snapshot.discovered.map((item) => {
+            if (item.agent == null || item.terminal !== null || item.pid === null) return item;
+            const key = sessionBoundKey({
+              threadId: item.agent.threadId,
+              pid: item.pid,
+              port: item.port,
+            });
+            observed.add(key);
+            return {
+              ...item,
+              sessionBound: keptSessionBound.has(key) ? ("kept" as const) : ("offered" as const),
+            };
+          });
+          for (const key of keptSessionBound) if (!observed.has(key)) keptSessionBound.delete(key);
+          return { ...snapshot, discovered };
+        }),
+      ),
+    );
 
   const scanOnce: PortDiscovery["Service"]["scan"] = (configuredUrls = []) => {
     const normalized = normalizeConfiguredUrls(configuredUrls);
@@ -1395,6 +1316,24 @@ export const make = Effect.gen(function* PortDiscoveryMake() {
     yield* scanSemaphore.withPermits(1)(clearOwnerCaches);
   });
 
+  const keepSessionBoundServer = Effect.fn("PortDiscovery.keepSessionBoundServer")(function* (
+    input: PreviewKeepSessionBoundServerInput,
+  ) {
+    yield* scanSemaphore.withPermits(1)(clearOwnerCaches);
+    const listed = (yield* scanOnce()).some(
+      (item) =>
+        item.sessionBound !== undefined &&
+        item.agent?.threadId === input.threadId &&
+        item.port === input.port &&
+        item.pid === input.pid,
+    );
+    if (!listed) return yield* new PreviewStopLocalServerError({ reason: "not-found" });
+    const key = sessionBoundKey(input);
+    if (input.keep) keptSessionBound.add(key);
+    else keptSessionBound.delete(key);
+    yield* pollIfRetained;
+  });
+
   const retain: PortDiscovery["Service"]["retain"] = Effect.acquireRelease(
     acquireRetention(),
     () => releaseRetention,
@@ -1462,177 +1401,6 @@ export const make = Effect.gen(function* PortDiscoveryMake() {
     };
   };
 
-  const watchAgentCommandStops: PortDiscovery["Service"]["watchAgentCommandStops"] = (watcher) =>
-    Effect.acquireRelease(
-      Effect.sync(() => {
-        agentCommandStopWatchers.add(watcher);
-      }),
-      () => Effect.sync(() => agentCommandStopWatchers.delete(watcher)),
-    );
-
-  /** Each process's launch values for `names`; a process that cannot be read is left out. */
-  const readEnvironmentVariables = Effect.fn("PortDiscovery.readEnvironmentVariables")(function* (
-    pids: ReadonlyArray<number>,
-    names: ReadonlyArray<string>,
-  ) {
-    if (hostPlatform === "linux") {
-      const read = yield* Effect.forEach(pids, (pid) =>
-        fileSystem.readFileString(`/proc/${pid}/environ`).pipe(
-          Effect.map((raw) => [pid, parseEnvironmentVariables(raw, "\0", names)] as const),
-          Effect.option,
-        ),
-      );
-      return new Map(read.flatMap(Option.toArray));
-    }
-    const readCommandLines = (withEnvironment: boolean) =>
-      processRunner
-        .run({
-          command: "ps",
-          args: [
-            ...(withEnvironment ? ["-E"] : []),
-            "-ww",
-            "-o",
-            "pid=,command=",
-            "-p",
-            pids.join(","),
-          ],
-          timeout: Duration.millis(PS_TIMEOUT_MS),
-          maxOutputBytes: PS_MAX_OUTPUT_BYTES,
-        })
-        .pipe(
-          Effect.map((result) => parsePsCommandLines(result.stdout)),
-          Effect.orElseSucceed(() => new Map<number, string>()),
-        );
-    // `ps -E` prints the environment after the arguments, so the arguments alone are read
-    // separately and only what follows them counts as environment.
-    const [withEnvironment, argumentsOnly] = yield* Effect.all(
-      [readCommandLines(true), readCommandLines(false)],
-      { concurrency: 2 },
-    );
-    const variables = new Map<number, ReadonlyMap<string, string>>();
-    for (const [pid, line] of withEnvironment) {
-      const commandLine = argumentsOnly.get(pid);
-      if (commandLine !== undefined && line.startsWith(commandLine)) {
-        variables.set(pid, parseEnvironmentVariables(line.slice(commandLine.length), /\s+/, names));
-      }
-    }
-    return variables;
-  });
-
-  const agentCommandStops = Effect.fn("PortDiscovery.agentCommandStops")(function* (
-    leader: ProcessTableRow | undefined,
-  ) {
-    const watchers = [...agentCommandStopWatchers];
-    if (leader === undefined || watchers.length === 0) return [];
-    const names = [...new Set(watchers.map((watcher) => watcher.variable))];
-    const commands = agentCommandsInGroup(
-      yield* readEnvironmentVariables([leader.pid, leader.ppid], names),
-      leader,
-    );
-    return watchers.flatMap((watcher) => {
-      const command = commands.get(watcher.variable);
-      return command === undefined ? [] : [{ watcher, command }];
-    });
-  });
-
-  // Fails when `ps` does, so an empty table never reads as every process having exited.
-  const readProcessTable = Effect.suspend(() =>
-    processRunner.run({
-      command: "ps",
-      args: ["-A", "-o", "pid=,ppid=,pgid="],
-      timeout: Duration.millis(PS_TIMEOUT_MS),
-      maxOutputBytes: PS_MAX_OUTPUT_BYTES,
-    }),
-  ).pipe(
-    Effect.mapError((cause) => new PreviewStopLocalServerError({ reason: "signal-failed", cause })),
-    Effect.filterOrFail(
-      (result) => !exitedWithError(result),
-      () => new PreviewStopLocalServerError({ reason: "signal-failed" }),
-    ),
-    Effect.map((result) => parseProcessTable(result.stdout)),
-  );
-
-  const signalUntilStopped = Effect.fn("PortDiscovery.signalUntilStopped")(function* (
-    input: PreviewStopLocalServerInput,
-  ) {
-    if (hostPlatform === "win32") {
-      return yield* new PreviewStopLocalServerError({ reason: "unsupported" });
-    }
-    // A socket can outlive its cached owner. Wait for any in-flight scan before invalidating
-    // that owner, so the /proc fallback confirms who holds it before a signal is sent.
-    yield* scanSemaphore.withPermits(1)(
-      Ref.update(
-        socketOwnersRef,
-        (owners) => new Map([...owners].filter(([, owner]) => owner.pid !== input.pid)),
-      ),
-    );
-    // The pid comes from a client, so only a server this scan attributes to a thread is signaled,
-    // from its environment as read now.
-    yield* Ref.update(agentThreadsRef, (threads) => {
-      const next = new Map(threads);
-      next.delete(input.pid);
-      return next;
-    });
-    requestedAgentScan += 1;
-    const listed = (yield* scanOnce()).some(
-      (server) => server.pid === input.pid && server.port === input.port && isOwned(server),
-    );
-    if (!listed) return yield* new PreviewStopLocalServerError({ reason: "not-found" });
-    const table = yield* readProcessTable;
-    // It exited after the scan, so there is nothing left to stop.
-    if (!table.has(input.pid)) return;
-    const group = stoppableProcessGroup(
-      table,
-      input.pid,
-      process.pid,
-      yield* processLauncher.currentPid,
-    );
-    if (group === null) return yield* new PreviewStopLocalServerError({ reason: "shared-group" });
-    const signalGroupFn = yield* ProcessGroupSignaler;
-    // False when the whole group already exited.
-    const signalGroup = (signal: "SIGTERM" | "SIGKILL") =>
-      Effect.suspend(() => {
-        try {
-          signalGroupFn(group, signal);
-          return Effect.succeed(true);
-        } catch (cause) {
-          return isNoSuchProcess(cause)
-            ? Effect.succeed(false)
-            : Effect.fail(new PreviewStopLocalServerError({ reason: "signal-failed", cause }));
-        }
-      });
-    // Told before the signal, since the CLI can report the exit before a later step runs.
-    const commandStops = yield* agentCommandStops(table.get(group));
-    yield* Effect.forEach(commandStops, ({ watcher, command }) => watcher.onStop(command), {
-      discard: true,
-    });
-    const abandonCommandStops = Effect.forEach(
-      commandStops,
-      ({ watcher, command }) => watcher.onStopAbandoned(command),
-      { discard: true },
-    );
-    if (!(yield* signalGroup("SIGTERM").pipe(Effect.tapError(() => abandonCommandStops)))) {
-      return yield* abandonCommandStops;
-    }
-    // While one of the group's original members is still in it, the group has not been reused,
-    // so SIGKILL goes only to the job that ignored SIGTERM.
-    const members = [...table.values()].filter((row) => row.pgid === group).map((row) => row.pid);
-    const jobRunning = readProcessTable.pipe(
-      Effect.map((current) => members.some((pid) => current.get(pid)?.pgid === group)),
-      Effect.orElseSucceed(() => false),
-    );
-    const deadline = (yield* Clock.currentTimeMillis) + STOP_GRACE_MS;
-    while ((yield* Clock.currentTimeMillis) < deadline) {
-      yield* Effect.sleep(STOP_POLL_INTERVAL);
-      if (!(yield* jobRunning)) return;
-    }
-    yield* signalGroup("SIGKILL");
-  });
-
-  const stopServer: PortDiscovery["Service"]["stopServer"] = (input) =>
-    // Subscribers see the server leave now rather than on the next poll.
-    signalUntilStopped(input).pipe(Effect.andThen(pollIfRetained));
-
   return PortDiscovery.of({
     scan: scanOnce,
     subscribe,
@@ -1640,8 +1408,7 @@ export const make = Effect.gen(function* PortDiscoveryMake() {
     registerTerminalProcesses,
     unregisterTerminal,
     trackAgent,
-    watchAgentCommandStops,
-    stopServer,
+    keepSessionBoundServer,
     hasAgentServerForThreads,
   });
 }).pipe(Effect.withSpan("PortDiscovery.make"));
@@ -1654,7 +1421,6 @@ export const layerTestWith = (
 ) =>
   Layer.mock(PortDiscovery)({
     trackAgent: () => () => undefined,
-    watchAgentCommandStops: () => Effect.void,
     hasAgentServerForThreads: overrides?.hasAgentServerForThreads ?? (() => Effect.succeed(false)),
   });
 

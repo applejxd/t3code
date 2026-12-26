@@ -13,7 +13,7 @@ import * as Sink from "effect/Sink";
 import * as Stream from "effect/Stream";
 import * as TestClock from "effect/testing/TestClock";
 import { ProcessScopeCloseDeadline } from "@t3tools/provider-core/server/collectStreamText";
-import { expect, vi } from "vite-plus/test";
+import { expect } from "vite-plus/test";
 import { FetchHttpClient } from "effect/http";
 
 import * as BackgroundPolicy from "../background/BackgroundPolicy.ts";
@@ -35,11 +35,6 @@ const makeBackgroundPolicy = (shouldRunOpportunisticWork: Effect.Effect<boolean>
       shouldRunHostWork: shouldRunOpportunisticWork,
     }),
   );
-
-const makeMissingSignal = () =>
-  vi.fn((_pgid: number, _signal: "SIGTERM" | "SIGKILL") => {
-    throw Object.assign(new Error("No such process"), { code: "ESRCH" });
-  });
 
 const processProbeFailure: ProcessRunner.ProcessRunner["Service"]["run"] = (input) =>
   Effect.fail(
@@ -635,55 +630,68 @@ effectIt.effect(
     }).pipe(Effect.scoped),
 );
 
-effectIt.effect("rechecks the socket owner before stopping a Linux server without lsof", () => {
-  let holder = "4242";
-  const missing = FileSystem.makeNoop({});
-  const layer = layerProbeFailure(
-    (input) =>
-      isLsofProbe(input)
-        ? lsofNotInstalled
-        : Effect.succeed(processOutput("4242 1 4300\n5000 1 5300\n")),
-    () => Promise.resolve(new Response("app", { headers: { "content-type": "text/html" } })),
-    FileSystem.layerNoop({
-      readFileString: (path) => {
-        if (path === "/proc/net/tcp") {
-          return Effect.succeed(PROC_NET_TCP.split("\n").slice(0, 2).join("\n"));
-        }
-        if (/^\/proc\/(4242|5000)\/comm$/.test(path)) return Effect.succeed("node\n");
-        if (/^\/proc\/(4242|5000)\/environ$/.test(path)) {
-          return Effect.succeed(`${PortScanner.AGENT_THREAD_ENV}=thread-agent\0`);
-        }
-        return missing.readFileString(path);
-      },
-      readDirectory: (path) => {
-        if (path === "/proc") return Effect.succeed(["4242", "5000"]);
-        if (/^\/proc\/(4242|5000)\/fd$/.test(path)) {
-          return Effect.succeed(path === `/proc/${holder}/fd` ? ["3"] : []);
-        }
-        return missing.readDirectory(path);
-      },
-      readLink: (path) =>
-        path === `/proc/${holder}/fd/3` ? Effect.succeed("socket:[5001]") : missing.readLink(path),
-    }),
-  );
+effectIt.effect(
+  "syncs the keep choice for a session-bound listener without granting process control",
+  () => {
+    let holder = "4242";
+    const missing = FileSystem.makeNoop({});
+    const layer = layerProbeFailure(
+      (input) =>
+        isLsofProbe(input)
+          ? lsofNotInstalled
+          : Effect.succeed(processOutput("4242 1 4300\n5000 1 5300\n")),
+      () => Promise.resolve(new Response("app", { headers: { "content-type": "text/html" } })),
+      FileSystem.layerNoop({
+        readFileString: (path) => {
+          if (path === "/proc/net/tcp") {
+            return Effect.succeed(PROC_NET_TCP.split("\n").slice(0, 2).join("\n"));
+          }
+          if (/^\/proc\/(4242|5000)\/comm$/.test(path)) return Effect.succeed("node\n");
+          if (/^\/proc\/(4242|5000)\/environ$/.test(path)) {
+            return Effect.succeed(`${PortScanner.AGENT_THREAD_ENV}=thread-agent\0`);
+          }
+          return missing.readFileString(path);
+        },
+        readDirectory: (path) => {
+          if (path === "/proc") return Effect.succeed(["4242", "5000"]);
+          if (/^\/proc\/(4242|5000)\/fd$/.test(path)) {
+            return Effect.succeed(path === `/proc/${holder}/fd` ? ["3"] : []);
+          }
+          return missing.readDirectory(path);
+        },
+        readLink: (path) =>
+          path === `/proc/${holder}/fd/3`
+            ? Effect.succeed("socket:[5001]")
+            : missing.readLink(path),
+      }),
+    );
 
-  const signal = makeMissingSignal();
-  return Effect.gen(function* () {
-    const scanner = yield* PortScanner.PortDiscovery;
-    expect(yield* scanner.scan()).toMatchObject([{ pid: 4242, port: 8765 }]);
-
-    // The socket outlives its original holder. Its old pid now belongs to another agent job.
-    holder = "5000";
-    const result = yield* scanner
-      .stopServer({ pid: 4242, port: 8765 })
-      .pipe(Effect.match({ onFailure: (error) => error.reason, onSuccess: () => null }));
-    expect(signal).not.toHaveBeenCalled();
-    expect(result).toBe("not-found");
-    expect(yield* scanner.scan()).toMatchObject([{ pid: 5000, port: 8765 }]);
-    yield* scanner.stopServer({ pid: 5000, port: 8765 });
-    expect(signal).toHaveBeenCalledExactlyOnceWith(5300, "SIGTERM");
-  }).pipe(Effect.provide(layer), Effect.provideService(PortScanner.ProcessGroupSignaler, signal));
-});
+    return Effect.gen(function* () {
+      const scanner = yield* PortScanner.PortDiscovery;
+      const target = { pid: 4242, port: 8765, threadId: ThreadId.make("thread-agent") };
+      expect(yield* scanner.scan()).toMatchObject([
+        { pid: 4242, port: 8765, sessionBound: "offered" },
+      ]);
+      const wrongThread = yield* scanner
+        .keepSessionBoundServer({ ...target, threadId: ThreadId.make("other"), keep: true })
+        .pipe(Effect.flip);
+      expect(wrongThread.reason).toBe("not-found");
+      yield* scanner.keepSessionBoundServer({ ...target, keep: true });
+      expect(yield* scanner.scan()).toMatchObject([{ pid: 4242, sessionBound: "kept" }]);
+      yield* scanner.keepSessionBoundServer({ ...target, keep: false });
+      expect(yield* scanner.scan()).toMatchObject([{ pid: 4242, sessionBound: "offered" }]);
+      yield* scanner.keepSessionBoundServer({ ...target, keep: true });
+      holder = "5000";
+      const stale = yield* scanner
+        .keepSessionBoundServer({ ...target, keep: true })
+        .pipe(Effect.flip);
+      expect(stale.reason).toBe("not-found");
+      expect(yield* scanner.scan()).toMatchObject([
+        { pid: 5000, port: 8765, sessionBound: "offered" },
+      ]);
+    }).pipe(Effect.provide(layer));
+  },
+);
 
 effectIt.effect.each(["linux", "darwin"] as const)(
   "attributes listeners to the agent thread in their environment on %s, after the agent exits",
@@ -776,7 +784,6 @@ effectIt.effect.each(["linux", "darwin"] as const)(
       ),
     );
 
-    const signal = makeMissingSignal();
     return Effect.gen(function* () {
       const scanner = yield* PortScanner.PortDiscovery;
       // Startup reads listeners once. With none marked, later scans stay idle.
@@ -804,11 +811,6 @@ effectIt.effect.each(["linux", "darwin"] as const)(
       expect(yield* scanner.scan()).toHaveLength(1);
       expect(environmentReads).toBe(2);
 
-      // Stop reads its target's environment again rather than trust the cache, and still finds it.
-      yield* scanner.stopServer({ pid: 4242, port: agentPort });
-      expect(signal).toHaveBeenCalledExactlyOnceWith(4242, "SIGTERM");
-      expect(environmentReads).toBe(3);
-
       lsofStdout = otherListener;
       expect(yield* scanner.scan()).toEqual([]);
       const lsofCallsAfterExit = lsofCalls;
@@ -823,7 +825,7 @@ effectIt.effect.each(["linux", "darwin"] as const)(
       expect(yield* scanner.scan()).toMatchObject([
         { port: agentPort, agent: { threadId: "thread-agent" } },
       ]);
-    }).pipe(Effect.provide(layer), Effect.provideService(PortScanner.ProcessGroupSignaler, signal));
+    }).pipe(Effect.provide(layer));
   },
 );
 
@@ -1013,8 +1015,7 @@ effectIt.effect.each(
       scanner.trackAgent();
       // A pinned session is never closed, so a pending provider update waits on it forever.
       expect(yield* scanner.hasAgentServerForThreads(new Set([thread]))).toBe(false);
-      // Windows scans list terminal servers only.
-      if (platform !== "win32") expect(yield* scanner.scan()).toEqual([]);
+      expect(yield* scanner.scan()).toEqual([]);
 
       listeners = [4500, 4600];
       if (platform === "win32") {
@@ -1046,113 +1047,6 @@ effectIt.effect.each(
       Effect.provide(layer),
       Effect.provideService(WindowsProcessEnvironment.NativeBinding, null),
       Effect.provideService(WindowsTcpListeners.NativeBinding, null),
-    );
-  },
-);
-
-effectIt.effect("stops only a job's own process group", () =>
-  Effect.sync(() => {
-    const serverPid = 100;
-    const launcherPid = 150;
-    const rows = [
-      { pid: 10, ppid: 1, pgid: 10 }, // `vp run dev`, whose job holds this server
-      { pid: 20, ppid: 10, pgid: 10 }, // the web dev server in the same job
-      { pid: serverPid, ppid: 10, pgid: 10 },
-      { pid: launcherPid, ppid: serverPid, pgid: 10 }, // Linux ProcessLauncher worker
-      { pid: 200, ppid: serverPid, pgid: 200 }, // direct agent CLI
-      { pid: 210, ppid: 200, pgid: 200 }, // a server it spawned without a group of its own
-      { pid: 250, ppid: launcherPid, pgid: 250 }, // launcher-spawned agent CLI (e.g. agy acp)
-      { pid: 260, ppid: 250, pgid: 250 }, // a server in the launcher-spawned agent CLI's group
-      { pid: 270, ppid: 250, pgid: 270 }, // a job started by the launcher-spawned agent CLI
-      { pid: 300, ppid: 200, pgid: 300 }, // agent tool shell
-      { pid: 400, ppid: 300, pgid: 400 }, // `npm run dev &`
-      { pid: 401, ppid: 400, pgid: 400 },
-      { pid: 500, ppid: serverPid, pgid: 500 }, // terminal shell
-      { pid: 600, ppid: 500, pgid: 600 }, // terminal job
-    ];
-    const table = new Map(rows.map((row) => [row.pid, row]));
-    expect(PortScanner.stoppableProcessGroup(table, 401, serverPid, launcherPid)).toBe(400);
-    expect(PortScanner.stoppableProcessGroup(table, 600, serverPid, launcherPid)).toBe(600);
-    expect(PortScanner.stoppableProcessGroup(table, 270, serverPid, launcherPid)).toBe(270);
-    for (const pid of [20, 150, 210, 250, 260, 500, 999]) {
-      expect(PortScanner.stoppableProcessGroup(table, pid, serverPid, launcherPid)).toBeNull();
-    }
-    // The tool shell is the command; its `npm run dev &` job only inherited the name.
-    const variables = new Map([
-      [200, new Map<string, string>()],
-      [300, new Map([["COMMAND", "a"]])],
-      [400, new Map([["COMMAND", "a"]])],
-    ]);
-    expect([...PortScanner.agentCommandsInGroup(variables, table.get(300)!)]).toEqual([
-      ["COMMAND", "a"],
-    ]);
-    expect(PortScanner.agentCommandsInGroup(variables, table.get(400)!).size).toBe(0);
-    expect(PortScanner.agentCommandsInGroup(variables, table.get(600)!).size).toBe(0);
-  }),
-);
-
-effectIt.effect(
-  "on macOS, a stop names the command in the leader's environment, not its parent's arguments",
-  () => {
-    const port = 43_127;
-    // macOS `ps -E` prints the environment after the arguments; plain `ps` prints only the arguments.
-    const command = (row: { command: string; env: string }, withEnvironment: boolean) =>
-      withEnvironment
-        ? `${row.command} PATH=/usr/bin ${PortScanner.AGENT_THREAD_ENV}=thread-a ${row.env}`.trim()
-        : row.command;
-    const leader = { command: "node server.js", env: "COMMAND=cmd-a" };
-    const parent = {
-      command: "/bin/bash -c set -m; COMMAND=cmd-a node server.js & wait",
-      env: "",
-    };
-    const layer = layerScanner.pipe(
-      Layer.provide(
-        Layer.mergeAll(
-          layerNoProc,
-          Layer.succeed(ProcessRunner.ProcessRunner, {
-            run: (input) => {
-              if (isLsofProbe(input)) {
-                return Effect.succeed(processOutput(`p4242\ncnode\nn127.0.0.1:${port}\n`));
-              }
-              if (input.args[0] === "-A") {
-                return Effect.succeed(
-                  processOutput(`4242 4300 4242\n4300 4200 4300\n4200 ${process.pid} 4200\n`),
-                );
-              }
-              const withEnvironment = input.args.includes("-E");
-              const withParent = input.args.includes("pid=,ppid=,pgid=,command=");
-              return Effect.succeed(
-                processOutput(
-                  `  4242${withParent ? " 4300 4242" : ""} ${command(leader, withEnvironment)}\n` +
-                    `  4300${withParent ? " 4200 4300" : ""} ${command(parent, withEnvironment)}\n`,
-                ),
-              );
-            },
-          }),
-          Layer.succeed(HostProcess.Platform, "darwin"),
-          FetchHttpClient.layer,
-        ),
-      ),
-    );
-
-    const signal = makeMissingSignal();
-    return Effect.gen(function* () {
-      const scanner = yield* PortScanner.PortDiscovery;
-      scanner.trackAgent();
-      const stops: string[] = [];
-      yield* scanner.watchAgentCommandStops({
-        variable: "COMMAND",
-        onStop: (stopped) => Effect.sync(() => stops.push(stopped)),
-        onStopAbandoned: () => Effect.void,
-      });
-      expect(yield* scanner.scan()).toMatchObject([{ pid: 4242, agent: { threadId: "thread-a" } }]);
-      yield* scanner.stopServer({ pid: 4242, port });
-      expect(signal).toHaveBeenCalledExactlyOnceWith(4242, "SIGTERM");
-      expect(stops).toEqual(["cmd-a"]);
-    }).pipe(
-      Effect.scoped,
-      Effect.provide(layer),
-      Effect.provideService(PortScanner.ProcessGroupSignaler, signal),
     );
   },
 );

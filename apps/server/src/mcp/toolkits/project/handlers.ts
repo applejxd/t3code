@@ -25,6 +25,8 @@ import { OrchestratorRuntimeModeAboveCeilingError } from "../../../orchestration
 import { outputRequestProblem } from "../../../orchestration-v2/runOutput.ts";
 import { runOutcome } from "../../../orchestration-v2/RestartBackgroundNote.ts";
 import * as ThreadImportService from "../../../orchestration-v2/ThreadImportService.ts";
+import * as ManagedServices from "../../../devServices/ManagedServices.ts";
+import { assertNotLinked } from "../../linkOrigin.ts";
 import * as ThreadLaunch from "../../../orchestration-v2/ThreadLaunchService.ts";
 import * as HandoffImport from "../../../peer/handoff/HandoffImport.ts";
 import { resolveTarget } from "../../../pullRequest/pullRequestTarget.ts";
@@ -58,6 +60,7 @@ import { firstLineTitle } from "../../firstLineTitle.ts";
 import * as PeerForwarding from "../../../peer/PeerForwarding.ts";
 import * as SpawnGroup from "../../spawnGroup.ts";
 import {
+  assertFullAccess,
   launchCommandId,
   loadCaller,
   newCommandId,
@@ -727,7 +730,46 @@ const launchesThread = McpToolAccess.startsThreads(
   "stamped",
 );
 
+const serviceCaller = Effect.fn("ProjectToolkit.serviceCaller")(function* () {
+  const caller = yield* readCaller();
+  yield* assertNotLinked(caller, "manage this environment's services");
+  const scope = yield* McpInvocationContext.requireThreadScope(caller.scope, "This tool");
+  const services = yield* Effect.serviceOption(ManagedServices.ManagedServices);
+  if (Option.isNone(services)) return yield* unavailable();
+  return { caller, threadId: scope.thread.threadId, services: services.value };
+});
+
 export const layer = McpToolAccess.toLayer(ProjectToolkit, {
+  t3_service_start: McpToolAccess.actsAsCaller(({ launch }) =>
+    Effect.gen(function* () {
+      const { caller, threadId, services } = yield* serviceCaller();
+      if (launch.kind === "script") {
+        yield* assertFullAccess(caller, "Starting a saved script requires Full access.");
+      }
+      return yield* services
+        .start({ threadId, launch })
+        .pipe(
+          Effect.mapError(
+            (error) =>
+              new OrchestratorMcpFailure({ code: "invalid_request", message: error.message }),
+          ),
+        );
+    }),
+  ),
+  t3_service_stop: McpToolAccess.actsAsCaller(({ id }) =>
+    Effect.gen(function* () {
+      const { threadId, services } = yield* serviceCaller();
+      yield* services
+        .stop({ id, threadId })
+        .pipe(
+          Effect.mapError(
+            (error) =>
+              new OrchestratorMcpFailure({ code: "invalid_request", message: error.message }),
+          ),
+        );
+      return {};
+    }),
+  ),
   t3_thread_launch: McpToolAccess.afterForwarding(
     launchesThread,
     (input, environmentId, launched) =>

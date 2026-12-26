@@ -10718,6 +10718,15 @@
       "v": "v"
     }
   ],
+  "43193905d927f8dd": "Could not update managed service",
+  "e9e4b5e13443c33b": "Managed servers",
+  "00d7f976731bda5d": "Starting server…",
+  "5259af5f13819e98": "Run this command on the environment host?",
+  "11a35aceec3757d7": "Approve and start",
+  "ecb4aa1c5c52cdd4": "Could not update session-bound server",
+  "84ed1eb99b3e9b37": "This server stops when the agent session ends. Your choice syncs across devices.",
+  "eac695c08c804689": "Undo keep running",
+  "8b7bedb683b617d4": "Keep running",
   "3237699bd13dd4bb": "Stop subagent",
   "075398ac562d74b0": "Disconnect agent session",
   "dc702d4d869058ac": ["Could not add ", ["name"]],
@@ -10734,14 +10743,12 @@
   "562eeedc0de805fe": "No other repositories",
   "261dc1d79b08bab9": ["Could not forward port ", ["port"]],
   "b59db11faa0ed7ac": "Unable to open preview",
-  "db2ab9179ba7afa9": "Could not stop server",
   "09592a930d28bb13": "Servers",
   "df16ec348abc57fe": ["Forwarded to :", ["port"]],
   "7e061a21f32d4640": "Agent",
   "96dbbbeda9fe9308": "Terminal",
   "934e34d29c3f289b": ["Stop forwarding localhost:", ["port"]],
   "91c91cc1064bd723": ["Forward localhost:", ["port"], " to this machine"],
-  "09756246b4f00416": ["Stop localhost:", ["port"]],
   "e6724ed783ed298b": [
     "Open in the browser panel. ",
     {

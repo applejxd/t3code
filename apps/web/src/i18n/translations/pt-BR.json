@@ -10919,6 +10919,15 @@
       "v": "v"
     }
   ],
+  "43193905d927f8dd": "Não foi possível atualizar o serviço gerenciado",
+  "e9e4b5e13443c33b": "Servidores gerenciados",
+  "00d7f976731bda5d": "Iniciando servidor…",
+  "5259af5f13819e98": "Executar este comando no host do ambiente?",
+  "11a35aceec3757d7": "Aprovar e iniciar",
+  "ecb4aa1c5c52cdd4": "Não foi possível atualizar o servidor vinculado à sessão",
+  "84ed1eb99b3e9b37": "Este servidor para quando a sessão do agente termina. Sua escolha é sincronizada entre dispositivos.",
+  "eac695c08c804689": "Desfazer manter em execução",
+  "8b7bedb683b617d4": "Manter em execução",
   "3237699bd13dd4bb": "Parar subagente",
   "075398ac562d74b0": "Desconectar a sessão do agente",
   "dc702d4d869058ac": ["Não foi possível adicionar ", ["name"]],
@@ -10935,14 +10944,12 @@
   "562eeedc0de805fe": "Nenhum outro repositório",
   "261dc1d79b08bab9": ["Não foi possível encaminhar a porta ", ["port"]],
   "b59db11faa0ed7ac": "Não foi possível abrir a pré-visualização",
-  "db2ab9179ba7afa9": "Não foi possível parar o servidor",
   "09592a930d28bb13": "Servidores",
   "df16ec348abc57fe": ["Encaminhada para :", ["port"]],
   "7e061a21f32d4640": "Agente",
   "96dbbbeda9fe9308": "Terminal",
   "934e34d29c3f289b": ["Parar de encaminhar localhost:", ["port"]],
   "91c91cc1064bd723": ["Encaminhar localhost:", ["port"], " para esta máquina"],
-  "09756246b4f00416": ["Parar localhost:", ["port"]],
   "e6724ed783ed298b": [
     "Abrir no painel do navegador. ",
     {

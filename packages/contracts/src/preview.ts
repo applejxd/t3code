@@ -348,6 +348,8 @@ export const DiscoveredLocalServer = Schema.Struct({
   ),
   /** Started by the thread's agent. Older servers omit it. */
   agent: Schema.optionalKey(Schema.NullOr(Schema.Struct({ threadId: ThreadId }))),
+  /** 未管理プロセスの手動選択。サービス所有権も停止権限も付与しない。 */
+  sessionBound: Schema.optionalKey(Schema.Literals(["offered", "kept"])),
 });
 export type DiscoveredLocalServer = typeof DiscoveredLocalServer.Type;
 
@@ -356,6 +358,12 @@ export const PreviewStopLocalServerInput = Schema.Struct({
   port: LocalServerPort,
 });
 export type PreviewStopLocalServerInput = typeof PreviewStopLocalServerInput.Type;
+export const PreviewKeepSessionBoundServerInput = Schema.Struct({
+  ...PreviewStopLocalServerInput.fields,
+  threadId: ThreadId,
+  keep: Schema.Boolean,
+});
+export type PreviewKeepSessionBoundServerInput = typeof PreviewKeepSessionBoundServerInput.Type;
 
 export class PreviewStopLocalServerError extends Schema.TaggedError<PreviewStopLocalServerError>()(
   "PreviewStopLocalServerError",
@@ -371,9 +379,84 @@ export class PreviewStopLocalServerError extends Schema.TaggedError<PreviewStopL
       case "shared-group":
         return "This server shares a process group with T3 Code, an agent, or a terminal shell, so it can't be stopped on its own.";
       case "unsupported":
-        return "Stopping servers is not supported on this environment's platform.";
+        return "Only T3-managed services can be stopped.";
       case "signal-failed":
         return "The server's processes could not be signaled.";
+    }
+  }
+}
+
+const managedServiceId = Schema.String.check(Schema.isUUID());
+const managedServiceCommand = TrimmedNonEmptyString.check(Schema.isMaxLength(4096));
+export const ManagedServiceLaunch = Schema.Union([
+  Schema.Struct({ kind: Schema.Literal("script"), scriptId: TrimmedNonEmptyString }),
+  Schema.Struct({ kind: Schema.Literal("ad-hoc"), command: managedServiceCommand }),
+]);
+export type ManagedServiceLaunch = typeof ManagedServiceLaunch.Type;
+export const ManagedServiceStartInput = Schema.Struct({
+  threadId: ThreadId,
+  launch: ManagedServiceLaunch,
+});
+export type ManagedServiceStartInput = typeof ManagedServiceStartInput.Type;
+export const ManagedServiceThread = Schema.Struct({ threadId: ThreadId });
+export const ManagedServiceTarget = Schema.Struct({ threadId: ThreadId, id: managedServiceId });
+export const ManagedServiceDecision = Schema.Struct({
+  ...ManagedServiceTarget.fields,
+  approved: Schema.Boolean,
+});
+export const ManagedServiceStartResult = Schema.Struct({
+  id: managedServiceId,
+  status: Schema.Literals(["approval-required", "running"]),
+});
+export type ManagedServiceTarget = typeof ManagedServiceTarget.Type;
+export type ManagedServiceDecision = typeof ManagedServiceDecision.Type;
+export type ManagedServiceStartResult = typeof ManagedServiceStartResult.Type;
+export const ManagedServiceSnapshot = Schema.Struct({
+  services: Schema.Array(
+    Schema.Struct({
+      id: managedServiceId,
+      name: Schema.String,
+      status: Schema.Literals(["starting", "running"]),
+    }),
+  ),
+  approvals: Schema.Array(
+    Schema.Struct({
+      id: managedServiceId,
+      cwd: Schema.String,
+      command: managedServiceCommand,
+    }),
+  ),
+});
+export type ManagedServiceSnapshot = typeof ManagedServiceSnapshot.Type;
+
+export class ManagedServiceError extends Schema.TaggedError<ManagedServiceError>()(
+  "ManagedServiceError",
+  {
+    reason: Schema.Literals([
+      "unavailable",
+      "not-found",
+      "limit",
+      "start-failed",
+      "cleanup",
+      "script-denied",
+    ]),
+    cause: Schema.optional(Schema.Defect()),
+  },
+) {
+  override get message() {
+    switch (this.reason) {
+      case "unavailable":
+        return "The thread or its workspace changed or is not available.";
+      case "not-found":
+        return "This service or approval request is no longer available.";
+      case "limit":
+        return "Too many services or pending approvals. Stop or dismiss one first.";
+      case "start-failed":
+        return "The managed service failed to start or stopped during startup.";
+      case "cleanup":
+        return "The workspace is being cleaned up. Try again when cleanup finishes.";
+      case "script-denied":
+        return "Starting a saved script requires a live Full access thread and a saved script ID.";
     }
   }
 }

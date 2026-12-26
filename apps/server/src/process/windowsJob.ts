@@ -58,6 +58,39 @@ const callWithBuffers = (funcName: string, handle: bigint, buffers: ReadonlyArra
   return written.map((bytes) => Buffer.from(bytes));
 };
 
+// KILL_ON_JOB_CLOSE は監督プロセスが停止・異常終了した際にも子孫を残さない。
+export function containWaitingWindowsProcess(pid: number): (() => void) | undefined {
+  const job = call("CreateJobObjectW", [0n, 0n], true) as bigint;
+  if (job === 0n) return undefined;
+  const close = () => {
+    call("CloseHandle", [job], false);
+  };
+  let contained = false;
+  try {
+    const limits = Buffer.alloc(144);
+    limits.writeUInt32LE(0x2000, 16);
+    const { DataType, load } = loadFfi();
+    const configured = load({
+      library: KERNEL32,
+      funcName: "SetInformationJobObject",
+      retType: DataType.I32,
+      paramsType: [DataType.BigInt, DataType.U32, DataType.U8Array, DataType.U32],
+      paramsValue: [job, 9, limits, limits.length],
+    });
+    if (configured === 0) return undefined;
+    const process = openProcess(pid);
+    if (process === 0n) return undefined;
+    try {
+      contained = assign(job, process);
+    } finally {
+      call("CloseHandle", [process], false);
+    }
+    return contained ? close : undefined;
+  } finally {
+    if (!contained) close();
+  }
+}
+
 const openProcess = (pid: number) =>
   call(
     "OpenProcess",

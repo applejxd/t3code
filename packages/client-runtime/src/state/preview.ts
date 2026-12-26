@@ -100,6 +100,23 @@ export function createPreviewEnvironmentAtoms<R, E>(
       tag: WS_METHODS.previewReportProfiles,
       concurrency: { mode: "latest", key: ({ environmentId }) => environmentId },
     }),
+    keepSessionBoundServer: createEnvironmentRpcCommand(runtime, {
+      label: "environment-data:preview:keep-session-bound-server",
+      tag: WS_METHODS.previewKeepSessionBoundServer,
+    }),
+    managedServices: createEnvironmentRpcSubscriptionAtomFamily(runtime, {
+      label: "environment-data:preview:managed-services",
+      tag: WS_METHODS.subscribeManagedServices,
+      idleTtlMs: 0,
+    }),
+    decideManagedService: createEnvironmentRpcCommand(runtime, {
+      label: "environment-data:preview:decide-managed-service",
+      tag: WS_METHODS.managedServiceDecide,
+    }),
+    stopManagedService: createEnvironmentRpcCommand(runtime, {
+      label: "environment-data:preview:stop-managed-service",
+      tag: WS_METHODS.managedServiceStop,
+    }),
     stopLocalServer: createEnvironmentRpcCommand(runtime, {
       label: "environment-data:preview:stop-local-server",
       tag: WS_METHODS.previewStopLocalServer,

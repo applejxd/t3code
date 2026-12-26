@@ -2040,7 +2040,6 @@ function readCodexProtocolPath(value: unknown, ...path: ReadonlyArray<string>): 
 }
 
 /** Codex sets this on every command it starts, to that command's item id. */
-const CODEX_COMMAND_ITEM_ENV = "CODEX_TOOL_CALL_ID";
 const CODEX_THREAD_ENV_CONFIG_KEY = `shell_environment_policy.set.${PortScanner.AGENT_THREAD_ENV}`;
 
 /**
@@ -2297,7 +2296,6 @@ export const createCodexAdapter = Effect.fn("CodexAdapter.createCodexAdapter")(f
   const fileSystem = yield* FileSystem.FileSystem;
   const hostEnvironment = yield* HostProcess.Environment;
   const idAllocator = yield* IdAllocator.IdAllocatorV2;
-  const portDiscovery = yield* PortScanner.PortDiscovery;
   const serverConfig = yield* ServerConfig;
   const homeLayout = yield* resolveCodexHomeLayout(config);
 
@@ -2337,7 +2335,6 @@ export const createCodexAdapter = Effect.fn("CodexAdapter.createCodexAdapter")(f
     serverConfig,
     sampleUsage: yield* CodexSampleUsage.CodexSampleUsage,
     continuationRequests,
-    watchCommandStops: portDiscovery.watchAgentCommandStops,
     ...hooks,
     ...(viewedIdlePolicy ? { viewedIdlePolicy } : {}),
   });
@@ -2368,8 +2365,6 @@ export interface CodexAdapterOptions {
       request: ProviderContinuationRequests.ProviderContinuationRequest,
     ) => Effect.Effect<void>;
   };
-  /** Omitting this reports a command the user stopped as one that finished by itself. */
-  readonly watchCommandStops?: PortScanner.PortDiscovery["Service"]["watchAgentCommandStops"];
 }
 
 export const makeCodexAdapter = Effect.fn("makeCodexAdapter")(function* (
@@ -2777,26 +2772,6 @@ export const makeCodexAdapter = Effect.fn("makeCodexAdapter")(function* (
           new Map<string, Map<string, CodexDynamicToolItem>>(),
         );
         const interruptingNativeTurns = yield* Ref.make(new Set<string>());
-        // Running commands the user is stopping outside a turn interrupt; their exit wakes nobody.
-        const userStoppedCommandItemIds = yield* Ref.make(new Set<string>());
-        if (adapterOptions.watchCommandStops !== undefined) {
-          yield* adapterOptions.watchCommandStops({
-            variable: CODEX_COMMAND_ITEM_ENV,
-            onStop: Effect.fn("CodexAdapter.onCommandStop")(function* (itemId) {
-              const running = yield* Ref.get(runningCommandItemsByTurn);
-              if (![...running.values()].some((items) => items.has(itemId))) return;
-              yield* Ref.update(userStoppedCommandItemIds, (current) =>
-                new Set(current).add(itemId),
-              );
-            }),
-            onStopAbandoned: (itemId) =>
-              Ref.update(userStoppedCommandItemIds, (current) => {
-                const updated = new Set(current);
-                updated.delete(itemId);
-                return updated;
-              }),
-          });
-        }
         // Commands settled as cancelled, by turn, while their item/completed may still arrive.
         const unknownOutcomeCommandItemsByTurn = yield* Ref.make(new Map<string, Set<string>>());
         const terminalizedNonCompletedNativeTurns = yield* Ref.make(new Set<string>());
@@ -6705,10 +6680,6 @@ export const makeCodexAdapter = Effect.fn("makeCodexAdapter")(function* (
             if (payload.item.type === "commandExecution") {
               // Other tools can retain the context after thread closure.
               if (context.closedCommandItemIds?.has(payload.item.id)) return;
-              const userStopped = yield* Ref.modify(userStoppedCommandItemIds, (current) => {
-                const updated = new Set(current);
-                return [updated.delete(payload.item.id), updated] as const;
-              });
               // Its run stopped listening once the command settled, so the result is session-scoped.
               const settledUnknown = yield* Ref.modify(
                 unknownOutcomeCommandItemsByTurn,
@@ -6738,7 +6709,6 @@ export const makeCodexAdapter = Effect.fn("makeCodexAdapter")(function* (
                   settled &&
                   context.subagent === null &&
                   continuationRequests !== undefined &&
-                  !userStopped &&
                   !(yield* Ref.get(interruptingNativeTurns)).has(payload.turnId)
                 ) {
                   const alreadyOffered = yield* Ref.modify(
