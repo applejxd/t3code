@@ -10844,6 +10844,15 @@
       "v": "v"
     }
   ],
+  "43193905d927f8dd": "Det gick inte att uppdatera den hanterade tjänsten",
+  "e9e4b5e13443c33b": "Hanterade servrar",
+  "00d7f976731bda5d": "Startar servern…",
+  "5259af5f13819e98": "Köra det här kommandot på miljöns värd?",
+  "11a35aceec3757d7": "Godkänn och starta",
+  "ecb4aa1c5c52cdd4": "Det gick inte att uppdatera den sessionsbundna servern",
+  "84ed1eb99b3e9b37": "Servern stoppas när agentsessionen avslutas. Ditt val synkroniseras mellan enheter.",
+  "eac695c08c804689": "Ångra fortsatt körning",
+  "8b7bedb683b617d4": "Låt köra vidare",
   "3237699bd13dd4bb": "Stoppa subagent",
   "075398ac562d74b0": "Koppla från agentsession",
   "dc702d4d869058ac": ["Det gick inte att lägga till ", ["name"]],
@@ -10860,14 +10869,12 @@
   "562eeedc0de805fe": "Inga andra repon",
   "261dc1d79b08bab9": ["Kunde inte vidarebefordra port ", ["port"]],
   "b59db11faa0ed7ac": "Det gick inte att öppna förhandsvisningen",
-  "db2ab9179ba7afa9": "Kunde inte stoppa servern",
   "09592a930d28bb13": "Servrar",
   "df16ec348abc57fe": ["Vidarebefordrad till :", ["port"]],
   "7e061a21f32d4640": "Agent",
   "96dbbbeda9fe9308": "Terminal",
   "934e34d29c3f289b": ["Sluta vidarebefordra localhost:", ["port"]],
   "91c91cc1064bd723": ["Vidarebefordra localhost:", ["port"], " till den här datorn"],
-  "09756246b4f00416": ["Stoppa localhost:", ["port"]],
   "e6724ed783ed298b": [
     "Öppna i webbläsarpanelen. ",
     {

@@ -10875,6 +10875,15 @@
       "v": "v"
     }
   ],
+  "43193905d927f8dd": "No se pudo actualizar el servicio gestionado",
+  "e9e4b5e13443c33b": "Servidores gestionados",
+  "00d7f976731bda5d": "Iniciando servidor…",
+  "5259af5f13819e98": "¿Ejecutar este comando en el host del entorno?",
+  "11a35aceec3757d7": "Aprobar e iniciar",
+  "ecb4aa1c5c52cdd4": "No se pudo actualizar el servidor vinculado a la sesión",
+  "84ed1eb99b3e9b37": "Este servidor se detiene al terminar la sesión del agente. Tu elección se sincroniza entre dispositivos.",
+  "eac695c08c804689": "Deshacer mantener en ejecución",
+  "8b7bedb683b617d4": "Mantener en ejecución",
   "3237699bd13dd4bb": "Detener subagente",
   "075398ac562d74b0": "Desconectar la sesión del agente",
   "dc702d4d869058ac": ["No se pudo añadir ", ["name"]],
@@ -10891,14 +10900,12 @@
   "562eeedc0de805fe": "No hay otros repositorios",
   "261dc1d79b08bab9": ["No se pudo reenviar el puerto ", ["port"]],
   "b59db11faa0ed7ac": "No se puede abrir la vista previa",
-  "db2ab9179ba7afa9": "No se pudo detener el servidor",
   "09592a930d28bb13": "Servidores",
   "df16ec348abc57fe": ["Reenviado a :", ["port"]],
   "7e061a21f32d4640": "Agente",
   "96dbbbeda9fe9308": "Terminal",
   "934e34d29c3f289b": ["Dejar de reenviar localhost:", ["port"]],
   "91c91cc1064bd723": ["Reenviar localhost:", ["port"], " a este equipo"],
-  "09756246b4f00416": ["Detener localhost:", ["port"]],
   "e6724ed783ed298b": [
     "Abrir en el panel del navegador. ",
     {

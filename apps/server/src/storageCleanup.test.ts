@@ -11,7 +11,8 @@ import * as Layer from "effect/Layer";
 import * as Option from "effect/Option";
 import * as Path from "effect/Path";
 import type * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
-import type * as Scope from "effect/Scope";
+import * as Scope from "effect/Scope";
+import * as Exit from "effect/Exit";
 import * as Stream from "effect/Stream";
 import { TestClock } from "effect/testing";
 import * as SqlClient from "effect/sql/SqlClient";
@@ -34,6 +35,7 @@ import * as GitManager from "./git/GitManager.ts";
 import * as GitWorkflowService from "./git/GitWorkflowService.ts";
 import * as Settings from "./serverSettings.ts";
 import * as PendingSettleScripts from "./orchestration-v2/PendingSettleScripts.ts";
+import * as ServiceWorkspaceGuard from "./devServices/ServiceWorkspaceGuard.ts";
 import * as ProjectionStore from "./orchestration-v2/ProjectionStore.ts";
 import * as ProviderSessionManager from "./orchestration-v2/ProviderSessionManager.ts";
 import * as ProjectStore from "./orchestration-v2/ProjectStore.ts";
@@ -370,7 +372,9 @@ const cleanupFixture = (
     };
     let events: Stream.Stream<OrchestrationV2DomainEvent> = Stream.empty;
     const activated = yield* Deferred.make<void>();
-    const context = yield* Layer.build(StorageCleanup.layer).pipe(
+    const context = yield* Layer.build(
+      StorageCleanup.layer.pipe(Layer.provideMerge(ServiceWorkspaceGuard.layer)),
+    ).pipe(
       Effect.provideService(GitVcsDriver.GitVcsDriver, {
         ...git,
         execute: (input) =>
@@ -555,6 +559,7 @@ const cleanupFixture = (
     );
     return {
       service: Context.get(context, StorageCleanup.StorageCleanup),
+      serviceGuard: Context.get(context, ServiceWorkspaceGuard.ServiceWorkspaceGuard),
       repo,
       setTaskFolders: (service: typeof taskFolders) => {
         taskFolders = service;
@@ -2763,6 +2768,35 @@ describe("orphan worktree reports", () => {
           );
         }),
       ),
+  );
+
+  it.live("rechecks a managed service reservation before deleting a worktree", () =>
+    runCleanupTest(
+      Effect.gen(function* () {
+        const fixture = yield* cleanupFixture();
+        const scope = yield* Scope.fork(yield* Scope.Scope);
+        let acquired = false;
+        fixture.setOnLiveCheck(
+          fixture.serviceGuard.reserve(scope, "service", [fixture.worktree]).pipe(
+            Effect.tap((reserved) =>
+              Effect.sync(() => {
+                acquired = reserved;
+              }),
+            ),
+            Effect.asVoid,
+          ),
+        );
+        fixture.setOpenSessionCwd(fixture.worktree);
+        fixture.setSessionLive(false);
+        const retained = yield* fixture.service.runNow;
+        expect(acquired).toBe(true);
+        expect(retained.entries[0]).toMatchObject({ outcome: "kept" });
+        expect(yield* fixture.fs.exists(fixture.worktree)).toBe(true);
+        yield* Scope.close(scope, Exit.void);
+        fixture.setOnLiveCheck(Effect.void);
+        expect((yield* fixture.service.runNow).entries[0]).toMatchObject({ outcome: "removed" });
+      }),
+    ),
   );
 
   it.live("keeps a worktree while its thread's settle script is queued", () =>

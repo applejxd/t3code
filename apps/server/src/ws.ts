@@ -63,6 +63,7 @@ import {
   ClientSurface,
   ClientWebDeployment,
   type DiscoveredLocalServerList,
+  PreviewStopLocalServerError,
   type EditorId,
   type ExecutionEnvironmentCapabilities,
   type FileManagerRevealKind,
@@ -269,6 +270,7 @@ import {
 import { parseBase64DataUrl } from "./imageMime.ts";
 import { deletePendingAttachment, issueAttachmentUploadUrl } from "./assets/AttachmentUpload.ts";
 import { issueWorkspaceFileUploadUrl } from "./workspace/WorkspaceFileUpload.ts";
+import * as ManagedServices from "./devServices/ManagedServices.ts";
 import * as PortScanner from "./preview/PortScanner.ts";
 import * as WorkspaceEntries from "./workspace/WorkspaceEntries.ts";
 import * as WorkspaceFolders from "./workspace/WorkspaceFolders.ts";
@@ -3422,6 +3424,7 @@ const layerWsRpc = (
         const vcsStatusBroadcaster = yield* VcsStatusBroadcaster.VcsStatusBroadcaster;
         const previewManager = yield* PreviewManager.PreviewManager;
         const portDiscovery = yield* PortScanner.PortDiscovery;
+        const managedServices = yield* ManagedServices.ManagedServices;
         const providerRegistry = yield* ProviderRegistry.ProviderRegistry;
         const providerInstances = yield* ProviderInstanceRegistry.ProviderInstanceRegistry;
         const acpRegistryCatalog = yield* AcpRegistrySupport.AcpRegistryCatalog;
@@ -5022,7 +5025,15 @@ const layerWsRpc = (
           [WS_METHODS.deviceDetail]: (input) => deviceService.detail(input),
           [WS_METHODS.deviceAction]: (input) => deviceService.action(input),
           [WS_METHODS.subscribeDeviceState]: (_input) => DeviceService.stateStream(deviceService),
-          [WS_METHODS.previewStopLocalServer]: (input) => portDiscovery.stopServer(input),
+          [WS_METHODS.previewStopLocalServer]: () =>
+            Effect.fail(new PreviewStopLocalServerError({ reason: "unsupported" })),
+          [WS_METHODS.previewKeepSessionBoundServer]: (input) =>
+            portDiscovery.keepSessionBoundServer(input),
+          [WS_METHODS.managedServiceStart]: (input) => managedServices.start(input),
+          [WS_METHODS.managedServiceDecide]: (input) => managedServices.decide(input),
+          [WS_METHODS.managedServiceStop]: (input) => managedServices.stop(input),
+          [WS_METHODS.subscribeManagedServices]: ({ threadId }) =>
+            managedServices.subscribe(threadId),
           [WS_METHODS.subscribeDiscoveredLocalServers]: (input) =>
             Stream.callback<DiscoveredLocalServerList>((queue) =>
               Effect.gen(function* () {

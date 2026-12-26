@@ -128,6 +128,7 @@ model.
   there is and is taken as the person's answer.
   What those files go on to run, such as a package script or a file they source, is not part of
   the digest, so an approval is for the named files and not for everything the push executes.
+- **管理サーバの起動承認（fork B1）。** `t3_service_start` は外部 MCP クライアントとリンク由来の呼び出しを拒否する。保存済みスクリプトは Full access の実行中スレッドから ID で指定し、サーバが現行設定を再解決する。アドホックコマンドは承認要求だけを作り、`terminal:operate` を持つクライアントの RPC だけが一回限りの決定を送れる。決定にはコマンドもパスも含まず、サーバが提示した内容と作業場所を照合する。未管理ポートの検出・表示・継続マークはプロセスの停止権限にならない。
 - **Peer-link client pairing.** Only a full-access peer link may mint a one-time client pairing on
   the linked environment (since full-access agents can already run `t3 auth pairing create`). The
   linked side enforces this itself, and the operation stays a human-triggered RPC/HTTP route rather

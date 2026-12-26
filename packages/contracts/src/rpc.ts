@@ -376,6 +376,14 @@ import {
   PreviewReportProfilesInput,
   PreviewStopLocalServerError,
   PreviewStopLocalServerInput,
+  PreviewKeepSessionBoundServerInput,
+  ManagedServiceDecision,
+  ManagedServiceError,
+  ManagedServiceSnapshot,
+  ManagedServiceStartInput,
+  ManagedServiceStartResult,
+  ManagedServiceTarget,
+  ManagedServiceThread,
   PreviewOpenInput,
   PreviewReportStatusInput,
   PreviewResizeInput,
@@ -637,6 +645,10 @@ export const WS_METHODS = {
   previewReportProfiles: "preview.reportProfiles",
   previewReportStatus: "preview.reportStatus",
   previewStopLocalServer: "preview.stopLocalServer",
+  previewKeepSessionBoundServer: "preview.keepSessionBoundServer",
+  managedServiceStart: "managedService.start",
+  managedServiceDecide: "managedService.decide",
+  managedServiceStop: "managedService.stop",
 
   deviceConfigure: "device.configure",
   deviceList: "device.list",
@@ -817,6 +829,7 @@ export const WS_METHODS = {
   subscribePreviewEvents: "subscribePreviewEvents",
   subscribeHtmlPreviewTheme: "subscribeHtmlPreviewTheme",
   subscribeDiscoveredLocalServers: "subscribeDiscoveredLocalServers",
+  subscribeManagedServices: "subscribeManagedServices",
   subscribeDeviceState: "subscribeDeviceState",
   subscribeServerConfig: "subscribeServerConfig",
   subscribeServerLifecycle: "subscribeServerLifecycle",
@@ -2300,6 +2313,31 @@ const WsPreviewStopLocalServerRpc = Rpc.make(WS_METHODS.previewStopLocalServer, 
   error: Schema.Union([PreviewStopLocalServerError, EnvironmentAuthorizationError]),
 });
 
+const WsPreviewKeepSessionBoundServer = Rpc.make(WS_METHODS.previewKeepSessionBoundServer, {
+  payload: PreviewKeepSessionBoundServerInput,
+  error: Schema.Union([PreviewStopLocalServerError, EnvironmentAuthorizationError]),
+});
+
+const WsManagedServiceStart = Rpc.make(WS_METHODS.managedServiceStart, {
+  payload: ManagedServiceStartInput,
+  success: ManagedServiceStartResult,
+  error: Schema.Union([ManagedServiceError, EnvironmentAuthorizationError]),
+});
+const WsManagedServiceDecide = Rpc.make(WS_METHODS.managedServiceDecide, {
+  payload: ManagedServiceDecision,
+  error: Schema.Union([ManagedServiceError, EnvironmentAuthorizationError]),
+});
+const WsManagedServiceStop = Rpc.make(WS_METHODS.managedServiceStop, {
+  payload: ManagedServiceTarget,
+  error: Schema.Union([ManagedServiceError, EnvironmentAuthorizationError]),
+});
+const WsSubscribeManagedServices = Rpc.make(WS_METHODS.subscribeManagedServices, {
+  payload: ManagedServiceThread,
+  success: ManagedServiceSnapshot,
+  error: EnvironmentAuthorizationError,
+  stream: true,
+});
+
 const WsSubscribeDiscoveredLocalServersRpc = Rpc.make(WS_METHODS.subscribeDiscoveredLocalServers, {
   payload: Schema.Struct({
     configuredUrls: Schema.optional(ConfiguredLocalServerUrls),
@@ -3033,6 +3071,11 @@ export const WsRpcGroup = RpcGroup.make(
   WsSubscribePreviewEventsRpc,
   WsSubscribeHtmlPreviewThemeRpc,
   WsPreviewStopLocalServerRpc,
+  WsPreviewKeepSessionBoundServer,
+  WsManagedServiceStart,
+  WsManagedServiceDecide,
+  WsManagedServiceStop,
+  WsSubscribeManagedServices,
   WsSubscribeDiscoveredLocalServersRpc,
   WsDeviceConfigureRpc,
   WsDeviceListRpc,

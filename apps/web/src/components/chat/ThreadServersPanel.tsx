@@ -15,7 +15,7 @@ import {
 import { isLoopbackHost } from "@t3tools/shared/preview";
 import { useMessages, T, useGT, Var } from "gt-react";
 
-import { CableIcon, GlobeIcon, SquareIcon, ChevronDownIcon, ChevronUpIcon } from "lucide-react";
+import { CableIcon, GlobeIcon, ChevronDownIcon, ChevronUpIcon } from "lucide-react";
 import { type MouseEvent, useState } from "react";
 
 import {
@@ -39,10 +39,12 @@ import { previewEnvironment } from "../../state/preview";
 import { useEnvironmentScope } from "../../state/session";
 import { useAtomCommand } from "../../state/use-atom-command";
 import { openDiscoveredPort } from "../preview/openDiscoveredPort";
+import { Button } from "../ui/button";
 import { Spinner } from "../ui/spinner";
 import { stackedThreadToast, toastManager } from "../ui/toast";
 import { Tooltip, TooltipPopup, TooltipProvider, TooltipTrigger } from "../ui/tooltip";
 import { SharedTooltipTrigger } from "../ui/shared-tooltip";
+import { ManagedServicesPanel } from "./ManagedServicesPanel";
 import { ThreadDetailsControl } from "./ThreadDetailsControl";
 import { ThreadDetailsSection } from "./ThreadDetailsSection";
 import { THREAD_DETAILS_PANEL_ICON_CLASS } from "./threadDetailsPanelStyles";
@@ -61,6 +63,7 @@ export function ThreadServersPanel(props: ThreadServersPanelProps) {
   return (
     // Adjacent rows share the hover delay, so the next row's tooltip opens at once.
     <TooltipProvider>
+      <ManagedServicesPanel key={`managed:${props.environmentId}:${props.threadId}`} {...props} />
       <ThreadServersList key={`${props.environmentId}:${props.threadId}`} {...props} />
     </TooltipProvider>
   );
@@ -71,11 +74,7 @@ function ThreadServersList(props: ThreadServersPanelProps) {
   const gt = useGT();
   const servers = useThreadDiscoveredPorts(props);
   const canOpen = useEnvironmentScope(props.environmentId, AuthPreviewOperateScope);
-  const canStop = useAtomValue(
-    previewEnvironment.stopLocalServer.permissionAtom(props.environmentId),
-  );
   const environment = useEnvironment(props.environmentId);
-  const supportsStop = environment?.serverConfig?.environment.capabilities.localServerStop === true;
   const forwards = usePortForwards();
   const forwardable =
     useEnvironmentScope(props.environmentId, AuthTerminalOperateScope) &&
@@ -84,10 +83,13 @@ function ThreadServersList(props: ThreadServersPanelProps) {
   const locality = useForwardLocality(forwardable ? props.environmentId : null);
   const canForward = locality === "remote";
   const openPreview = useAtomCommand(previewEnvironment.open, { reportFailure: false });
-  const stopServer = useAtomCommand(previewEnvironment.stopLocalServer, {
-    label: "thread server stop",
+  const canKeep = useAtomValue(
+    previewEnvironment.keepSessionBoundServer.permissionAtom(props.environmentId),
+  );
+  const keepServer = useAtomCommand(previewEnvironment.keepSessionBoundServer, {
+    reportFailure: false,
   });
-  const [stoppingKey, setStoppingKey] = useState<string | null>(null);
+  const [retentionPending, setRetentionPending] = useState(false);
   const [forwardingPort, setForwardingPort] = useState<number | null>(null);
   const [visibleCount, setVisibleCount] = useState(SERVER_PAGE_COUNT);
 
@@ -150,16 +152,21 @@ function ThreadServersList(props: ThreadServersPanelProps) {
     }
   };
 
-  const stop = async (server: DiscoveredLocalServer) => {
-    if (server.pid === null || stoppingKey !== null) return;
-    setStoppingKey(serverKey(server));
-    const result = await stopServer({
+  const toggleKeep = async (server: DiscoveredLocalServer) => {
+    if (retentionPending || server.pid === null || server.sessionBound === undefined) return;
+    setRetentionPending(true);
+    const result = await keepServer({
       environmentId: props.environmentId,
-      input: { pid: server.pid, port: server.port },
+      input: {
+        threadId: props.threadId,
+        pid: server.pid,
+        port: server.port,
+        keep: server.sessionBound !== "kept",
+      },
     });
-    setStoppingKey(null);
+    setRetentionPending(false);
     if (result._tag === "Failure" && !isAtomCommandInterrupted(result)) {
-      reportFailure(gt`Could not stop server`, squashAtomCommandFailure(result));
+      reportFailure(gt`Could not update session-bound server`, squashAtomCommandFailure(result));
     }
   };
 
@@ -184,140 +191,133 @@ function ThreadServersList(props: ThreadServersPanelProps) {
       <ul className="m-0 list-none p-0">
         {servers.slice(0, visibleCount).map((server, index) => {
           const key = serverKey(server);
-          const stoppable = canStop && supportsStop && server.pid !== null;
           const forward = findPortForward(forwards, props.environmentId, server.port);
-          const actionCount = Number(stoppable) + Number(canForward);
           return (
             <li
               key={key}
               data-thread-details-server-overflow={index >= SERVER_PAGE_COUNT || undefined}
-              className="group relative flex items-center rounded-lg"
+              className="rounded-lg"
             >
-              <Tooltip>
-                <TooltipTrigger
-                  delay={200}
-                  render={
-                    <ThreadDetailsControl
-                      size="sm"
-                      variant="ghost"
-                      part="row"
-                      multiline
-                      disabled={!canOpen}
-                      onClick={(event) => void open(server, event)}
-                      onAuxClick={(event) => void open(server, event)}
-                    />
-                  }
-                >
-                  <GlobeIcon aria-hidden className={THREAD_DETAILS_PANEL_ICON_CLASS} />
-                  {/* The end padding keeps text clear of the stop button. */}
-                  <span
+              <div className="group relative flex items-center rounded-lg">
+                <Tooltip>
+                  <TooltipTrigger
+                    delay={200}
+                    render={
+                      <ThreadDetailsControl
+                        size="sm"
+                        variant="ghost"
+                        part="row"
+                        multiline
+                        disabled={!canOpen}
+                        onClick={(event) => void open(server, event)}
+                        onAuxClick={(event) => void open(server, event)}
+                      />
+                    }
+                  >
+                    <GlobeIcon aria-hidden className={THREAD_DETAILS_PANEL_ICON_CLASS} />
+                    {/* The end padding keeps text clear of the stop button. */}
+                    <span
+                      className={cn("flex min-w-0 flex-1 flex-col gap-0.5", canForward && "pe-6")}
+                    >
+                      <span className="truncate text-sm font-medium leading-4 text-foreground/85">
+                        localhost:{server.port}
+                      </span>
+                      <span className="truncate text-2xs font-normal leading-4 text-muted-foreground">
+                        {[
+                          // First, so the narrow panel truncates the less useful parts.
+                          forward
+                            ? gt({
+                                context: "a remote dev server reachable on this machine's port",
+                              })`Forwarded to :${{ port: forward.localPort }}`
+                            : null,
+                          server.terminal === null
+                            ? gt({ context: "who started a dev server" })`Agent`
+                            : gt({ context: "who started a dev server" })`Terminal`,
+                          server.processName,
+                        ]
+                          .filter(Boolean)
+                          .join(" · ")}
+                      </span>
+                    </span>
+                  </TooltipTrigger>
+                  <TooltipPopup side="left">
+                    <T>
+                      Open in the browser panel. <Var>{externalClickLabel}</Var> for your browser.
+                    </T>
+                  </TooltipPopup>
+                </Tooltip>
+                {canForward ? (
+                  <div
                     className={cn(
-                      "flex min-w-0 flex-1 flex-col gap-0.5",
-                      actionCount === 1 && "pe-6",
-                      actionCount === 2 && "pe-12",
+                      "absolute right-1 top-1/2 flex -translate-y-1/2 items-center gap-0.5",
+                      // A forward stays visible: it holds a port on this machine.
+                      !forward &&
+                        "pointer-events-none opacity-0 group-hover:pointer-events-auto group-hover:opacity-100 group-focus-within:pointer-events-auto group-focus-within:opacity-100 pointer-coarse:pointer-events-auto pointer-coarse:opacity-100 [@media(hover:none)]:pointer-events-auto [@media(hover:none)]:opacity-100",
                     )}
                   >
-                    <span className="truncate text-sm font-medium leading-4 text-foreground/85">
-                      localhost:{server.port}
-                    </span>
-                    <span className="truncate text-2xs font-normal leading-4 text-muted-foreground">
-                      {[
-                        // First, so the narrow panel truncates the less useful parts.
-                        forward
-                          ? gt({
-                              context: "a remote dev server reachable on this machine's port",
-                            })`Forwarded to :${{ port: forward.localPort }}`
-                          : null,
-                        server.terminal === null
-                          ? gt({ context: "who started a dev server" })`Agent`
-                          : gt({ context: "who started a dev server" })`Terminal`,
-                        server.processName,
-                      ]
-                        .filter(Boolean)
-                        .join(" · ")}
-                    </span>
-                  </span>
-                </TooltipTrigger>
-                <TooltipPopup side="left">
-                  <T>
-                    Open in the browser panel. <Var>{externalClickLabel}</Var> for your browser.
-                  </T>
-                </TooltipPopup>
-              </Tooltip>
-              {actionCount > 0 ? (
-                <div
-                  className={cn(
-                    "absolute right-1 top-1/2 flex -translate-y-1/2 items-center gap-0.5",
-                    // A forward stays visible: it holds a port on this machine.
-                    !forward &&
-                      "pointer-events-none opacity-0 group-hover:pointer-events-auto group-hover:opacity-100 group-focus-within:pointer-events-auto group-focus-within:opacity-100 pointer-coarse:pointer-events-auto pointer-coarse:opacity-100 [@media(hover:none)]:pointer-events-auto [@media(hover:none)]:opacity-100",
-                  )}
-                >
-                  {canForward ? (
-                    <SharedTooltipTrigger
-                      render={
-                        <ThreadDetailsControl
-                          size="icon-xs"
-                          variant="ghost"
-                          part="icon"
-                          aria-pressed={forward !== undefined}
-                          aria-label={
-                            forward
-                              ? gt`Stop forwarding localhost:${{ port: server.port }}`
-                              : gt`Forward localhost:${{ port: server.port }} to this machine`
-                          }
-                          disabled={forwardingPort !== null}
-                          onClick={() => void toggleForward(server, forward !== undefined)}
-                        />
-                      }
-                      label={
-                        forward ? (
-                          <T>
-                            Forwarded to localhost:<Var>{forward.localPort}</Var> on this machine.
-                            Click to stop.
-                          </T>
+                    {canForward ? (
+                      <SharedTooltipTrigger
+                        render={
+                          <ThreadDetailsControl
+                            size="icon-xs"
+                            variant="ghost"
+                            part="icon"
+                            aria-pressed={forward !== undefined}
+                            aria-label={
+                              forward
+                                ? gt`Stop forwarding localhost:${{ port: server.port }}`
+                                : gt`Forward localhost:${{ port: server.port }} to this machine`
+                            }
+                            disabled={forwardingPort !== null}
+                            onClick={() => void toggleForward(server, forward !== undefined)}
+                          />
+                        }
+                        label={
+                          forward ? (
+                            <T>
+                              Forwarded to localhost:<Var>{forward.localPort}</Var> on this machine.
+                              Click to stop.
+                            </T>
+                          ) : (
+                            <T>Forward to this machine, for any app here</T>
+                          )
+                        }
+                        side="left"
+                      >
+                        {forwardingPort === server.port ? (
+                          <Spinner aria-hidden size="xs" />
                         ) : (
-                          <T>Forward to this machine, for any app here</T>
-                        )
-                      }
-                      side="left"
+                          <CableIcon
+                            aria-hidden
+                            className={cn("size-3.5", forward && "text-primary")}
+                          />
+                        )}
+                      </SharedTooltipTrigger>
+                    ) : null}
+                  </div>
+                ) : null}
+              </div>
+              {server.sessionBound !== undefined && (canKeep || server.sessionBound === "kept") ? (
+                <div className="space-y-1 px-2 pb-2 text-2xs text-muted-foreground">
+                  <p>
+                    <T>
+                      This server stops when the agent session ends. Your choice syncs across
+                      devices.
+                    </T>
+                  </p>
+                  {canKeep ? (
+                    <Button
+                      size="xs"
+                      variant="outline"
+                      disabled={retentionPending}
+                      onClick={() => void toggleKeep(server)}
                     >
-                      {forwardingPort === server.port ? (
-                        <Spinner aria-hidden size="xs" />
+                      {server.sessionBound === "kept" ? (
+                        <T>Undo keep running</T>
                       ) : (
-                        <CableIcon
-                          aria-hidden
-                          className={cn("size-3.5", forward && "text-primary")}
-                        />
+                        <T>Keep running</T>
                       )}
-                    </SharedTooltipTrigger>
-                  ) : null}
-                  {stoppable ? (
-                    <SharedTooltipTrigger
-                      render={
-                        <ThreadDetailsControl
-                          size="icon-xs"
-                          variant="ghost"
-                          part="icon"
-                          tone="destructive"
-                          aria-label={gt`Stop localhost:${{ port: server.port }}`}
-                          disabled={stoppingKey !== null}
-                          onClick={() => void stop(server)}
-                        />
-                      }
-                      label={
-                        <>
-                          <T>Stop server</T>
-                        </>
-                      }
-                      side="left"
-                    >
-                      {stoppingKey === key ? (
-                        <Spinner aria-hidden size="xs" />
-                      ) : (
-                        <SquareIcon aria-hidden className="size-3 fill-current" />
-                      )}
-                    </SharedTooltipTrigger>
+                    </Button>
                   ) : null}
                 </div>
               ) : null}

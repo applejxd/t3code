@@ -57,6 +57,8 @@ import { isWithinRoot } from "./KnownWorkspaces.ts";
 import * as LayoutCommandApprovals from "./LayoutCommandApprovals.ts";
 import * as TaskFolderStore from "./TaskFolderStore.ts";
 import { projectFolders, parseGitmodulesPaths } from "./WorkspaceFolders.ts";
+import * as Scope from "effect/Scope";
+import * as ServiceWorkspaceGuard from "../devServices/ServiceWorkspaceGuard.ts";
 import { withWorkspaceLease } from "./workspaceLease.ts";
 
 // Each worktree is a checkout: enough at once to finish four repositories together, few enough
@@ -435,6 +437,9 @@ const isGitCommandError = Schema.is(GitCommandError);
 
 const make = Effect.gen(function* () {
   const fileSystem = yield* FileSystem.FileSystem;
+  const serviceWorkspaces = yield* Effect.serviceOption(
+    ServiceWorkspaceGuard.ServiceWorkspaceGuard,
+  );
   const path = yield* Path.Path;
   const digest = yield* Digest.Digest;
   const config = yield* ServerConfig.ServerConfig;
@@ -1882,6 +1887,15 @@ const make = Effect.gen(function* () {
         });
       }
     });
+    if (Option.isSome(serviceWorkspaces)) {
+      const scope = yield* Scope.Scope;
+      if (!(yield* serviceWorkspaces.value.reserve(scope, "cleanup", removedPaths))) {
+        return yield* new TaskFolderError({
+          operation: "remove",
+          detail: "The worktree is still used by a managed service or cleanup.",
+        });
+      }
+    }
     if (taskFolder === null) {
       yield* checkUnused;
       return yield* git.removeWorktree({ cwd: input.cwd, path: input.path, force: input.force });
@@ -1898,7 +1912,7 @@ const make = Effect.gen(function* () {
         detail: `Kept ${kept.map((entry) => `${entry.path} (${entry.reason})`).join(", ")}.`,
       });
     }
-  });
+  }, Effect.scoped);
 
   const renameBranch: TaskFolders["Service"]["renameBranch"] = Effect.fn(
     "TaskFolders.renameBranch",

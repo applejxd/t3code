@@ -61,7 +61,6 @@ import { PROMPT_SUGGESTION_INSTRUCTION } from "@t3tools/provider-core/server/pro
 import { MCP_APP_OUTPUT_KEY, readMcpAppReference } from "@t3tools/shared/mcpApp";
 
 import { resolveAttachmentPath, resolveAttachmentPathById } from "../../attachmentStore.ts";
-import * as PortScanner from "../../preview/PortScanner.ts";
 import * as ModelManifest from "../../provider/ModelManifest.ts";
 import { resolveProviderCompatibility } from "../../provider/providerCompatibility.ts";
 import * as ProviderReplayHarness from "../../../testkit/ProviderReplayHarness.ts";
@@ -665,7 +664,6 @@ const openCodexHarness = Effect.fn("CodexAdapter.test.openCodexHarness")(functio
   const scenario = options.scenario ?? "codex-test";
   const fake = yield* makeFakeCodexClient(options.client);
   const continuationRequests: Array<ProviderContinuationRequests.ProviderContinuationRequest> = [];
-  const commandStopWatchers: Array<PortScanner.AgentCommandStopWatcher> = [];
   const continuationSignal =
     yield* Queue.unbounded<ProviderContinuationRequests.ProviderContinuationRequest>();
   const baseServerConfig = yield* ProviderReplayHarness.makeReplayServerConfig(scenario).pipe(
@@ -705,10 +703,6 @@ const openCodexHarness = Effect.fn("CodexAdapter.test.openCodexHarness")(functio
           continuationRequests.push(request);
         }).pipe(Effect.andThen(Queue.offer(continuationSignal, request)), Effect.asVoid),
     },
-    watchCommandStops: (watcher) =>
-      Effect.sync(() => {
-        commandStopWatchers.push(watcher);
-      }),
   });
   const harness = yield* AdapterHarness.open(adapter, {
     threadId: ThreadId.make(`thread-${scenario}`),
@@ -736,7 +730,6 @@ const openCodexHarness = Effect.fn("CodexAdapter.test.openCodexHarness")(functio
     serverConfig,
     continuationRequests,
     continuationSignal,
-    commandStopWatchers,
     hasPendingBackgroundWork,
     nativeThreadId: () =>
       thread?.currentProviderThread().nativeThreadRef?.nativeId ?? "fake-codex-thread-1",
@@ -4821,102 +4814,6 @@ describe("CodexAdapter background commands, Stop containment & MCP apps", () => 
         ["completed", "always"],
       ]);
       assert.lengthOf(continuationRequests, 1);
-    }).pipe(Effect.scoped, Effect.provide(layerAdapterTest)),
-  );
-
-  it.effect.each([
-    { stop: "onStop" as const, woken: ["CODEX_BG_OTHER_DONE"] },
-    { stop: "onStopAbandoned" as const, woken: ["CODEX_BG_OTHER_DONE", "CODEX_BG_WAKE_DONE"] },
-  ])("wakes for every command except one the user stopped ($stop)", ({ stop, woken }) =>
-    Effect.gen(function* () {
-      const released = yield* Deferred.make<void>();
-      const {
-        harness,
-        thread,
-        commandStopWatchers,
-        continuationRequests,
-        continuationSignal,
-        hasPendingBackgroundWork,
-      } = yield* openCodexHarness({
-        scenario: `codex-bg-user-stop-${stop}`,
-        client: {
-          onTurnStart: ({ threadId, turnId, controller }) =>
-            Effect.gen(function* () {
-              yield* controller.emitCommand({
-                threadId,
-                turnId,
-                id: "cmd-stopped",
-                command: BG_COMMAND,
-                processId: "4242",
-                status: "inProgress",
-              });
-              yield* controller.emitCommand({
-                threadId,
-                turnId,
-                id: "cmd-other",
-                command: BG_COMMAND,
-                processId: "4243",
-                status: "inProgress",
-              });
-              yield* controller.completeTurn({ threadId, turnId, status: "completed" });
-              yield* controller.schedule(
-                Deferred.await(released).pipe(
-                  Effect.andThen(
-                    controller.emitCommand({
-                      threadId,
-                      turnId,
-                      id: "cmd-other",
-                      command: BG_COMMAND,
-                      processId: "4243",
-                      status: "completed",
-                      aggregatedOutput: "CODEX_BG_OTHER_DONE\n",
-                    }),
-                  ),
-                  Effect.andThen(
-                    controller.emitCommand({
-                      threadId,
-                      turnId,
-                      id: "cmd-stopped",
-                      command: BG_COMMAND,
-                      processId: "4242",
-                      status: "completed",
-                      aggregatedOutput: "CODEX_BG_WAKE_DONE\n",
-                    }),
-                  ),
-                ),
-              );
-            }),
-          onRequest: (method, _params, _ctrl, fallback) =>
-            method === "thread/backgroundTerminals/list"
-              ? Effect.succeed({
-                  data: [{ processId: "4242" }, { processId: "4243" }],
-                  nextCursor: null,
-                })
-              : fallback(),
-        },
-      });
-      yield* thread.turn("Start two.");
-      const [watcher] = commandStopWatchers;
-      assert.equal(watcher?.variable, "CODEX_TOOL_CALL_ID");
-      yield* watcher!.onStop("unrelated");
-      yield* watcher!.onStop("cmd-stopped");
-      if (stop === "onStopAbandoned") yield* watcher!.onStopAbandoned("cmd-stopped");
-      yield* Deferred.succeed(released, undefined);
-      for (let i = 0; i < woken.length; i++) {
-        yield* Queue.take(continuationSignal);
-      }
-      yield* harness.awaitEventOf(
-        "turn_item.updated",
-        (e) =>
-          e.turnItem.type === "command_execution" &&
-          e.turnItem.nativeItemRef?.nativeId === "cmd-stopped" &&
-          e.turnItem.status === "completed",
-      );
-      assert.isFalse(yield* hasPendingBackgroundWork);
-      assert.deepEqual(
-        continuationRequests.map((request) => request.detail?.trim().split("\n").at(-1)),
-        [...woken],
-      );
     }).pipe(Effect.scoped, Effect.provide(layerAdapterTest)),
   );
 

@@ -285,7 +285,7 @@ export const make = Effect.gen(function* () {
       serverResolvedCommandContext: true,
       threadStop: true,
       threadWorkspaceMoves: true,
-      ...(hostPlatform === "win32" ? {} : { localServerStop: true }),
+      managedServices: true,
       previewTunnelSetting: true,
       environmentIcon: true,
       environmentName: true,

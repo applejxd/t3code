@@ -10956,6 +10956,15 @@
       "v": "v"
     }
   ],
+  "43193905d927f8dd": "Impossible de mettre à jour le service géré",
+  "e9e4b5e13443c33b": "Serveurs gérés",
+  "00d7f976731bda5d": "Démarrage du serveur…",
+  "5259af5f13819e98": "Exécuter cette commande sur l’hôte de l’environnement ?",
+  "11a35aceec3757d7": "Approuver et démarrer",
+  "ecb4aa1c5c52cdd4": "Impossible de mettre à jour le serveur lié à la session",
+  "84ed1eb99b3e9b37": "Ce serveur s’arrête à la fin de la session de l’agent. Votre choix est synchronisé entre les appareils.",
+  "eac695c08c804689": "Annuler le maintien en cours",
+  "8b7bedb683b617d4": "Laisser en cours d’exécution",
   "3237699bd13dd4bb": "Arrêter le sous-agent",
   "075398ac562d74b0": "Déconnecter la session de l’agent",
   "dc702d4d869058ac": ["Impossible d’ajouter ", ["name"]],
@@ -10972,14 +10981,12 @@
   "562eeedc0de805fe": "Aucun autre dépôt",
   "261dc1d79b08bab9": ["Impossible de rediriger le port ", ["port"]],
   "b59db11faa0ed7ac": "Impossible d’ouvrir l’aperçu",
-  "db2ab9179ba7afa9": "Impossible d’arrêter le serveur",
   "09592a930d28bb13": "Serveurs",
   "df16ec348abc57fe": ["Redirigé vers :", ["port"]],
   "7e061a21f32d4640": "Agent",
   "96dbbbeda9fe9308": "Terminal",
   "934e34d29c3f289b": ["Arrêter de rediriger localhost:", ["port"]],
   "91c91cc1064bd723": ["Rediriger localhost:", ["port"], " vers cette machine"],
-  "09756246b4f00416": ["Arrêter localhost:", ["port"]],
   "e6724ed783ed298b": [
     "Ouvrir dans le panneau du navigateur. ",
     {

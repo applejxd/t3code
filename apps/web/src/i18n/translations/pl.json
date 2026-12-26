@@ -11901,6 +11901,15 @@
       "v": "v"
     }
   ],
+  "43193905d927f8dd": "Nie udało się zaktualizować zarządzanej usługi",
+  "e9e4b5e13443c33b": "Zarządzane serwery",
+  "00d7f976731bda5d": "Uruchamianie serwera…",
+  "5259af5f13819e98": "Uruchomić to polecenie na hoście środowiska?",
+  "11a35aceec3757d7": "Zatwierdź i uruchom",
+  "ecb4aa1c5c52cdd4": "Nie udało się zaktualizować serwera powiązanego z sesją",
+  "84ed1eb99b3e9b37": "Ten serwer zatrzyma się po zakończeniu sesji agenta. Twój wybór zostanie zsynchronizowany między urządzeniami.",
+  "eac695c08c804689": "Cofnij utrzymanie działania",
+  "8b7bedb683b617d4": "Pozostaw uruchomiony",
   "3237699bd13dd4bb": "Zatrzymaj subagenta",
   "075398ac562d74b0": "Rozłącz sesję agenta",
   "dc702d4d869058ac": ["Nie udało się dodać ", ["name"]],
@@ -11917,14 +11926,12 @@
   "562eeedc0de805fe": "Brak innych repozytoriów",
   "261dc1d79b08bab9": ["Nie udało się przekierować portu ", ["port"]],
   "b59db11faa0ed7ac": "Nie można otworzyć podglądu",
-  "db2ab9179ba7afa9": "Nie udało się zatrzymać serwera",
   "09592a930d28bb13": "Serwery",
   "df16ec348abc57fe": ["Przekierowano na :", ["port"]],
   "7e061a21f32d4640": "Agent",
   "96dbbbeda9fe9308": "Terminal",
   "934e34d29c3f289b": ["Zatrzymaj przekierowanie localhost:", ["port"]],
   "91c91cc1064bd723": ["Przekieruj localhost:", ["port"], " na ten komputer"],
-  "09756246b4f00416": ["Zatrzymaj localhost:", ["port"]],
   "e6724ed783ed298b": [
     "Otwórz w panelu przeglądarki. ",
     {

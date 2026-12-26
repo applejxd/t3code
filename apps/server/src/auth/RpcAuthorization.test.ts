@@ -81,6 +81,11 @@ describe("RPC authorization scopes", () => {
       WS_METHODS.terminalClear,
       WS_METHODS.terminalClose,
       WS_METHODS.previewStopLocalServer,
+      WS_METHODS.previewKeepSessionBoundServer,
+      WS_METHODS.managedServiceStart,
+      WS_METHODS.managedServiceDecide,
+      WS_METHODS.managedServiceStop,
+      WS_METHODS.subscribeManagedServices,
     ]) {
       expect(requiredScopeForRpcMethod(method)).toBe(AuthTerminalOperateScope);
     }

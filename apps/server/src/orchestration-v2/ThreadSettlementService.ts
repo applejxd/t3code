@@ -29,7 +29,10 @@ import * as Option from "effect/Option";
 import * as Path from "effect/Path";
 import * as Schedule from "effect/Schedule";
 import * as Semaphore from "effect/Semaphore";
-import type * as Scope from "effect/Scope";
+import * as Scope from "effect/Scope";
+import * as Exit from "effect/Exit";
+import * as ServiceWorkspaceGuard from "../devServices/ServiceWorkspaceGuard.ts";
+import * as ManagedServices from "../devServices/ManagedServices.ts";
 import * as Stream from "effect/Stream";
 
 import * as GitManager from "../git/GitManager.ts";
@@ -849,6 +852,9 @@ export const make = Effect.gen(function* () {
   const settleScriptRuns = yield* FiberSet.make<void>();
   const settleScriptSlot = yield* Semaphore.make(1);
   const pendingSettleScripts = yield* PendingSettleScripts.PendingSettleScripts;
+  const serviceWorkspaces = yield* ServiceWorkspaceGuard.ServiceWorkspaceGuard;
+  const managedServices = yield* ManagedServices.ManagedServices;
+  const settlementScope = yield* Scope.Scope;
   // Scripts waiting for the last open thread in their worktree, bound to that worktree.
   const heldSettleScripts = new Map<
     ThreadId,
@@ -918,13 +924,42 @@ export const make = Effect.gen(function* () {
         heldSettleScripts.set(threadId, { worktreePath, settledAt: queuedAt });
         return;
       }
-      const run = yield* projectScripts.runForThread({
-        threadId,
-        projectId: thread.projectId,
-        worktreePath,
-        trigger: "settle",
-        observeCompletion: {},
-      });
+      const canonical = yield* fileSystem
+        .realPath(worktreePath)
+        .pipe(Effect.orElseSucceed(() => worktreePath));
+      const action = yield* Effect.uninterruptibleMask((restore) =>
+        Effect.gen(function* () {
+          const scope = yield* Scope.fork(settlementScope);
+          const close = Scope.close(scope, Exit.void);
+          if (!(yield* serviceWorkspaces.reserve(scope, "cleanup", [worktreePath, canonical]))) {
+            yield* close;
+            return null;
+          }
+          const run = yield* restore(
+            projectScripts.runForThread({
+              threadId,
+              projectId: thread.projectId,
+              worktreePath,
+              trigger: "settle",
+              observeCompletion: {},
+            }),
+          ).pipe(Effect.onError(() => close));
+          const completion =
+            run.status === "started" && run.completion !== undefined
+              ? yield* run.completion.pipe(
+                  Effect.ensuring(close),
+                  Effect.interruptible,
+                  FiberSet.run(settleScriptRuns),
+                )
+              : yield* Effect.as(close, null);
+          return { run, completion };
+        }),
+      );
+      if (action === null) {
+        heldSettleScripts.set(threadId, { worktreePath, settledAt: queuedAt });
+        return;
+      }
+      const { run, completion } = action;
       settleActionRunAt.set(threadId, settledAtMs);
       yield* (
         run.status === "started"
@@ -964,10 +999,8 @@ export const make = Effect.gen(function* () {
         ),
         FiberSet.run(settleScriptRuns),
       );
-      if (run.status === "started" && run.completion) {
-        // Interrupting the completion closes the script's terminal, so only the wait is bounded:
-        // a script that never finishes keeps running but stops holding back later settlements.
-        const completion = yield* run.completion.pipe(Effect.forkDetach);
+      if (run.status === "started" && completion !== null) {
+        // この待機の上限後も、スクリプトは終了まで worktree の排他を維持する。
         const finished = yield* Fiber.await(completion).pipe(
           Effect.timeoutOption(SETTLE_SCRIPT_SLOT_TIMEOUT),
         );
@@ -1047,7 +1080,9 @@ export const make = Effect.gen(function* () {
         );
       case "thread.archived":
       case "thread.deleted":
-        return retryHeldSettleScripts.pipe(Effect.andThen(enqueueFullSweep()));
+        return managedServices
+          .disposeHiddenThread(event.threadId)
+          .pipe(Effect.andThen(retryHeldSettleScripts), Effect.andThen(enqueueFullSweep()));
       case "thread.metadata-updated":
         return retryHeldSettleScripts;
       case "thread.pull-request-link-updated":
@@ -1116,6 +1151,7 @@ export const make = Effect.gen(function* () {
       Effect.gen(function* () {
         yield* enqueueFullSweep();
         yield* fullSweeps.drain;
+        yield* retryHeldSettleScripts;
       }).pipe(Effect.repeat(Schedule.spaced("1 minute")), Effect.asVoid),
     );
     yield* forkParked(

@@ -4,6 +4,9 @@ import {
   GitRefName,
   NonNegativeInt,
   ModelSelection,
+  ManagedServiceLaunch,
+  ManagedServiceStartResult,
+  ManagedServiceTarget,
   PROJECT_TRACKED_FOLDERS_MAX,
   TrimmedNonEmptyString,
   ThreadId,
@@ -257,7 +260,26 @@ const ThreadImportTool = Tool.make("t3_thread_import", {
   // A linked environment's handoff calls this; nothing else is offered it.
   .annotate(McpSchema.EnabledWhen, McpInvocationContext.linkedCallersOnly);
 
+const StartServiceTool = Tool.make("t3_service_start", {
+  ...shared,
+  description:
+    "Start a long-lived dev server in this thread's workspace without keeping the agent session alive. Use launch.kind:'script' and a saved scriptId for a Full access thread. For an unsaved command, use launch.kind:'ad-hoc'; the person must approve it in the thread's Servers panel before it starts. An approval-required result is not a running service.",
+  parameters: Schema.Struct({ launch: ManagedServiceLaunch }),
+  success: ManagedServiceStartResult,
+}).annotate(McpSchema.EnabledWhen, McpInvocationContext.hiddenFromOutsideClients);
+const StopServiceTool = Tool.make("t3_service_stop", {
+  ...shared,
+  description:
+    "Stop a T3-managed service from this thread by its t3_service_start ID. Discovered ports or process IDs cannot be stopped here.",
+  parameters: Schema.Struct({ id: ManagedServiceTarget.fields.id }),
+  success: Schema.Struct({}),
+})
+  .annotate(Tool.Destructive, true)
+  .annotate(McpSchema.EnabledWhen, McpInvocationContext.hiddenFromOutsideClients);
+
 export const ProjectToolkit = Toolkit.make(
+  StartServiceTool,
+  StopServiceTool,
   ThreadLaunchTool,
   ThreadImportTool,
   ProjectListTool,

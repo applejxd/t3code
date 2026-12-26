@@ -11018,6 +11018,15 @@
       "v": "v"
     }
   ],
+  "43193905d927f8dd": "Verwalteter Dienst konnte nicht aktualisiert werden",
+  "e9e4b5e13443c33b": "Verwaltete Server",
+  "00d7f976731bda5d": "Server wird gestartet…",
+  "5259af5f13819e98": "Diesen Befehl auf dem Host der Umgebung ausführen?",
+  "11a35aceec3757d7": "Genehmigen und starten",
+  "ecb4aa1c5c52cdd4": "Sitzungsgebundener Server konnte nicht aktualisiert werden",
+  "84ed1eb99b3e9b37": "Dieser Server wird beim Beenden der Agentensitzung gestoppt. Deine Auswahl wird auf allen Geräten synchronisiert.",
+  "eac695c08c804689": "Weiterlaufen rückgängig machen",
+  "8b7bedb683b617d4": "Weiterlaufen lassen",
   "3237699bd13dd4bb": "Subagent stoppen",
   "075398ac562d74b0": "Agentensitzung trennen",
   "dc702d4d869058ac": [["name"], " konnte nicht hinzugefügt werden"],
@@ -11034,14 +11043,12 @@
   "562eeedc0de805fe": "Keine weiteren Repositorys",
   "261dc1d79b08bab9": ["Port ", ["port"], " konnte nicht weitergeleitet werden"],
   "b59db11faa0ed7ac": "Vorschau kann nicht geöffnet werden",
-  "db2ab9179ba7afa9": "Server konnte nicht gestoppt werden",
   "09592a930d28bb13": "Server",
   "df16ec348abc57fe": ["Weitergeleitet an :", ["port"]],
   "7e061a21f32d4640": "Agent",
   "96dbbbeda9fe9308": "Terminal",
   "934e34d29c3f289b": ["Weiterleitung von localhost:", ["port"], " beenden"],
   "91c91cc1064bd723": ["localhost:", ["port"], " an diesen Rechner weiterleiten"],
-  "09756246b4f00416": ["localhost:", ["port"], " stoppen"],
   "e6724ed783ed298b": [
     "Im Browser-Panel öffnen. ",
     {

@@ -141,6 +141,9 @@ import * as DeviceService from "./device/DeviceService.ts";
 import * as DeviceHubProxy from "./device/DeviceHubProxy.ts";
 import * as PreviewManager from "./preview/Manager.ts";
 import * as PortScanner from "./preview/PortScanner.ts";
+import * as ManagedServices from "./devServices/ManagedServices.ts";
+import * as ManagedProcess from "./devServices/ManagedProcess.ts";
+import * as ServiceWorkspaceGuard from "./devServices/ServiceWorkspaceGuard.ts";
 import * as PreviewTunnel from "./preview/PreviewTunnel.ts";
 import * as ServerBrowser from "./preview/ServerBrowser.ts";
 import * as PreviewAgentActivity from "./preview/PreviewAgentActivity.ts";
@@ -711,6 +714,7 @@ const layerTaskFolders = TaskFolders.layer.pipe(
     Layer.mergeAll(
       TaskFolderStore.layer,
       LayoutCommandApprovals.layer,
+      ServiceWorkspaceGuard.layer,
       ManagedPolicy.layer,
       ProjectStore.layer,
       ProjectionStoreV2.layer,
@@ -750,7 +754,11 @@ const layerOrchestrationApplication = Layer.merge(
 
 const layerThreadSettlementWorker = Layer.effectDiscard(
   ThreadSettlementService.make.pipe(Effect.flatMap((service) => service.start())),
-).pipe(Layer.provide(layerPullRequestService), Layer.provide(ProjectionStoreV2.layer));
+).pipe(
+  Layer.provide(layerPullRequestService),
+  Layer.provideMerge(ManagedServices.layer.pipe(Layer.provide(ManagedProcess.layer))),
+  Layer.provide(ProjectionStoreV2.layer),
+);
 
 const layerIdleCompactionWorker = Layer.effectDiscard(
   IdleCompactionService.make.pipe(Effect.flatMap((service) => service.start())),
@@ -897,7 +905,12 @@ const layerRuntimeCoreDependenciesBase = Layer.mergeAll(
   Layer.provideMerge(RuntimeLayer.layerEventInfrastructure),
   // Settlement registers queued settle scripts in PendingSettleScripts; storage cleanup reads them.
   Layer.provideMerge(
-    Layer.mergeAll(ProjectStore.layer, ThreadSearch.layer, PendingSettleScripts.layer),
+    Layer.mergeAll(
+      ProjectStore.layer,
+      ThreadSearch.layer,
+      PendingSettleScripts.layer,
+      ServiceWorkspaceGuard.layer,
+    ),
   ),
   Layer.provideMerge(SecretCheck.layer),
   Layer.provideMerge(SecretResolver.layer),

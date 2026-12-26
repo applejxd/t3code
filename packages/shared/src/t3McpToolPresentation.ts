@@ -472,6 +472,8 @@ const T3_MCP_TOOL_DEFINITIONS = {
     ["Import", "Importing", "Imported", "a thread from another environment"],
     "thread-create",
   ),
+  t3_service_start: tool(["Start", "Starting", "Requested", "a dev server"], "project-read"),
+  t3_service_stop: tool(["Stop", "Stopping", "Stopped", "a dev server"], "project-read"),
   t3_project_list: tool(["List", "Listing", "Listed", "projects"], "project-list"),
   t3_project_read: tool(["Read", "Reading", "Read", "a project"], "project-read"),
   t3_project_create: tool(["Register", "Registering", "Registered", "a project"], "project-create"),
