@@ -3,6 +3,7 @@ import * as NodeEvents from "node:events";
 import type * as NodeChildProcess from "node:child_process";
 import * as NodeStream from "node:stream";
 import * as NodeWorkerThreads from "node:worker_threads";
+import * as NodeServices from "@effect/platform-node/NodeServices";
 import * as NodeChildProcessSpawner from "@effect/platform-node-shared/NodeChildProcessSpawner";
 import * as Context from "effect/Context";
 import * as Effect from "effect/Effect";
@@ -14,6 +15,7 @@ import { WindowsSpawnHint } from "@t3tools/shared/processAdmission";
 import { windowsSystem32Path } from "@t3tools/shared/windowsSystem";
 import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
 import * as NodePath from "node:path";
+import { rawAsset } from "../rawAsset.ts";
 
 import {
   checkoutQuarantined,
@@ -124,105 +126,7 @@ type FromWorker =
 // pool's workers take this lock around spawn(); it holds the owning worker's threadId.
 const windowsSpawnLock = new Int32Array(new SharedArrayBuffer(4));
 
-// Inline source runs from bundles, asar archives and single-executable builds without module files.
-const workerSource = `
-const { parentPort, threadId, workerData } = require("node:worker_threads");
-const { spawn } = require("node:child_process");
-const { lock } = workerData;
-const locked = (launch) => {
-  if (lock === undefined) return launch();
-  // Wait on the owner compareExchange saw: an unlock after it changes the value, so no wakeup is lost.
-  for (let owner; (owner = Atomics.compareExchange(lock, 0, 0, threadId)) !== 0; ) Atomics.wait(lock, 0, owner);
-  try {
-    return launch();
-  } finally {
-    Atomics.store(lock, 0, 0);
-    Atomics.notify(lock, 0, 1);
-  }
-};
-const children = new Map();
-const post = (message, transfer) => parentPort.postMessage(message, transfer);
-const serialize = (error) => {
-  const out = { message: String(error && error.message) };
-  for (const key of ["code", "errno", "syscall", "path", "spawnargs"]) {
-    if (error && error[key] !== undefined) out[key] = error[key];
-  }
-  return out;
-};
-parentPort.on("message", (request) => {
-  const { id } = request;
-  if (request.type === "spawn") {
-    let child;
-    try {
-      child = locked(() => spawn(request.command, request.args, request.options));
-    } catch (error) {
-      post({ type: "error", id, error: serialize(error) });
-      return;
-    }
-    children.set(id, child);
-    child.on("spawn", () => post({ type: "spawn", id, pid: child.pid }));
-    child.on("error", (error) => post({ type: "error", id, error: serialize(error) }));
-    child.on("exit", (code, signal) => post({ type: "exit", id, code, signal }));
-    // Output can still arrive after exit; close follows the last of it.
-    child.on("close", () => {
-      children.delete(id);
-      post({ type: "close", id });
-    });
-    child.stdio?.forEach((stream, fd) => {
-      if (!stream) return;
-      stream.on("error", (error) => post({ type: "stream-error", id, fd, error: serialize(error) }));
-      if (fd === 0) return;
-      // Cloning a Buffer copies its whole backing store; copy the bytes once and transfer them.
-      stream.on("data", (chunk) => {
-        const data = new Uint8Array(chunk);
-        post({ type: "data", id, fd, data }, [data.buffer]);
-      });
-      stream.on("end", () => post({ type: "eof", id, fd }));
-    });
-    return;
-  }
-  const child = children.get(id);
-  if (child === undefined) {
-    if (request.type === "write") post({ type: "written", id, fd: request.fd, error: { message: "write after exit", code: "EPIPE" } });
-    if (request.type === "end") post({ type: "finished", id, fd: request.fd });
-    return;
-  }
-  const stream = child.stdio?.[request.fd];
-  switch (request.type) {
-    case "write":
-      if (!stream || stream.destroyed) {
-        post({ type: "written", id, fd: request.fd, error: { message: "write after end", code: "EPIPE" } });
-        return;
-      }
-      try {
-        stream.write(request.data, (error) => post({ type: "written", id, fd: request.fd, error: error ? serialize(error) : undefined }));
-      } catch (error) {
-        post({ type: "written", id, fd: request.fd, error: serialize(error) });
-      }
-      return;
-    case "end":
-      if (!stream || stream.destroyed || stream.writableFinished) post({ type: "finished", id, fd: request.fd });
-      else stream.end(() => post({ type: "finished", id, fd: request.fd }));
-      return;
-    case "flow":
-      if (request.paused) stream?.pause();
-      else stream?.resume();
-      return;
-    case "destroy":
-      if (stream && lock !== undefined && (request.fd === 1 || request.fd === 2)) {
-        // Keep reading until native EOF: destroying this pipe locally can forge a child close.
-        stream.removeAllListeners("data");
-        stream.resume();
-      } else stream?.destroy();
-      return;
-    case "kill":
-      try {
-        child.kill(request.signal);
-      } catch {}
-      return;
-  }
-});
-`;
+const workerSource = rawAsset("process/spawn.raw.cjs");
 
 const toError = (serialized: SerializedError) =>
   Object.assign(new Error(serialized.message), serialized);
@@ -244,6 +148,8 @@ class WorkerChild
   killed = false;
   spawned = false;
   exited = false;
+  /** `StdioMcp` tells a piped worker child from a native one by this field. */
+  killsTree = false;
   closed = false;
   isReaper = false;
   lost = false;
@@ -901,6 +807,8 @@ export const spawnPiped = (
     stdio: ["pipe", "pipe", "pipe"],
   });
   child.notifyPipedLoss = true;
+  // Windows has no process groups; the worker's kill() stops the whole tree.
+  child.killsTree = true;
   return child as WorkerChild & {
     readonly stdin: NodeStream.Writable;
     readonly stdout: NodeStream.Readable;
@@ -954,4 +862,4 @@ export const layerServer = Layer.unwrap(
     if (platform === "linux" && !(yield* Effect.promise(supportsEnvChdir))) return layer;
     return NodeChildProcessSpawner.layer;
   }),
-);
+).pipe(Layer.provide(NodeServices.layer));

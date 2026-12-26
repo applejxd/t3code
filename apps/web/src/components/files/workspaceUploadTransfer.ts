@@ -1,5 +1,5 @@
 import { resolveAssetUrl } from "@t3tools/client-runtime/state/assets";
-import { WORKSPACE_FILE_UPLOAD_MAX_BYTES, type ProjectEntry } from "@t3tools/contracts";
+import { WORKSPACE_FILE_UPLOAD_MAX_BYTES, type ProjectEntry } from "@t3tools/contracts/project";
 import { getMessages, msg } from "gt-react";
 
 export interface UploadSourceFile {

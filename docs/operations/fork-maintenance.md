@@ -125,46 +125,31 @@ fork の重複を消します。意図が反映されていなければ、新し
 
 ### 9. テレメトリは既定 OFF（opt-in）
 
-- 意図: upstream は、製品利用イベント（`ingest.t3.codes` 経由で PostHog へ）と relay トレースを既定 ON で送り、止めるには
-  `T3CODE_TELEMETRY_ENABLED=false` を環境に置く必要があります。systemd の背景サービスは環境変数を読まないことがあるので、
-  環境に頼らず、コードの既定を OFF にします。これを主たる防御とし、`T3CODE_TELEMETRY_ENABLED=false` は補助です。
-  `T3CODE_TELEMETRY_ENABLED=true`（`Config.Boolean` が受け付ける `yes`・`on`・`1`・`y` も同じ）で従来どおり送ります
-  （dev サーバでの試験用）。managed policy の `limits.telemetry=false` は有効化より優先します（upstream のまま）。
-- テレメトリ目的の読み取りも、無効の間は止めます。upstream は v0.1.11 まで、起動時に無条件で `~/.codex/auth.json`・
-  `~/.claude.json` と、secret store の Connect ユーザー ID を読んでいました。v0.1.12 は provider のログインファイルを
-  読まなくなり（識別子は匿名 ID ファイルのハッシュのみ。同じ意図なので upstream を優先し、fork のテストは「ログイン
-  ファイルを読まない」ことの確認に直しました）、残るのは、匿名 ID ファイル（作成を含む）と Connect ユーザー ID の読み取りです。
-  fork では、識別子（匿名 ID ファイルの作成を含む）を、起動時に有効なら起動時に（upstream と同じ）、そうでなければ最初の送信のときに解決し、
-  完了した結果をキャッシュします（`Effect.cached`。タイムアウトした解決は、バックオフの後の送信でやり直します）。
-  解決の間に無効へ切り替わったときは、解決の後に有効かどうかをもう一度確かめ、送りません。`record` と接続の処理は、識別子の読み取りを待ちません。解決中の defect は、警告を出して識別子を
-  null にし、送信しません（型付きのエラーは upstream どおり、匿名 ID が `null` になるだけです）。起動時のサーバの owner 読み取りは、
-  `recordOwners` が Effect を受け取り、有効なときだけ実行します。デスクトップの確認待ちの間は保留し、確認後に opt-in が有効なら、
-  flush とは別のループ（10 秒周期、タイムアウト付き）で 1 回実行します。provider 自体の認証や、Connect の復旧など
-  テレメトリ以外の読み取りは対象外です。トークン本体は、upstream でも送っていません。
+- 意図: upstream は、製品利用イベント（`ingest.t3.codes` 経由）と relay トレースを既定で送ります。systemd の背景サービスは
+  環境変数を読まないことがあるので、環境に頼らず、コードの既定を OFF にします。これを主たる防御とし、`T3CODE_TELEMETRY_ENABLED=false` は補助です。
+  `T3CODE_TELEMETRY_ENABLED=true` は、保存値が `off` のとき `minimal` に上げます（dev サーバでの試験用）。managed policy の
+  `limits.telemetry=false`、`DO_NOT_TRACK=1`、`T3CODE_TELEMETRY_ENABLED=false`、`T3CODE_TELEMETRY_TIER` は、upstream の
+  `resolveTelemetryStatus` のとおり、opt-out が常に勝ちます。
 - 効く範囲: このパッチを含む版を入れて、サービスを再起動してから効きます。入れる前の版（`0.1.10-fork.1` など）は既定 ON のままです。
-- 場所: `apps/server/src/telemetry/AnalyticsService.ts`（`TelemetryEnvConfig.enabled` と、デスクトップのシェル確認後の読み直しの
-  2 か所の `Config.withDefault(false)`。確認待ちの間は起動時の値を使わず、確認後の環境で判定します。識別子の遅延解決と
-  `recordOwners` も同じファイルです）、`apps/server/src/serverRuntimeStartup.ts`（owner 読み取りを Effect のまま渡す）、
-  `packages/shared/src/otelEnvironment.ts` の `isRelayTracingEnabled`（`telemetry.value === true`）。テストは
-  `AnalyticsService.test.ts`（「not opted in」の行、デスクトップの確認後の opt-in、無効の間に識別子を読まないこと）、`otelEnvironment.test.ts`、
-  `apps/desktop/src/ipc/methods/window.test.ts`。
-- 挙動の差: デスクトップの画面（renderer）の relay トレースは、最初の問い合わせの時点でプロセスの環境が opt-in していなければ
-  `false` を返し、renderer はそれを保持します（以後に login シェルが opt-in しても変わりません）。それ以前にシェル探索が
-  opt-in をプロセスの環境へ入れていれば有効になります。opt-in していて探索が未完了のときは、upstream どおり `null` を返します。
-- 止まらないもの: ブラウザ版は環境変数も policy も読みません。ただし relay トレースの URL・dataset・token を持つビルドだけが送り、
-  fork の CI はこれらを埋め込みません（`release-fork.yml` を読んで確認。実際の成果物は未確認）。mobile のクラッシュ報告、
-  `Publish agent activity` は別の経路です。UI の「collects anonymous usage data」の文言と `docs/user/telemetry.md` は
-  upstream のままです（i18n 全言語に及ぶため直しません）。
-- 取り込み時: upstream がこれらの既定値や `isRelayTracingEnabled` を変えたら、同じ意図（既定 OFF）で当て直します。
-  upstream が opt-in 化していたら、fork の変更を消します。`T3CODE_TELEMETRY_ENABLED` 未設定で ON を前提にする新しいテストは、
-  `true` を明示して直します。v0.1.12 は、CI 環境（`CI` など）では既定 OFF、`DO_NOT_TRACK=1` では明示的な有効化があっても OFF に
-  しました（`isCiEnvironment`、`isDoNotTrackSet`。既定は ON のまま）。fork は既定 OFF のまま、`DO_NOT_TRACK` の判定
-  （`telemetryEnabled`、`isRelayTracingEnabled`、起動時の識別子の解決）だけを upstream から取り入れ、CI の判定は
-  使いません（未設定は CI でなくても OFF のため）。v0.1.14 では、使われなくなった `isCiEnvironment` を knip が報告したので、
-  `otelEnvironment.ts` から消しました。`record` が返す真偽（`anonymous` オプションの upstream の追加）は、
-  telemetry が無効のときだけ `false` です。識別子の解決が `null` に終わる送信は、`record` の時点では分からないので `true` のままです。
-  v0.1.13 は送信先の設定名を `T3CODE_POSTHOG_KEY`・`T3CODE_POSTHOG_HOST` から `T3CODE_TELEMETRY_KEY`・`T3CODE_TELEMETRY_HOST` に変えました
-  （`AnalyticsService.test.ts` の衝突は、fork の `startupConfig` と `env` を残し、新しい名前に揃えて解決しました）。
+- v0.1.18 の upstream は、送信の段階を `off` / `minimal` / `full` の tier にし（保存値 `telemetryTier`）、既定を `minimal` にしました。
+  fork の変更は、`packages/contracts/src/settings.ts` の `DEFAULT_TELEMETRY_TIER` を `"off"` にする 1 か所です。保存値の既定
+  （`SavedTelemetryTier`）と `resolveTelemetryStatus` の未設定時が、ここを読みます。保存値が読めないときは、upstream どおり `off` です。
+- v0.1.17 までの fork の変更は、upstream が同じ意図を満たすので消しました。識別子（匿名 ID ファイルの作成を含む）は
+  `Effect.cached(getTelemetryIdentity)` で、最初の送信（`record`、tier が `off` でない場合）まで読みません。`DO_NOT_TRACK` と CI の判定は
+  `resolveTelemetryStatus` にあります。デスクトップのシェル確認待ちは `paused` にします。
+- 場所: `packages/contracts/src/settings.ts`（`DEFAULT_TELEMETRY_TIER`）。テストは `AnalyticsService.test.ts`（ハーネスの既定は
+  `telemetryTier: "minimal"` の保存値。fork の行は「保存値が無いと送らない」「`T3CODE_TELEMETRY_ENABLED=true` で送る」「`DO_NOT_TRACK` が勝つ」）と
+  `otelEnvironment.test.ts`（`isRelayTracingEnabled` の既定 OFF）。
+- 挙動の差: `publicConfig.ts` とデスクトップの `window.ts` は `isRelayTracingEnabled(env)` を保存値なしで呼ぶので、renderer の relay
+  トレースは、環境が opt-in していなければ off になります。サーバー側の relay トレースも、設定 `resolveRelayClientTracingConfig()`（`publicConfig.ts`）が起動時に
+  `isRelayTracingEnabled(env)` を保存値なしで呼ぶので、環境（`T3CODE_TELEMETRY_ENABLED=true` か `T3CODE_TELEMETRY_TIER`）が opt-in するまで無効です。
+  保存値だけでは有効になりません（`followSavedTier` は、設定が有効のときに、保存値で止めるだけです。安全側です）。
+- 止まらないもの（v0.1.17 までの確認。v0.1.18 では再確認していません）: ブラウザ版は環境変数も policy も読みません。ただし relay トレースの
+  URL・dataset・token を持つビルドだけが送り、fork の CI はこれらを埋め込みません（`release-fork.yml` を読んで確認。実際の成果物は未確認）。
+  mobile のクラッシュ報告、`Publish agent activity` は別の経路です。UI の表示と `docs/user/telemetry.md` は upstream のままで、
+  「Minimal（既定）」と書いてあります（i18n 全言語に及ぶため直しません）。
+- 取り込み時: upstream が既定 tier や `resolveTelemetryStatus`、保存値の既定を変えたら、同じ意図（既定 OFF）で当て直します。
+  upstream が opt-in 化していたら、fork の変更を消します。既定の保存値を前提にする新しいテストは、`telemetryTier` を明示して直します。
 
 ### 10. 純粋な idle セッションの安全 recycle（`fcca41ae`）
 
@@ -181,6 +166,9 @@ fork の重複を消します。意図が反映されていなければ、新し
   `recycleIdleSessions` も同じ流儀へ追従する（v0.1.16 で linked environments は設定フラグから常時有効／managed policy 管理に変わり、
   `releaseForLinkedEnvironments` は廃止された）。`agentContextBudget.json` の `mcpToolListJsonBytes` は上流の基準値に新ツール分（+400 bytes）を足す。
   v0.1.16 では上流の 64165 に 400 を足した 64565 で `AgentContextBudget.test.ts` の実測と一致する。
+  v0.1.18 の `releaseIfStillIdle` は、準備中・準備済みの compaction と、親が結果を受け取っていない子（`awaiting_delivery`）も保持し、閉じる前に
+  配信済みの子をアーカイブします。`recycleIdleSessions` は同じ条件を `holdsReleaseSensitiveState` と `archiveDeliveredChildren` で追従します
+  （`ProviderSessionManager.test.ts` の「keeps a session that holds a prepared compaction」）。
 
 ### 11. Pi の project trust をチャット内から選択・保存・自動再起動できるようにする
 
@@ -189,7 +177,7 @@ fork の重複を消します。意図が反映されていなければ、新し
   T3 Code の既存 `user_input_request` カード（`ctx.ui.select`）で信頼範囲（このフォルダ / 親フォルダ / セッション限定 / 信頼しない / 今回のみスキップ）を
   選べるようにし、信頼状態が変わる選択時は `PiAdapterV2` が同一スレッドのまま Pi プロセスを透過的に再起動して初回プロンプトを再送・続行する。
   チャットから `/trust` を実行すれば、いつでも状態確認・変更・保存決定のクリア（再起動含む）を行える。
-- 場所: `packages/provider-pi/src/server/mcpExtensionSource.ts`（`input` フックでの初回プロンプト・`ProjectTrustStore` 読み書き・`/trust` コマンド・`t3-project-trust-restart` シグナル）、
+- 場所: `packages/provider-pi/src/server/mcpExtension.ts`（`input` フックでの初回プロンプト・`ProjectTrustStore` 読み書き・`/trust` コマンド・`t3-project-trust-restart` シグナル。v0.1.18 で upstream が拡張本体をこのファイルに分けた）と `mcpExtensionSource.ts`（`TRUST_*` の設定定数）、
   `packages/provider-pi/src/server/mcpInjection.ts`（`trustOverride` と `T3_PI_TRUST_OVERRIDE` 環境変数）、
   `packages/provider-pi/src/server/adapter.ts`（`restartSessionForTrust` による透過再起動・interrupt/steer 競合制御）、
   `packages/provider-pi/src/server/commands.ts`（`/trust` 組み込みコマンド広告）、
@@ -208,7 +196,7 @@ fork の重複を消します。意図が反映されていなければ、新し
   プロキシ環境変数（`NODE_USE_ENV_PROXY=0` でオプトアウト可、`127.0.0.1`/`localhost`/`::1` は既定バイパス）とシステム CA
   （`--use-system-ca` / `--use-openssl-ca` / `--use-bundled-ca` や非列挙ストアは尊重）を自動適用し、`t3 update` と自己更新の
   失敗時に URL・トークンを漏らさず HTTP ステータス・プロキシ 407・最深の TLS/ソケットエラーコードを表示する。
-- 場所: `apps/server/src/outboundHttp.ts`（`configureOutboundFetchDispatcher`、`installSystemCaCertificates`、`outboundHttpErrorDetail`）、
+- 場所: `apps/server/src/outboundHttp.ts`（`configureOutboundFetchDispatcher`、`outboundHttpErrorDetail`。システム CA は upstream の `trustSystemCertificates`）、
   `apps/server/src/binCli.ts`、`apps/server/src/cli/update.ts`、`apps/server/src/cloud/pinnedRuntime.ts`（`errorDetail`）、
   `apps/server/src/cloud/selfUpdate.ts`。テストは各ファイルの隣。
 - 取り込み時: upstream が `outboundHttp.ts` の dispatcher 初期化や `cli/update.ts` / `pinnedRuntime.ts` のエラー表示を改善したら、
@@ -216,6 +204,9 @@ fork の重複を消します。意図が反映されていなければ、新し
   重複分は削る。v0.1.14 は `update.ts` に `--github-token` と HTTP 401/403 の専用メッセージ、`pinnedRuntime.ts` に
   `HttpObservability.redactingEveryUrlParam` を足しました。fork の `outboundHttpErrorDetail`（URL を含まない詳細）は残し、
   上流の 401/403 の分岐は上流どおり先に判定します。
+  v0.1.18 は、システム CA を `trustSystemCertificates` に、HTTP/1.1 の固定を `keepOutboundFetchOnHttp1` にしました。システム CA の統合（fork の
+  `installSystemCaCertificates`）は upstream に吸収されたので消し、`binCli.ts` は `configureOutboundFetchDispatcher()`（プロキシ環境変数の自動適用と、
+  `keepOutboundFetchOnHttp1` と同じ HTTP/1.1 の固定を含む）と `trustSystemCertificates()` を呼びます。
 
 ### 13. Files パネルのダウンロード・アップロード・削除（`5ab39106`、`145d87c2`）
 
@@ -228,6 +219,12 @@ fork の重複を消します。意図が反映されていなければ、新し
   Files パネルは fork のダウンロード（フォルダの ZIP を含む）を残し、upstream の「Open preview」と `data-panel-find-responder` を取り込んで
   両立させました。`FilePreviewPanel` のヘッダーのダウンロードはフォルダの ZIP だけにし、ファイルは upstream の「Save file」に任せます
   （両方出すと同じ操作が 2 つ並びます）。ほかの画面（チャットのファイルリンクなど）の `useFileDownload` は upstream のままです。
+  v0.1.18 は `useFileCopy` と `dismissChatOverlaysIn` を足しました。メニューの「Download as ZIP」はフォルダだけにし、ファイルのダウンロードは
+  upstream の項目に任せます。契約（`WORKSPACE_FILE_UPLOAD_*`）は `@t3tools/contracts/project` から import します（v0.1.18 は barrel import を廃止）。
+  v0.1.18 の添付アップロード（`http.ts`）は、直接接続でない経路では 50 MB を超えるファイルに 413 を返し、大きいファイルを Node の要求期限から外します
+  （`allowLongUpload`）。`/api/workspace-files/upload` も同じ扱いに揃え、`writeUploadedStream` の検証から rename までを `writeLocks`（保存と同じ鍵）で囲みます。
+  このため中継・トンネル経由では 50〜250 MB（`WORKSPACE_FILE_UPLOAD_MAX_BYTES`）のアップロードが 413 になります。既知の差: 添付側の
+  `reserveLargeUploadSpace`（ディスク容量の予約）はワークスペース側に無い。
   v0.1.14 は i18n を GT v12 に移し、`gt("…")` の呼び出し形式をタグ付きテンプレート `` gt`…` `` に変えました。fork が足した文言は
   この形式に書き直します。翻訳カタログは、衝突したら upstream の版を土台にして `vp run i18n:generate`（`apps/web`）で足りないキーを足し、
   fork の追加分だけ前の日本語を戻します（キーは英文のハッシュなので、英文が同じなら移せます）。その後 `vp fmt` で整形します。
@@ -255,6 +252,8 @@ fork の重複を消します。意図が反映されていなければ、新し
   - UI・client-runtime: `packages/client-runtime/src/secretRequest.ts`、`apps/web/src/components/Icons.tsx`、`apps/web/src/components/settings/{SecretProviderDialog,SecretProviderDialog.logic,SecretsSettings,SecretSourceInput,settingsSearch}.ts(x)`、翻訳カタログ `apps/{web,mobile}/src/i18n/translations/`
   - 利用手順: `docs/user/secrets-bitwarden.md`
   - テスト: `bitwardenSecrets.test.ts`、`bitwardenSecretsDriver.test.ts`、`FeatureFlags.test.ts`、`secretRequest.test.ts`、`SecretProviderDialog.logic.test.ts`、`SecretSourceInput.browser.test.tsx`
+- v0.1.18 の取り込み: 保存済み参照の provider が消えた fallback は kind を持たないため、`SecretRequestSource.kind` は optional にした
+  （`packages/client-runtime/src/secretRequest.ts`）。upstream の 1Password 用キーは `i18n:generate` で再生成して消えた。
 - 取り込み時: upstream が Bitwarden（`bws`）対応または `secret_providers` の既定有効化を入れたら upstream を優先し、
   重複分を削る。`SecretProviderDialog` / `SecretsSettings` / `SecretSourceInput` が複数プロバイダ対応に変わったら、
   upstream の UI 抽象化へ `bitwarden_secrets` を合わせる。翻訳カタログの衝突時はパッチ 13 と同じ手順（upstream を土台に
@@ -278,14 +277,12 @@ fork の重複を消します。意図が反映されていなければ、新し
   重複分を削る。Pi 本体がプロジェクト拡張を `.pi/extensions`・`.pi/settings.json` 以外からも読む仕様に変わったら、
   `canSkipWorkspaceExtensions` の判定条件を追従させる。
 
-### 17. 組み込みシェルへの CRLF ペーストで空行が入る不具合を修正
+### 17. （欠番）組み込みシェルへの CRLF ペーストで空行が入る不具合を修正
 
-- 意図: Windows のクリップボードは複数行テキストを CRLF（`\r\n`）で返すため、コードブロックのコピーボタン等から組み込みシェルへ
-  ペーストすると、`libghostty-vt` の `ghostty_paste_encode` が非 bracketed 時に `\n` のみを `\r` に変換して `\r\r`（二重改行）となり、
-  bracketed 時も `\r\n` のまま PTY に渡って各行の間に空行が入っていた。`GhosttyTerminalCore.encodePaste` で `\r\n` を `\n` に正規化してから
-  WASM へ渡すことで、全ペースト経路で空行挿入を防ぐ。
-- 場所: `apps/web/src/terminal/ghostty/core.ts`（`encodePaste`）、テストは `apps/web/src/terminal/ghostty/core.test.ts`。
-- 取り込み時: upstream（または `libghostty-vt`）が `encodePaste` で CRLF 正規化を入れたら upstream を優先し、重複分を削る。
+- upstream が同じ修正を持ち、fork の実装差分は無くなっていました。v0.1.18 の取り込みで、重複して残っていた fork のテストを消しました。upstream は
+  `packages/terminal-ghostty/src/core.ts` の `encodePaste` で `\r\n` を `\n` にしてから WASM へ渡し、同じ内容のテストを
+  `apps/web/src/terminal/ghostty/core.test.ts` に持ちます。
+- 取り込み時: 上のテストが残っていることを確認します。
 
 ### 18. Windows 子プロセス shim 回避・ツリー kill とパイプ回収・非 Git フォルダ走査の `git` spawn 抑止
 
@@ -300,7 +297,7 @@ fork の重複を消します。意図が反映されていなければ、新し
      実行は PID 再利用誤殺リスクがあるため `hasExited` ガードを維持しつつ成功時冪等・上限時間付き（`killWindowsProcessTree`）にし、
      親終了後は孤児への `taskkill` は行わず無通信パイプ待機のみ打ち切る（Windows 限定・I/O poll 2 ターン確認付きの
      `makePostExitStreamDrain` と `rpc.ts`）。あわせてスコープ終了上限（`runScopedWithBoundedClose`）、`SpawnWorker` の親終了後パイプ
-     `destroy` 転送と `killTree` の終了済み親 `SIGKILL` フォールバック抑止、`CodexProvider` の POSIX 専用 `pgrep -g` スキップを入れる。
+     `destroy` 転送と、Windows の親終了後の reaper（`launchReaper`。upstream の `killTree` を置き換えた）、`CodexProvider` の POSIX 専用 `pgrep -g` スキップを入れる。
   3. `.t3/scratch/...` 等の非 Git ディレクトリに対する毎回の `git` spawn 連鎖を防ぐため、`cwd` から親方向への `.git`（ディレクトリ・
      ファイル・symlink）と bare/gitdir `HEAD`、および明示 `GIT_DIR` 等の環境変数を保守的に FS 先行判定する `hasGitRepositoryCandidate` を
      `GitVcsDriver` / `GitVcsDriverCore` / `GitWorkflowService.headPath` に入れ、`VcsStatusBroadcaster.awaitInitializedHead` の初回
@@ -314,6 +311,12 @@ fork の重複を消します。意図が反映されていなければ、新し
   - テスト: `rpc.test.ts`、`snapshotProbe.test.ts`、`processRunner.test.ts`、`SpawnWorker.test.ts`、`GitVcsDriver.test.ts`、`VcsDriverRegistry.test.ts`
 - 取り込み時: upstream が `@effect/platform-node-shared` の Windows stdio ドレイン上限、Pi ネイティブ `.exe` 探索、
   または `GitVcsDriver` の非リポジトリ FS 先行判定を入れたら upstream を優先し、重複分を削る。
+  v0.1.18 は Effect を 4.2.2 に上げ、`patches/@effect__platform-node-shared@4.2.2.patch` に移しました（fork の変更は `taskkill` とパイプ回収、
+  `layerWithSpawn`、`"lost"`、`proxyProcess*`）。4.2.2 は、scope を閉じるとき `isReferenced` の子の stdio を破棄するので、fork の「`releaseProcess` の後に
+  `killSpawn` の stdout/stderr を破棄する」hunk は消しました。`SpawnWorker.ts` の Worker 本体は upstream の `spawn.raw.cjs` に移ったので、
+  FD 1/2 の `destroy` を読み捨てにする fork の変更は、そのファイルの `case "destroy":` にあります。`StdioMcp.ts` は piped な Worker の子を
+  `"killsTree" in child` で判別するので、`WorkerChild.killsTree`（`spawnPiped` が `true` にする）を残します。
+  `t3 project` の CLI が Windows で `SpawnWorker.layer` を使う変更（`layerProjectCliSpawner`）は、upstream が移した `cli/projectOffline.ts` にあります。
 
 ### 19. Forgejo / Gitea の Actions チェックログ取得と再実行（PR #1、`a5f87efad` / `ffb2e866c`）
 
@@ -352,6 +355,12 @@ fork の重複を消します。意図が反映されていなければ、新し
   - テスト: `windowsTcpListeners.test.ts`、`os-jank.test.ts`、`RepositoryIdentityResolver.test.ts`、`Manager.test.ts`
 - 取り込み時: upstream が各箇所をネイティブ API（または `t3-resource-monitor` 等）へ置き換えたら upstream を優先し、重複分を整理する。
   `windowsProcessEnvironment.ts` も v0.1.17 から upstream のネイティブ実装を使用する。
+  v0.1.18 では upstream がネイティブ読み取りを `windowsProcessTableSnapshot` の先頭に置いていたが、fork は `Manager.ts` の
+  `fallbackProcessTableSnapshot` へ移し、ネイティブが `null` のときだけ PowerShell を single-flight で呼ぶ。
+  `windowsTcpListeners.query` の netstat 結果は 1.5 秒キャッシュするが、`PortScanner.hasAgentServerForThreads` のようにセッションを閉じる・保つ判断は
+  `{ fresh: true }` でキャッシュを使わず読み直す（upstream の「PID の再利用で pin しない」テストが、時計を進めずに listener を入れ替えるため）。
+  upstream が download や transport 失敗に待ちつきの再試行（`DOWNLOAD_RETRY`）を入れたため、fork の `pinnedRuntime`・`selfUpdate` の TLS エラー試験は
+  最初の要求の後で `TestClock.adjust` する。
 
 ### 21. Windows の起動時プローブ・子プロセス入場・Git 検出の負荷を抑える
 
@@ -375,10 +384,16 @@ fork の重複を消します。意図が反映されていなければ、新し
   - 検出: `apps/server/src/sourceControl/` と Web／モバイルの discovery 購読、`apps/server/src/environment/TailscaleDiagnostics.ts`。
     `apps/server/src/provider/ProviderRegistry.ts` はモデルカタログ更新時に CLI 版キャッシュを失効させ、Windows ではプロバイダーを直列で再プローブする。
 - 取り込み時: 単一の spawn ロックと起動チケット、ACK と終了の区別、総数の枠を返した後も残る checkout 隔離を一緒に検証する。
+  v0.1.18 から Worker 本体は upstream の `process/spawn.raw.cjs`（`SpawnWorker.ts` は `rawAsset` で読む）で、fork の `destroy` 転送は
+  その `case "destroy":` にある。`SpawnWorker.ts` の `WorkerChild.killsTree`（piped Worker の子は `true`）は `mcp/StdioMcp.ts` が
+  `"killsTree" in child` で判別するので外さない。
   実 Worker 回帰テストと有限入場モデルは Win32 実機での停止確認に代わらない。診断用 Tailscale キャッシュを
   `policy/managedLimits.ts` の Serve 検査（fail-closed）へ流用しない。
 - 既知の残件（第 2 弾候補）: `process/externalLauncher.ts`（手動のファイル操作）、`peer/PeerNameLookup.ts`（peer DNS）、
   `provider/DocumentText.ts`（添付の文書抽出）は起動時・定常時の spawn 集中経路ではないため、直接起動のまま。
+- 取り込み時（`VcsStatusBroadcaster`）: v0.1.18 で、checkout 後の更新が 3 段（枝・ローカル状態・リモート）に分かれた。`index.lock` の解放再試行
+  （`retryAfterIndexUnlock`）は、index.lock で失敗するローカル状態の読み取り（中段の `publishCheckedOutStatus`）に掛ける。最終段（リモートの照合）に
+  掛けると、解放イベントが更新を起こさずテスト（`reconciles index.lock removal`）が止まる。
 - 取り込み時（テスト）: fork の `CheckpointStore.isGitRepository` は信頼を再検証する `detectVerified` を使うため、upstream の `CheckpointCaptureService.test.ts` の Git コマンド列 assertion に `rev-parse` が増える（`forkProbes`）。upstream がそのコマンド列を変えたら、この分だけ足して合わせる。
 - 既知の限界: ネイティブ呼び出しが永久に戻らず Worker も停止できない場合は安全側で起動チケットを保持し続ける。有限モデルはこの場合の進行を保証しない。
 
@@ -386,6 +401,8 @@ fork の重複を消します。意図が反映されていなければ、新し
 
 - `apps/server/src/mcp/McpClientOAuth.ts`: 待機していた更新は送信直前に現行の MCP 設定で OAuth の信頼先とクライアントを照合し、無効化・削除・変更で旧資格情報を送らない。
 - `apps/server/src/peer/handoff/HandoffScratch.ts`: 検査と tar の読み取りの間に元ファイルを差し替えられるため、No project の送信元でのパックだけを拒否する。通常の Git 移動と受信は変えない。
+- v0.1.18 の取り込み: `settings.mcpGatewayEnabled` が upstream で廃止されたため、`McpClientOAuth.test.ts` の「設定保存と競合する更新」は
+  `mcpServers` を全削除して更新を無効にする形に置き換えた。更新の可否は `gatewayCandidate` / `gatewayStillAllows` で判断する。
 - 取り込み時: upstream が各対策を実装したら upstream を優先する。scratch はリンクを追わず検査済みのファイル記述子から内容を取得するようになったら、ゲートを削除して公式実装に戻す。
 
 ### 23. 承認を尋ねられないクライアントでは、push フックを無効にして push せず失敗させる（`git log -S PUSH_HOOKS_UNASKABLE` で探せる）
@@ -513,7 +530,7 @@ fork の重複を消します。意図が反映されていなければ、新し
 
 ### toolchain と既知の失敗
 
-- `packageManager` は `pnpm@12.14.0`、`engines.node` は `26.13.1` です。無い機では、`pnpm` を作業ツリー直下の
+- `packageManager` は `pnpm@12.26.0`、`engines.node` は `26.15.1` です（v0.1.18 時点）。無い機では、`pnpm` を作業ツリー直下の
   `.tmp/` に入れ、`pnpm install --frozen-lockfile --ignore-scripts` で `node_modules/.bin/vp` を得ます。
   `prepare`（`vp config --no-agent`）は git hooks の dispatcher を入れ、設定を clone 単位で記録します。
   worktree から実行すると本体の clone にも影響しうるので、`--ignore-scripts` を付けます。
@@ -521,10 +538,21 @@ fork の重複を消します。意図が反映されていなければ、新し
   test が `browserType.launch: Executable doesn't exist` で落ちます。作業ツリー直下の `.tmp/pw` に入れれば、本体の環境を変えずに済みます:
   `PLAYWRIGHT_BROWSERS_PATH=$PWD/.tmp/pw node node_modules/.pnpm/playwright-core@<版>/node_modules/playwright-core/cli.js install chromium-headless-shell`。
   その後 `apps/web` で `PLAYWRIGHT_BROWSERS_PATH=… vp test run <対象のファイル>` を実行します。
+- `apps/desktop/scripts/browser-secret-native.test.mjs` は `pkg-config` が `libsecret-1` を見つけられない機（`libsecret-1-dev` が無い Linux）で
+  suite ごと落ちます。マージとは無関係です。
+- `packages/client-runtime/src/state/threadSnoozed.test.ts` は、機のロケールが日本語だと曜日が `木`/`月` になり、期待値の `Thu`/`Mon` と合わず落ちます。
+  マージとは無関係です（`LANG=C` で確認できます）。
 - `packages/ssh/src/tunnel.test.ts` の次の 2 件は、テストの子プロセスが `sh` の既定 PATH しか持たないので、
   node を `/usr/bin` の外（mise など）に入れた機では `exec: node: not found` で落ちます。マージとは無関係です。
   - `archive launch script > a reconnect from an older client keeps a newer managed server running`
   - `archive launch script > a newer client still replaces an older managed server`
+- `apps/server` の `src/peer/PeerLinks.test.ts`（`reaches a peer by host name while unseen slow names are held and more names queue`、
+  `resolves a link at its answering address without waiting out a sleeping first`）と、`src/provider/Drivers/AntigravityRuntimeHealth.test.ts`
+  （`reports error for an incompatible PATH agy and recovers after an in-place upgrade`）は、v0.1.18 のままでも、この機で落ちます
+  （`PeerLinkError: Box did not answer at http://127.0.0.1:…`）。マージとは無関係と見ていますが、原因は調べていません。
+- web の browser テストは、`node_modules/.vite` が冷えている最初の実行で、依存の再最適化が走って `Failed to fetch dynamically imported module` や
+  `Invalid hook call`（React が 2 つ）で落ちることがあります。もう一度実行すると通ります（`FileBrowserPanel.browser.test.tsx` で確認）。
+  `imageDecode.browser.test.ts` の TIFF の 1 件は、日本語ロケールだとメッセージが翻訳されて落ちます（`LANG=C` で通ります）。
 
 ## fork のリリース手順
 

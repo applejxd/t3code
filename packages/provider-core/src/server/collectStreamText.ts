@@ -118,7 +118,13 @@ export const runScopedWithBoundedClose = Effect.fnUntraced(function* <A, E, R>(
     Scope.provide(scope),
     Effect.onExit((exit) =>
       Effect.gen(function* () {
-        const closeFiber = yield* Scope.close(scope, exit).pipe(Effect.forkDetach);
+        // Started in place, so a close that finishes at once adds no wait for the caller to lose
+        // a race against a timer to.
+        const closeFiber = yield* Scope.close(scope, exit).pipe(
+          Effect.forkDetach({ startImmediately: true }),
+        );
+        // A finished close still reports its failure, as one that ends inside the deadline does.
+        if (closeFiber.pollUnsafe() !== undefined) return yield* Fiber.join(closeFiber);
         yield* Fiber.join(closeFiber).pipe(
           Effect.timeoutOption(closeDeadline),
           Effect.provideService(Clock.Clock, wallClock),
@@ -168,7 +174,7 @@ export const collectUint8StreamChunks = <E>(input: CollectUint8StreamInput<E>) =
         }),
         (state, chunk): CollectState => {
           // Keep draining after truncation; killing a child on Windows can invoke expensive taskkill.
-          if (state.truncated) {
+          if (state.truncated || chunk.byteLength === 0) {
             return state;
           }
 
@@ -231,12 +237,25 @@ export const collectUint8StreamChunks = <E>(input: CollectUint8StreamInput<E>) =
   });
 };
 
+// A byte cap can cut the last character; drop that valid incomplete tail, but still flag corrupt bytes.
+const decodeTruncatedUtf8 = (
+  bytes: Uint8Array,
+): Pick<CollectedUint8StreamText, "text" | "invalidUtf8"> => {
+  try {
+    const decoder = new TextDecoder("utf-8", { fatal: true, ignoreBOM: true });
+    return { text: decoder.decode(bytes, { stream: true }), invalidUtf8: false };
+  } catch {
+    return decodeUtf8(bytes);
+  }
+};
+
 export const collectUint8StreamText = <E>(
   input: CollectUint8StreamInput<E> & { readonly truncatedMarker?: string | null | undefined },
 ): Effect.Effect<CollectedUint8StreamText, E> =>
   collectUint8StreamChunks(input).pipe(
     Effect.map(({ chunks, bytes, truncated }) => {
-      const decoded = decodeUtf8(Buffer.concat(chunks, bytes));
+      const collected = Buffer.concat(chunks, bytes);
+      const decoded = truncated ? decodeTruncatedUtf8(collected) : decodeUtf8(collected);
       const marker = input.truncatedMarker ?? "";
       return {
         text: truncated ? decoded.text + marker : decoded.text,

@@ -4,7 +4,7 @@ import * as NodeHttp from "node:http";
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { assert, it } from "@effect/vitest";
-import type { ResolvedMcpServer } from "@t3tools/contracts";
+import type { ResolvedMcpServer } from "@t3tools/contracts/agentTools";
 import * as Deferred from "effect/Deferred";
 import * as Effect from "effect/Effect";
 import * as Exit from "effect/Exit";
@@ -14,7 +14,7 @@ import * as Logger from "effect/Logger";
 import * as Option from "effect/Option";
 import * as Queue from "effect/Queue";
 import * as TestClock from "effect/testing/TestClock";
-import { FetchHttpClient } from "effect/http";
+import * as FetchHttpClient from "effect/http/FetchHttpClient";
 
 import * as ServerSecretStore from "../auth/ServerSecretStore.ts";
 import * as ServerConfig from "../config.ts";
@@ -462,7 +462,6 @@ it.effect("refreshes an idle sign-in ahead of its expiry", () =>
     };
     const settings = yield* Settings.ServerSettingsService;
     yield* settings.updateSettings({
-      mcpGatewayEnabled: true,
       mcpServers: { [server.name]: { enabled: true, transport: server.transport } },
     });
     const oauth = yield* signedIn(server);
@@ -514,7 +513,6 @@ it.effect("refreshes staggered grants in FIFO order after the first POST finishe
       transport: { type: "http" as const, url: mock.url, headers: [], oauth: { clientId: name } },
     }));
     yield* settings.updateSettings({
-      mcpGatewayEnabled: true,
       mcpServers: Object.fromEntries(
         servers.map(({ name, transport }) => [name, { enabled: true, transport }]),
       ),
@@ -554,7 +552,6 @@ it.effect.each(["response", "timeout"] as const)(
         transport: { type: "http" as const, url: mock.url, headers: [] },
       }));
       yield* settings.updateSettings({
-        mcpGatewayEnabled: true,
         mcpServers: Object.fromEntries(
           servers.map(({ name, transport }) => [name, { enabled: true, transport }]),
         ),
@@ -585,17 +582,19 @@ it.effect.each(["response", "timeout"] as const)(
       yield* Effect.promise(() => arrived.promise);
 
       const save = yield* settings
-        .updateSettings({ mcpGatewayEnabled: false })
+        .updateSettings({
+          mcpServers: Object.fromEntries(servers.map(({ name }) => [name, null])),
+        })
         .pipe(Effect.forkChild({ startImmediately: true }));
       assert.isUndefined(save.pollUnsafe(), "the settings save overtook the refresh POST");
-      assert.isTrue((yield* settings.getSettings).mcpGatewayEnabled);
+      assert.lengthOf(Object.keys((yield* settings.getSettings).mcpServers), servers.length);
       if (finish === "response") {
         release.resolve();
       } else {
         yield* TestClock.adjust("15 seconds");
         assert.isDefined(save.pollUnsafe(), "the save waited past the first POST deadline");
       }
-      assert.isFalse((yield* Fiber.join(save)).mcpGatewayEnabled);
+      assert.lengthOf(Object.keys((yield* Fiber.join(save)).mcpServers), 0);
       yield* Deferred.await(stopped);
       assert.deepStrictEqual(mock.grants, [
         ...servers.map(() => "authorization_code"),
@@ -628,7 +627,6 @@ it.effect.each([
     } as const;
     const server = { name: "idle", transport } satisfies ResolvedMcpServer;
     yield* settings.updateSettings({
-      mcpGatewayEnabled: true,
       mcpServers: { idle: { enabled: true, transport } },
     });
     const stopped = yield* Deferred.make<Fiber.Fiber<unknown, unknown>>();
@@ -696,6 +694,36 @@ it.effect("finds metadata under an issuer's path and in a sign-in challenge", ()
       assert.strictEqual(yield* oauth.status(server), "signedOut", discovery);
     }
   }).pipe(Effect.scoped, Effect.provide(layer)),
+);
+
+it.effect(
+  "distinguishes an untrusted MCP certificate from a failed connection and an HTTP 405",
+  () =>
+    Effect.gen(function* () {
+      const oauth = yield* McpClientOAuth.McpClientOAuth;
+      const server: ResolvedMcpServer = {
+        name: "private",
+        transport: {
+          type: "http",
+          url: "https://private.example/mcp",
+          headers: [{ name: "Authorization", value: "secret", sensitive: true }],
+        },
+      };
+      const check = (code?: string) =>
+        oauth.status(server).pipe(
+          Effect.provideService(FetchHttpClient.Fetch, async (_, init) => {
+            if (init?.method === "HEAD" && code !== undefined) {
+              throw new TypeError("fetch failed", {
+                cause: Object.assign(new Error("private details"), { code }),
+              });
+            }
+            return new Response(null, { status: 405 });
+          }),
+        );
+      assert.strictEqual(yield* check("UNABLE_TO_GET_ISSUER_CERT_LOCALLY"), "untrustedCertificate");
+      assert.strictEqual(yield* check("ECONNREFUSED"), "unreachable");
+      assert.strictEqual(yield* check(), "noSignIn");
+    }).pipe(Effect.scoped, Effect.provide(layer)),
 );
 
 it.effect("reads no metadata past its size limit", () =>

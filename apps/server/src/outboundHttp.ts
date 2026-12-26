@@ -1,3 +1,5 @@
+// oxlint-disable-next-line effecttsgo/node-builtin-import -- Effect Crypto has no X.509 parser.
+import * as NodeCrypto from "node:crypto";
 import * as NodeModule from "node:module";
 import * as NodeNet from "node:net";
 import * as NodeTls from "node:tls";
@@ -12,7 +14,6 @@ const DEFAULT_LOOPBACK_NO_PROXY = ["127.0.0.1", "localhost", "::1"] as const;
 const ERROR_CODE_PATTERN = /^[A-Z][A-Z0-9_]{1,63}$/;
 const PROXY_TUNNEL_STATUS_PATTERN = /Proxy response \((\d{3})\) !== 200 when HTTP Tunneling/i;
 const PROXY_AUTH_REQUIRED_PATTERN = /Proxy Authentication Required \(407\)/i;
-const EXPLICIT_CA_FLAG_PATTERN = /(?:^|\s)--use-(?:system|openssl|bundled)-ca(?:\s|$)/;
 
 /** Node 26 bundles h2-capable undici 8; Node 22/24 and Electron stay on HTTP/1.1 with 6/7. */
 export const builtinFetchUsesHttp2 = (bundledUndiciVersion: string | undefined) =>
@@ -73,7 +74,7 @@ export function resolveAutoEnvProxyConfig(
  */
 export function makeHttp1Dispatcher(
   undici: typeof Undici,
-  options: Pick<Undici.Agent.Options, "connect"> = {},
+  options: Pick<Undici.EnvHttpProxyAgent.Options, "connect" | "proxyTls" | "requestTls"> = {},
   // Node's agent comes from its internal undici copy, so `instanceof` against the npm class is false.
   proxy: Undici.EnvHttpProxyAgent.Options | undefined = undici.getGlobalDispatcher().constructor
     .name === "EnvHttpProxyAgent"
@@ -87,7 +88,8 @@ export function makeHttp1Dispatcher(
         ...options,
         allowH2: false,
         // ProxyAgent's connector forces h2 and ignores allowH2; replace it for HTTPS proxies.
-        clientFactory: (origin) => new undici.Pool(origin, { allowH2: false }),
+        clientFactory: (origin) =>
+          new undici.Pool(origin, { allowH2: false, connect: options.proxyTls ?? {} }),
       });
 }
 
@@ -128,54 +130,6 @@ export function configureOutboundFetchDispatcher(options?: {
 
   if (forceHttp1) {
     undici.setGlobalDispatcher(new undici.Agent({ allowH2: false }));
-  }
-}
-
-/**
- * Merges OS root certificates into Node's default trust store so corporate proxy CAs work
- * alongside bundled roots and NODE_EXTRA_CA_CERTS without disabling TLS verification.
- */
-export function installSystemCaCertificates(options?: {
-  readonly execArgv?: ReadonlyArray<string>;
-  readonly nodeOptions?: string | undefined;
-  readonly tls?: {
-    readonly getCACertificates: (type: "default" | "system") => ReadonlyArray<string>;
-    readonly setDefaultCACertificates: (certs: ReadonlyArray<string>) => void;
-  };
-}): boolean {
-  const execArgv = options?.execArgv ?? process.execArgv;
-  const nodeOptions =
-    options !== undefined && "nodeOptions" in options
-      ? options.nodeOptions
-      : process.env.NODE_OPTIONS;
-  if (
-    execArgv.includes("--use-system-ca") ||
-    execArgv.includes("--use-openssl-ca") ||
-    execArgv.includes("--use-bundled-ca") ||
-    (nodeOptions !== undefined && EXPLICIT_CA_FLAG_PATTERN.test(nodeOptions))
-  ) {
-    return false;
-  }
-  const tls = options?.tls ?? NodeTls;
-  if (
-    typeof tls.getCACertificates !== "function" ||
-    typeof tls.setDefaultCACertificates !== "function"
-  ) {
-    return false;
-  }
-  try {
-    const current = tls.getCACertificates("default");
-    // --use-openssl-ca roots are not enumerable; replacing an empty list would discard them.
-    if (current.length === 0) return false;
-    const system = tls.getCACertificates("system");
-    if (system.length === 0) return false;
-    const existing = new Set(current);
-    const additions = system.filter((certificate) => !existing.has(certificate));
-    if (additions.length === 0) return false;
-    tls.setDefaultCACertificates([...current, ...additions]);
-    return true;
-  } catch {
-    return false;
   }
 }
 
@@ -260,6 +214,39 @@ export function ignoreMacosTypeOfServiceEinval(
       throw error;
     }
   };
+}
+
+type CaStore = {
+  getCACertificates: typeof NodeTls.getCACertificates;
+  setDefaultCACertificates?: typeof NodeTls.setDefaultCACertificates | undefined;
+};
+
+/** Add the OS roots that a corporate proxy or private server may rely on. */
+export function trustSystemCertificates(tls: CaStore = NodeTls): void {
+  const current = tls.getCACertificates("default");
+  // With --use-openssl-ca only NODE_EXTRA_CA_CERTS is enumerable. Replacing it drops OpenSSL roots.
+  if (current.length <= tls.getCACertificates("extra").length) return;
+  const known = new Set(current);
+  // oxlint-disable-next-line effecttsgo/global-date -- TLS is configured before the CLI runtime starts.
+  const now = Date.now();
+  // An expired issuer in the trust store can shadow a valid chain sent by the server.
+  const added = tls
+    .getCACertificates("system")
+    .filter(
+      (cert) =>
+        !known.has(cert) && new NodeCrypto.X509Certificate(cert).validToDate.getTime() > now,
+    );
+  if (added.length === 0) return;
+  const ca = [...current, ...added];
+  if (tls.setDefaultCACertificates) {
+    tls.setDefaultCACertificates(ca);
+    return;
+  }
+  // Node 22.16-22.18 and 23 need fetch to carry the CAs on direct, proxy and tunneled connections.
+  const undici = loadUndici();
+  undici.setGlobalDispatcher(
+    makeHttp1Dispatcher(undici, { connect: { ca }, proxyTls: { ca }, requestTls: { ca } }),
+  );
 }
 
 /**

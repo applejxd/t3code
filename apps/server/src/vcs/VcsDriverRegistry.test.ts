@@ -12,8 +12,8 @@ import {
   VcsProcessExitError,
   VcsProcessSpawnError,
   VcsProcessTimeoutError,
-} from "@t3tools/contracts";
-import { ChildProcessSpawner } from "effect/process";
+} from "@t3tools/contracts/vcs";
+import * as ChildProcessSpawner from "effect/process/ChildProcessSpawner";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 
 import * as VcsProcess from "./VcsProcess.ts";
