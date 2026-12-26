@@ -2,7 +2,7 @@ import {
   WORKSPACE_FILE_UPLOAD_URL_TTL_MS,
   type ProjectCreateUploadUrlInput,
   type ProjectCreateUploadUrlResult,
-} from "@t3tools/contracts";
+} from "@t3tools/contracts/project";
 import * as Clock from "effect/Clock";
 import * as Effect from "effect/Effect";
 import * as Option from "effect/Option";

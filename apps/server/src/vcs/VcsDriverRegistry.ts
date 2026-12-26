@@ -10,8 +10,12 @@ import * as Schema from "effect/Schema";
 
 const encodeLayoutToken = Schema.encodeSync(Schema.fromJsonString(Schema.Unknown));
 
-import type { VcsDriverKind, VcsError, VcsRepositoryIdentity } from "@t3tools/contracts";
-import { VcsUnsupportedOperationError } from "@t3tools/contracts";
+import {
+  type VcsDriverKind,
+  type VcsError,
+  type VcsRepositoryIdentity,
+  VcsUnsupportedOperationError,
+} from "@t3tools/contracts/vcs";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import * as GitVcsDriver from "./GitVcsDriver.ts";
 import {

@@ -1,4 +1,5 @@
 import { thrownErrorMessage } from "@t3tools/client-runtime/errors";
+import { projectEntryPath, projectPanelPath } from "@t3tools/client-runtime/project-entry-path";
 import { contextMenuSourceOf } from "../../contextMenuSource";
 
 import { RefreshIcon } from "~/components/ui/refresh-icon";
@@ -6,16 +7,14 @@ import type {
   ContextMenuItem as TreeContextMenuItem,
   ContextMenuOpenContext as TreeContextMenuOpenContext,
 } from "@pierre/trees";
-import {
-  AuthFilesystemWriteScope,
-  type ContextMenuItem,
-  type ContextMenuSource,
-  type EnvironmentId,
-  type ProjectEntry,
-} from "@t3tools/contracts";
+import { AuthFilesystemWriteScope } from "@t3tools/contracts/auth";
+import type { EnvironmentId } from "@t3tools/contracts/baseSchemas";
+import type { ContextMenuItem, ContextMenuSource } from "@t3tools/contracts/ipc";
+import type { ProjectEntry } from "@t3tools/contracts/project";
 import { FileTree, useFileTree, useFileTreeSearch, useFileTreeSelector } from "@pierre/trees/react";
 import { settlePromise, squashAtomCommandFailure } from "@t3tools/client-runtime/state/runtime";
 import { serializeComposerFileLink } from "@t3tools/shared/composerTrigger";
+import { resolveEventKeys } from "@t3tools/shared/keybindingMatching";
 import * as AsyncResult from "effect/reactivity/AsyncResult";
 import * as Cause from "effect/Cause";
 import { part, plural, T, useGT, useMessages, Var } from "gt-react";
@@ -31,6 +30,7 @@ import {
   AlertDialogPopup,
   AlertDialogTitle,
 } from "~/components/ui/alert-dialog";
+import { dismissChatOverlaysIn } from "~/components/chat/dismissChatOverlaysIn";
 import { Button } from "~/components/ui/button";
 import { InputGroup, InputGroupInput } from "~/components/ui/input-group";
 import { toastManager } from "~/components/ui/toast";
@@ -74,6 +74,8 @@ import {
 import { buildFileTreePathUpdates, shouldRebuildFileTree } from "./fileTreePathReconciliation";
 import { loadFileAncestors } from "./loadFileAncestors";
 import { useDirectoryEntries } from "./useDirectoryEntries";
+import { useFileCopy } from "./useFileCopy";
+import { useFileDownload } from "./useFileDownload";
 import { useProjectPathSearch } from "~/state/queries";
 import type { FileTabMode } from "~/rightPanelStore";
 import { cn, isMacPlatform } from "~/lib/utils";
@@ -89,6 +91,7 @@ interface FileBrowserPanelProps {
   selectedPathRevealId: number;
   onOpenFile: (relativePath: string, tabMode?: FileTabMode) => void;
   onOpenFilePreview?: (relativePath: string) => void;
+  onSelectedFilesChange?: (paths: readonly string[]) => void;
   /** Host-folder entries use absolute paths. Avoid full traversal: disable expand-all and search only
    * loaded folders. */
   hostFolder?: boolean;
@@ -138,6 +141,7 @@ function FileSearchField({
     <InputGroup variant="ghost" className="h-7 min-w-0 flex-1">
       {/* Native search inputs clear on Escape even during IME composition. */}
       <InputGroupInput
+        dir="ltr"
         ref={ref}
         type="text"
         role="searchbox"
@@ -203,22 +207,26 @@ export default function FileBrowserPanel({
   environmentId,
   cwd,
   projectName,
-  selectedPath,
+  selectedPath: requestedPath,
   selectedPathRevealId,
   onOpenFile,
   onOpenFilePreview,
+  onSelectedFilesChange,
   onRefreshSelectedFile,
   onDeletedPath,
   workspaceMutationId,
   hostFolder = false,
   answersPanelFind = false,
 }: FileBrowserPanelProps) {
-  const panelPath = (relativePath: string) =>
-    hostFolder ? joinHostPath(cwd, relativePath) : relativePath;
+  const selectedPath =
+    requestedPath && !hostFolder ? projectEntryPath(requestedPath) : requestedPath;
+  const hostEntryPath = (path: string) => joinHostPath(cwd, path);
+  const panelPath = hostFolder ? hostEntryPath : projectPanelPath;
   const gt = useGT();
   const messages = useMessages();
   const { resolvedTheme } = useTheme();
   const composerRef = useComposerHandleContext();
+  const view = useOwnerWindow();
   const fileContextMenu = useFileContextMenu(environmentId);
   const { canReadFiles } = useFilesystemReadAccess(environmentId, messages);
   const canWriteFiles = useEnvironmentScope(environmentId, AuthFilesystemWriteScope);
@@ -243,6 +251,8 @@ export default function FileBrowserPanel({
   } | null>(null);
   const [deleteDialogOpen, setDeleteDialogOpen] = useState(false);
   const [deletingEntry, setDeletingEntry] = useState(false);
+  const downloadFile = useFileDownload(environmentId);
+  const copyFile = useFileCopy(environmentId);
   const {
     entries: directoryEntries,
     load,
@@ -267,6 +277,7 @@ export default function FileBrowserPanel({
   const entryKindsRef = useRef(entryKinds);
   const previousTreePathsRef = useRef<readonly string[] | null>(null);
   const syncingSelectionRef = useRef(false);
+  const selectedFilesRef = useRef<readonly string[]>([]);
   const treeSelectionPathRef = useRef<string | null>(null);
   const handledRevealRef = useRef<{ path: string; revealId: number } | null>(null);
   // Tree path of the revealed row. Folders restored or loaded later insert rows above it, so each
@@ -281,44 +292,27 @@ export default function FileBrowserPanel({
     source: ContextMenuSource;
   } | null>(null);
 
-  const startDownload = useStableCallback(
-    async (relativePath: string, kind: "file" | "directory") => {
-      const targetName =
-        kind === "directory"
-          ? `${fileNameFromWorkspacePath(relativePath, projectName)}.zip`
-          : fileNameFromWorkspacePath(relativePath, "file");
-      setDownloadingLabel(targetName);
-      await downloadWorkspaceAsset({
-        environmentId,
-        httpBaseUrl,
-        resource:
-          kind === "directory"
-            ? {
-                _tag: "workspace-directory-archive",
-                cwd,
-                path: panelPath(relativePath),
-              }
-            : {
-                _tag: "draft-workspace-file",
-                cwd,
-                path: panelPath(relativePath),
-                disposition: "attachment",
-              },
-        fileName: targetName,
-      })
-        .catch((error: unknown) => {
-          toastManager.add({
-            type: "error",
-            title:
-              kind === "directory" ? gt`Could not download folder` : gt`Could not download file`,
-            description: thrownErrorMessage(error, messages) ?? gt`Please try again.`,
-          });
-        })
-        .finally(() => {
-          setDownloadingLabel((current) => (current === targetName ? null : current));
+  // Files download through upstream's `useFileDownload`; this saves a folder as a ZIP.
+  const startDownload = useStableCallback(async (relativePath: string) => {
+    const targetName = `${fileNameFromWorkspacePath(relativePath, projectName)}.zip`;
+    setDownloadingLabel(targetName);
+    await downloadWorkspaceAsset({
+      environmentId,
+      httpBaseUrl,
+      resource: { _tag: "workspace-directory-archive", cwd, path: panelPath(relativePath) },
+      fileName: targetName,
+    })
+      .catch((error: unknown) => {
+        toastManager.add({
+          type: "error",
+          title: gt`Could not download folder`,
+          description: thrownErrorMessage(error, messages) ?? gt`Please try again.`,
         });
-    },
-  );
+      })
+      .finally(() => {
+        setDownloadingLabel((current) => (current === targetName ? null : current));
+      });
+  });
 
   const runUploads = useStableCallback(
     async (targetDirectory: string, files: ReadonlyArray<UploadSourceFile>) => {
@@ -463,19 +457,19 @@ export default function FileBrowserPanel({
       };
       const fileMenuItems = fileContextMenu.buildItems(fileTarget);
       const isFile = entryKindsRef.current.get(relativePath) === "file";
+      const selectedFiles = selectedFilesRef.current;
+      const downloadPaths = selectedFiles.includes(item.path) ? selectedFiles : [item.path];
+      const count = downloadPaths.length;
       const canOpenPreview =
         onOpenFilePreview !== undefined && isFile && isMarkdownPreviewFile(relativePath);
       const transferMenuItems: ContextMenuItem<string>[] = [];
-      if (canReadFiles) {
-        transferMenuItems.push(
-          item.kind === "directory"
-            ? { id: "download-zip", label: gt`Download as ZIP`, separatorBefore: true }
-            : {
-                id: "download",
-                label: gt({ context: "verb, saves a file" })`Download`,
-                separatorBefore: true,
-              },
-        );
+      // Files download through the shared file Download item above; only folders are zipped here.
+      if (canReadFiles && item.kind === "directory") {
+        transferMenuItems.push({
+          id: "download-zip",
+          label: gt`Download as ZIP`,
+          separatorBefore: true,
+        });
       }
       if (canUploadFiles && uploadProgress === null && item.kind === "directory") {
         transferMenuItems.push({
@@ -500,6 +494,20 @@ export default function FileBrowserPanel({
             ...(isFile ? [{ id: "open-in-new-tab", label: gt`Open in new tab` }] : []),
             ...(canOpenPreview ? [{ id: "open-preview", label: gt`Open preview` }] : []),
             ...fileMenuItems,
+            ...(downloadFile && item.kind !== "directory"
+              ? [
+                  {
+                    id: "download",
+                    label:
+                      count > 1
+                        ? gt`${plural({ count }, { one: part`Download ${{ count }} file`, other: part`Download ${{ count }} files` })}`
+                        : gt({ context: "verb, saves a file" })`Download`,
+                  },
+                ]
+              : []),
+            ...(copyFile && item.kind !== "directory"
+              ? [{ id: "copy-file", label: gt`Copy file` }]
+              : []),
             { id: "copy-path", label: gt`Copy path` },
             { id: "copy-mention", label: gt`Copy mention` },
             { id: "add-to-chat", label: gt`Add to chat` },
@@ -525,11 +533,15 @@ export default function FileBrowserPanel({
           return;
         }
         if (clicked === "download") {
-          await startDownload(relativePath, "file");
+          downloadFile?.(cwd, downloadPaths.map(panelPath));
+          return;
+        }
+        if (clicked === "copy-file") {
+          copyFile?.(cwd, panelPath(relativePath));
           return;
         }
         if (clicked === "download-zip") {
-          await startDownload(relativePath, "directory");
+          await startDownload(relativePath);
           return;
         }
         if (clicked === "upload-here") {
@@ -574,7 +586,9 @@ export default function FileBrowserPanel({
               title: gt`Unable to add to chat`,
               description: gt`The chat isn't ready to accept input right now.`,
             });
+            return;
           }
+          dismissChatOverlaysIn(view);
         }
       }).then((result) => {
         if (!AsyncResult.isSuccess(result)) throw Cause.squash(result.cause);
@@ -584,9 +598,7 @@ export default function FileBrowserPanel({
 
   const loadingDirectoriesRef = useRef(loadingDirectories);
   const revalidateDirectory = useStableCallback(revalidate);
-  const dragMention = createFileTreeDragMentionController(
-    hostFolder ? { mentionPath: (path: string) => joinHostPath(cwd, path) } : {},
-  );
+  const dragMention = createFileTreeDragMentionController({ mentionPath: panelPath });
   const { model } = useFileTree({
     composition: {
       contextMenu: {
@@ -605,6 +617,8 @@ export default function FileBrowserPanel({
     onSelectionChange: (selectedPaths) => {
       // Update drag selection even for reveals so subsequent drags cannot use stale paths.
       dragMention.handleSelectionChange(selectedPaths);
+      selectedFilesRef.current = selectedPaths.filter((path) => !path.endsWith("/"));
+      onSelectedFilesChange?.(selectedFilesRef.current.map(panelPath));
       if (syncingSelectionRef.current) return;
       if (dragMention.isDragInProgress()) {
         return;
@@ -638,6 +652,8 @@ export default function FileBrowserPanel({
     loadingDirectoriesRef.current = loadingDirectories;
     model.setComposition(model.getComposition());
   }, [loadingDirectories, model]);
+  // oxlint-disable-next-line t3code/no-unreasoned-state-sync -- the selection lives in the Pierre tree model, which is gone once this panel unmounts
+  useEffect(() => () => onSelectedFilesChange?.([]), [onSelectedFilesChange]);
   const search = useFileTreeSearch(model);
   // Pierre restores the unfiltered tree when a search has no matches.
   const hasNoSearchMatches = search.value.trim().length > 0 && search.matchingPaths.length === 0;
@@ -663,7 +679,6 @@ export default function FileBrowserPanel({
     searchInputRef.current?.focus();
     searchInputRef.current?.select();
   };
-  const view = useOwnerWindow();
   const onPanelAction = useEffectEvent((action: PreviewAction) => {
     // Hidden panel tabs stay mounted; only the visible Files tab answers.
     if (action === "find" && searchInputRef.current?.getClientRects().length) focusSearch();
@@ -974,7 +989,7 @@ export default function FileBrowserPanel({
       onKeyDown={(event) => {
         stopFollowingReveal();
         const isModPressed = isMacPlatform(navigator.platform) ? event.metaKey : event.ctrlKey;
-        if (!isModPressed || event.altKey || event.shiftKey || event.key.toLowerCase() !== "f")
+        if (!isModPressed || event.altKey || event.shiftKey || !resolveEventKeys(event).has("f"))
           return;
         event.preventDefault();
         focusSearch();

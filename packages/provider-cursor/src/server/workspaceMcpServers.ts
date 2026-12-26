@@ -10,6 +10,7 @@ import { spawnAndCollect } from "@t3tools/provider-core/server/snapshotProbe";
 import { parse as parseJsonc, type ParseError } from "jsonc-parser";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import { hasGitRepositoryCandidate } from "@t3tools/shared/gitRepositoryCandidate";
+import { resolveSpawnCommand } from "@t3tools/shared/shell";
 
 // The SDK's own placeholder grammar: `${env:NAME}`, `${NAME}` and `${NAME:-default}`.
 const PLACEHOLDER_PATTERN = /\$\{(?:env:([A-Za-z_][A-Za-z0-9_]*)|([^:}]+)(?::-([^}]*))?)\}/g;
@@ -103,11 +104,16 @@ export const cursorWorkspaceMcpServers = Effect.fn("cursorWorkspaceMcpServers")(
     );
 
   const hostEnvironment = yield* HostProcess.Environment;
-  const root = (yield* hasGitRepositoryCandidate(fileSystem, path, cwd, hostEnvironment))
-    ? yield* spawnAndCollect(
-        "git",
-        ChildProcess.make("git", ["rev-parse", "--show-toplevel"], { cwd }),
-      ).pipe(Effect.option)
+  const inRepository = yield* hasGitRepositoryCandidate(fileSystem, path, cwd, hostEnvironment);
+  const root = inRepository
+    ? yield* resolveSpawnCommand("git", ["rev-parse", "--show-toplevel"]).pipe(
+        Effect.flatMap((git) =>
+          spawnAndCollect(
+            "git",
+            ChildProcess.make(git.command, git.args, { cwd, shell: git.shell }),
+          ).pipe(Effect.option),
+        ),
+      )
     : Option.none();
   const projectRoot =
     Option.isSome(root) && root.value.code === 0 ? root.value.stdout.replace(/\n$/, "") : cwd;

@@ -1,7 +1,7 @@
 import * as NodeCrypto from "@effect/platform-node/NodeCrypto";
 import * as NodeServices from "@effect/platform-node/NodeServices";
 import { assert, it } from "@effect/vitest";
-import { SERVER_EXIT_CODE_MANAGED_POLICY } from "@t3tools/contracts";
+import { SERVER_EXIT_CODE_MANAGED_POLICY } from "@t3tools/contracts/desktopBootstrap";
 import * as HostProcess from "@t3tools/shared/HostProcess";
 import { WindowsShellEnvironment } from "@t3tools/shared/shell";
 import * as ConfigProvider from "effect/ConfigProvider";
@@ -10,13 +10,13 @@ import * as Path from "effect/Path";
 import * as Runtime from "effect/Runtime";
 import * as NetService from "@t3tools/shared/Net";
 import * as Effect from "effect/Effect";
-import type { Command } from "effect/cli";
+import type * as Command from "effect/cli/Command";
 import * as FetchHttpClient from "effect/http/FetchHttpClient";
 import * as Layer from "effect/Layer";
 import * as TestConsole from "effect/testing/TestConsole";
 
 import { makeCli, runCliWith } from "./binCli.ts";
-import { PosixShellProbeExecFile } from "./os-jank.ts";
+import { PosixShellProbe } from "./os-jank.ts";
 
 const CliTestLayer = Layer.mergeAll(
   NodeServices.layer,
@@ -57,7 +57,7 @@ it.live.each([
         }),
         Effect.provideService(HostProcess.Platform, platform),
         Effect.provideService(HostProcess.Environment, { HOME: home }),
-        Effect.provideService(PosixShellProbeExecFile, () => ""),
+        Effect.provideService(PosixShellProbe, () => Effect.succeed("")),
         Effect.provideService(WindowsShellEnvironment, () => Effect.succeed({})),
         Effect.provide(
           ConfigProvider.layer(

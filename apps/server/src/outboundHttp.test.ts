@@ -5,13 +5,11 @@ import * as NodeNet from "node:net";
 import * as NodeTls from "node:tls";
 import { it } from "@effect/vitest";
 import * as Effect from "effect/Effect";
-import {
-  FetchHttpClient,
-  HttpClient,
-  HttpClientError,
-  HttpClientRequest,
-  HttpClientResponse,
-} from "effect/http";
+import * as FetchHttpClient from "effect/http/FetchHttpClient";
+import * as HttpClient from "effect/http/HttpClient";
+import * as HttpClientError from "effect/http/HttpClientError";
+import * as HttpClientRequest from "effect/http/HttpClientRequest";
+import * as HttpClientResponse from "effect/http/HttpClientResponse";
 import * as Undici from "undici";
 import { afterAll, afterEach, beforeAll, describe, expect, vi } from "vite-plus/test";
 
@@ -19,10 +17,10 @@ import {
   builtinFetchUsesHttp2,
   configureOutboundFetchDispatcher,
   ignoreMacosTypeOfServiceEinval,
-  installSystemCaCertificates,
   mergeLoopbackNoProxy,
   outboundHttpErrorDetail,
   resolveAutoEnvProxyConfig,
+  trustSystemCertificates,
 } from "./outboundHttp.ts";
 
 // Non-secret, self-signed 127.0.0.1 certificate, valid until 2126; ALPN h2 requires TLS.
@@ -101,6 +99,62 @@ describe("configureOutboundFetchDispatcher HTTP/1.1 enforcement", () => {
         configureOutboundFetchDispatcher({ env: {} });
         expect(yield* versionViaBuiltinFetch()).toBe("1.1");
       }),
+  );
+});
+
+describe("trustSystemCertificates", () => {
+  afterEach(() => vi.unstubAllEnvs());
+
+  it("preserves OpenSSL trust when only extra certificates are enumerable", () => {
+    trustSystemCertificates({
+      getCACertificates: (type) =>
+        type === "system" ? [TEST_CERT] : [NodeTls.rootCertificates[0]!],
+      setDefaultCACertificates: () => expect.unreachable("OpenSSL roots cannot be replaced"),
+    });
+  });
+
+  it("skips an expired system CA", () => {
+    vi.useFakeTimers({ toFake: ["Date"], now: Date.UTC(2127, 0, 1) });
+    try {
+      trustSystemCertificates({
+        getCACertificates: (type) => {
+          if (type === "system") return [TEST_CERT];
+          return type === "default" ? [NodeTls.rootCertificates[0]!] : [];
+        },
+        setDefaultCACertificates: () => expect.unreachable("The only new CA has expired"),
+      });
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it.effect.each([
+    { path: "Node TLS", fallback: false },
+    { path: "the HTTP/1.1 proxy dispatcher", fallback: true },
+  ])("trusts a system-only CA via $path", ({ fallback }) =>
+    Effect.gen(function* () {
+      const previous = NodeTls.getCACertificates("default");
+      yield* Effect.addFinalizer(() =>
+        Effect.sync(() => NodeTls.setDefaultCACertificates(previous)),
+      );
+      NodeTls.setDefaultCACertificates(defaultCaCertificates);
+      vi.stubEnv("no_proxy", "127.0.0.1");
+      Undici.setGlobalDispatcher(new Undici.EnvHttpProxyAgent());
+      expect(yield* Effect.flip(versionViaBuiltinFetch())).toMatchObject({
+        reason: {
+          _tag: "TransportError",
+          cause: { cause: { code: "DEPTH_ZERO_SELF_SIGNED_CERT" } },
+        },
+      });
+      trustSystemCertificates({
+        getCACertificates: (type) =>
+          type === "system" ? [TEST_CERT] : NodeTls.getCACertificates(type),
+        setDefaultCACertificates: fallback ? undefined : NodeTls.setDefaultCACertificates,
+      });
+      const version = yield* versionViaBuiltinFetch();
+      expect(Undici.getGlobalDispatcher()).toBeInstanceOf(Undici.EnvHttpProxyAgent);
+      if (fallback) expect(version).toBe("1.1");
+    }).pipe(Effect.scoped),
   );
 });
 
@@ -297,74 +351,6 @@ describe("configureOutboundFetchDispatcher", () => {
       expect(Undici.getGlobalDispatcher()).toBeInstanceOf(Undici.Agent);
       expect(Undici.getGlobalDispatcher()).not.toBeInstanceOf(Undici.EnvHttpProxyAgent);
     }
-  });
-});
-
-describe("installSystemCaCertificates", () => {
-  it("appends only missing system roots while preserving existing default roots", () => {
-    let installed: ReadonlyArray<string> | undefined;
-    const tls = {
-      getCACertificates: (type: "default" | "system") =>
-        type === "default" ? ["bundled-1", "extra-1"] : ["bundled-1", "corp-root"],
-      setDefaultCACertificates: (certs: ReadonlyArray<string>) => {
-        installed = certs;
-      },
-    };
-    expect(installSystemCaCertificates({ execArgv: [], nodeOptions: "", tls })).toBe(true);
-    expect(installed).toEqual(["bundled-1", "extra-1", "corp-root"]);
-  });
-
-  it("skips when CA flags are explicit, default trust is non-enumerable, or nothing is missing", () => {
-    let calls = 0;
-    const makeTls = (defaults: ReadonlyArray<string>, system: ReadonlyArray<string>) => ({
-      getCACertificates: (type: "default" | "system") => (type === "default" ? defaults : system),
-      setDefaultCACertificates: () => {
-        calls++;
-      },
-    });
-    expect(
-      installSystemCaCertificates({
-        execArgv: ["--use-system-ca"],
-        nodeOptions: "",
-        tls: makeTls(["a"], ["b"]),
-      }),
-    ).toBe(false);
-    expect(
-      installSystemCaCertificates({
-        execArgv: ["--use-bundled-ca"],
-        nodeOptions: "",
-        tls: makeTls(["a"], ["b"]),
-      }),
-    ).toBe(false);
-    expect(
-      installSystemCaCertificates({
-        execArgv: [],
-        nodeOptions: "--tls-max-v1.2 --use-openssl-ca",
-        tls: makeTls(["a"], ["b"]),
-      }),
-    ).toBe(false);
-    expect(
-      installSystemCaCertificates({
-        execArgv: [],
-        nodeOptions: "--use-bundled-ca",
-        tls: makeTls(["a"], ["b"]),
-      }),
-    ).toBe(false);
-    expect(
-      installSystemCaCertificates({
-        execArgv: [],
-        nodeOptions: "",
-        tls: makeTls([], ["b"]),
-      }),
-    ).toBe(false);
-    expect(
-      installSystemCaCertificates({
-        execArgv: [],
-        nodeOptions: "",
-        tls: makeTls(["a"], ["a"]),
-      }),
-    ).toBe(false);
-    expect(calls).toBe(0);
   });
 });
 

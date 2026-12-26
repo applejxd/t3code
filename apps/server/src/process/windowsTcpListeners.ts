@@ -215,6 +215,8 @@ const runNetstatUncached = Effect.fn("windowsTcpListeners.netstat")(function* (
 export const queryWindowsTcpListeners = Effect.fn("windowsTcpListeners.query")(function* (
   processRunner: ProcessRunner.ProcessRunner["Service"],
   netstatCommand: string,
+  // A decision that closes or keeps a session reads the listeners again instead of a cached copy.
+  options?: { readonly fresh?: boolean },
 ) {
   if ((yield* HostProcess.Platform) === "win32") {
     const binding = yield* NativeBinding;
@@ -226,7 +228,11 @@ export const queryWindowsTcpListeners = Effect.fn("windowsTcpListeners.query")(f
 
   const state = getNetstatState(processRunner, netstatCommand);
   const nowMillis = yield* Clock.currentTimeMillis;
-  if (state.cached !== undefined && state.cached.expiresAtMillis > nowMillis) {
+  if (
+    options?.fresh !== true &&
+    state.cached !== undefined &&
+    state.cached.expiresAtMillis > nowMillis
+  ) {
     return state.cached.listeners;
   }
 

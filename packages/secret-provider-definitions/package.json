@@ -3,14 +3,8 @@
   "private": true,
   "type": "module",
   "exports": {
-    "./registry": {
-      "types": "./src/registry.ts",
-      "import": "./src/registry.ts"
-    },
-    "./bitwarden": {
-      "types": "./src/bitwarden.ts",
-      "import": "./src/bitwarden.ts"
-    }
+    "./registry": "./src/registry.ts",
+    "./bitwarden": "./src/bitwarden.ts"
   },
   "dependencies": {
     "@t3tools/secret-provider-core": "workspace:*",
