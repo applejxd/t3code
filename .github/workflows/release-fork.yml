@@ -10,7 +10,7 @@ name: Release (fork)
 #     and the SHA256SUMS file both installers verify against;
 #   - the Windows x64 desktop installer, with its updater manifest (latest.yml).
 #
-# Versioning: push a `v<base>-fork.<n>` tag, for example v0.1.10-fork.1, where
+# Versioning: dispatch from stable to release `v<base>-fork.<n>`, for example v0.1.10-fork.1, where
 # <base> is the upstream x.y.z the build is based on and <n> counts this fork's
 # releases of it. Upstream tags plain vX.Y.Z and only the -nightly. and
 # -preview. suffixes, so a -fork. tag can never collide with a tag fetched from
@@ -43,17 +43,14 @@ name: Release (fork)
 #
 # Dropped from release.yml: nightly/preview trains, the quality and test gates,
 # the Cloudflare relay lookup, npm, AUR, Vercel, Discord, and the version-bump
-# commit to main. Run CI separately before tagging.
+# commit to main. Run CI separately before dispatching.
 
 on:
-  push:
-    tags:
-      - "v[0-9]+.[0-9]+.[0-9]+-fork.[0-9]+"
   # The file must be on the default branch for the Run workflow button to exist.
   workflow_dispatch:
     inputs:
       version:
-        description: "Full fork version to release, without the v (for example 0.1.10-fork.1). Builds the selected branch or tag."
+        description: "Full fork version to release, without the v (for example 0.1.10-fork.1). Select the stable branch."
         required: true
         type: string
       draft:
@@ -67,9 +64,9 @@ on:
         default: false
         type: boolean
 
-# Per version, so two quick tags both run instead of the second replacing the first in the queue.
+# `v` 付き・なしの同じ版も、重複チェックを並行して通らないよう直列化する。
 concurrency:
-  group: release-fork-${{ inputs.version || github.ref_name }}
+  group: release-fork
   cancel-in-progress: false
 
 permissions:
@@ -83,6 +80,9 @@ jobs:
     if: github.repository != 'pingdotgg/t3code'
     runs-on: ubuntu-24.04
     timeout-minutes: 5
+    permissions:
+      # 下書きは push 権限のあるトークンでなければ一覧に出ない。
+      contents: write
     outputs:
       version: ${{ steps.meta.outputs.version }}
       tag: ${{ steps.meta.outputs.tag }}
@@ -94,9 +94,42 @@ jobs:
       clerk_cli_oauth_client_id: ${{ steps.meta.outputs.clerk_cli_oauth_client_id }}
       relay_url: ${{ steps.meta.outputs.relay_url }}
     steps:
+      - &guard_release
+        name: Reject wrong ref or existing release version
+        shell: bash
+        env:
+          GH_TOKEN: ${{ github.token }}
+          DISPATCH_VERSION: ${{ inputs.version }}
+        run: |
+          set -euo pipefail
+
+          if [[ "$GITHUB_REF" != refs/heads/stable ]]; then
+            echo "::error::Dispatch must target refs/heads/stable."
+            exit 1
+          fi
+          version="${DISPATCH_VERSION#v}"
+          if [[ ! "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+-fork\.[0-9]+$ ]]; then
+            echo "::error::Release version must look like x.y.z-fork.n, for example 0.1.10-fork.1."
+            exit 1
+          fi
+          repo="repos/$GITHUB_REPOSITORY"
+          for tag in "v$version" "$version"; do
+            existing="$(gh api "$repo/git/matching-refs/tags/$tag" --jq ".[] | select(.ref == \"refs/tags/$tag\") | .ref")"
+            if [[ -n "$existing" ]]; then
+              echo "::error::Tag $tag already exists."
+              exit 1
+            fi
+          done
+          existing="$(gh api "$repo/releases?per_page=100" --paginate --jq ".[] | select(.tag_name == \"v$version\" or .tag_name == \"$version\") | .tag_name")"
+          if [[ -n "$existing" ]]; then
+            echo "::error::A release (possibly a draft) already exists for $version."
+            exit 1
+          fi
+
       - name: Checkout
         uses: actions/checkout@d23441a48e516b6c34aea4fa41551a30e30af803 # v6.1.0
         with:
+          persist-credentials: false
           sparse-checkout: /.env.example
           sparse-checkout-cone-mode: false
 
@@ -109,31 +142,10 @@ jobs:
           DISPATCH_SKIP_MACOS: ${{ inputs.skip_macos }}
         run: |
           set -euo pipefail
-
-          if [[ "$GITHUB_EVENT_NAME" == "workflow_dispatch" ]]; then
-            raw="$DISPATCH_VERSION"
-            draft="$DISPATCH_DRAFT"
-            skip_macos="$DISPATCH_SKIP_MACOS"
-          else
-            raw="$GITHUB_REF_NAME"
-            draft=false
-            skip_macos=false
-          fi
-          version="${raw#v}"
-          # x.y.z-fork.n only: the installers look for exactly this form, and it
-          # cannot collide with an upstream tag.
-          if [[ ! "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+-fork\.[0-9]+$ ]]; then
-            echo "::error::Release version must look like x.y.z-fork.n, for example 0.1.10-fork.1 (got '$raw')."
-            exit 1
-          fi
+          version="${DISPATCH_VERSION#v}"
           tag="v$version"
-
-          # An existing tag must be the commit being built, or the assets and the tag disagree.
-          existing="$(git ls-remote --tags origin "refs/tags/$tag" "refs/tags/$tag^{}" | awk 'END { print $1 }')"
-          if [[ -n "$existing" && "$existing" != "$GITHUB_SHA" ]]; then
-            echo "::error::Tag $tag already points at $existing, but this run builds $GITHUB_SHA."
-            exit 1
-          fi
+          draft="$DISPATCH_DRAFT"
+          skip_macos="$DISPATCH_SKIP_MACOS"
 
           # The public T3 Connect identifiers upstream bakes into every build
           # (see .env.example). The Cloudflare lookup release.yml uses for
@@ -486,6 +498,9 @@ jobs:
             fi
             echo 'EOF'
           } >> "$GITHUB_OUTPUT"
+
+      # 公開ジョブだけの再実行でも、先に作られたリリースを上書きしない。
+      - *guard_release
 
       - name: Publish release
         uses: softprops/action-gh-release@8a0cd651e5b2365bd640854a3fa5dfc70e4875f3 # v3.0.4
