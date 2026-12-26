@@ -44,7 +44,8 @@ fork の重複を消します。意図が反映されていなければ、新し
   `-preview.` しか付けないので、タグが衝突しません。
 - 場所: `.github/workflows/release-fork.yml`。Windows のビルドは `release-desktop.yml` を変更せずに呼びます。
   公開成功後は当 run の中間 Artifacts を即削除し、GitHub Free の 500 MB ストレージ枠超過を防ぎます（`ab14781e`）。
-  普段は無効にしてあり、リリースのときだけ有効にします（[fork のリリース手順](#fork-のリリース手順)）。
+  常時有効にし、`stable` を指定した `workflow_dispatch` でだけビルドします。タグの push では起動せず、同じ版のタグや
+  Release（下書き含む）があればビルドしません（[fork のリリース手順](#fork-のリリース手順)）。
 - 取り込み時: `release-desktop.yml` やビルドスクリプトが変わったら、fork の workflow が渡す入力が合っているか
   確認します。
 
@@ -473,43 +474,20 @@ fork の重複を消します。意図が反映されていなければ、新し
    - 認証・権限・秘密・コマンド実行: `apps/server/src/{auth,secrets,mcp}`、provider adapter での権限バイパス・任意コマンド実行・秘密漏洩リスク
    - fork 上の定期 workflow: 新規 `schedule:`（cron）ワークフローの有無（`push` 後に `gh workflow disable` が必要）
      重大な懸念があれば手順 7 のコマンドを出さず、`セキュリティ要確認` として根拠箇所を報告して止まります。問題がなければ報告に診断結果を記載します。
-7. **統合から公開までのコマンドを、1 ブロックで報告します**。エージェントは、本体にも GitHub の workflow にも触れません。
-   `git push` は deny、`gh workflow enable` と `gh release edit` は ask で、定期実行が自動で行うと承認の待ちで止まるためです。
-   まず、本体に触れずに確かめます。衝突があれば、ブロックを出さず `統合不可（衝突）` で止まります。
-   - `git worktree list` で、本体が `[stable]` であること。
-   - `git merge-tree --write-tree stable <枝>` が 0 で終わること。
-   - `git diff --quiet stable <枝> -- pnpm-lock.yaml`（0 は変更なし、1 は変更あり、それ以外はエラーとして止まります）。
-
-   次の行を `&&` でつないで 1 ブロックにし、状態行（[報告の先頭](#報告の先頭)）の次に書きます。行は条件で出し分けます。
-
-   - 先頭の行（毎回、`&&` なし）: `cd <本体の checkout>`
-   - 枝に未統合があるとき: `&& git merge --no-ff -m "Merge branch '<枝>' into stable" <枝>`
-   - lockfile が変わるとき: `&& mise x pnpm -- pnpm install --frozen-lockfile --ignore-scripts`
-     （`mise` が無い機では `pnpm`。`--ignore-scripts` は git hooks の書き換えを避けます）
-   - 統合するか、未 push があるとき: `&& git push origin stable`
-     （`scripts/install.*` が変わっていれば、push で `publish-installers.yml` が Pages に配信します）
-   - `<タグ>-fork.*` リリースが無いとき（版は `<タグ>-fork.<n+1>`、初回は `.1`）: 下見ビルドから公開まで。
-     [fork のリリース手順](#fork-のリリース手順) の手順 2〜4 をつなげたものです。順に、`gh workflow enable`、
-     `gh workflow run`（`-f draft=true`）、数秒待つ、`gh workflow disable`、run ID の取得、`gh run watch --exit-status`、
-     draft の成果物が 8 件であることの確認、`gh release edit --draft=false --latest`、
-     `gh api repos/applejxd/t3code/actions/workflows/release-fork.yml --jq .state` で `disabled_manually` のままであることの表示です。
-
-   下見ビルドから公開までは、約 12〜30 分、ターミナルが塞がります。途中で失敗したら、その行で止まります。`enable` の後で
-   止まったときは、`gh workflow disable release-fork.yml -R applejxd/t3code` を実行してください。
-   - このブロックは、Linux x64 の動作確認（`sha256sum -c` と `--version`）を含みません。公開前に確かめたいときは、
-     `gh run watch` の行までで止めて、エージェントに依頼してください。
-   - 本体の依存更新は、ブロックに含めてあります。Electron の postinstall 等が要るときだけ、本体で `vp i` を実行します。
-
-   枝は、統合のマージコミット分だけ `stable` より古くなります。次の実行が手順 4 で追いつかせます。
+7. **利用者に `stable` の統合・push だけを案内します**。`git worktree list` で本体が `[stable]` であることと、
+   `git merge-tree --write-tree stable <枝>` が成功することを確認します。衝突があれば `統合不可（衝突）` で止まります。
+   未統合・未 push に応じて、`cd <本体の checkout>` と `git merge --no-ff --no-edit <枝> && git push origin stable` の最大 2 行を案内します
+   （統合済みなら `git push origin stable` のみ、push 済みなら案内不要）。リリース待ちなら、push を確認したエージェントが
+   [fork のリリース手順](#fork-のリリース手順) に進みます。枝は次回の手順 4 で `stable` に追いつきます。
 
 ### 報告の先頭
 
 最初の行に状態を書きます。コマンドが要るときは、次の行に、そのまま実行できる 1 ブロックを書きます
-（`<本体の checkout>`、`<枝>`、版を実際の値に置き換えたもの）。
+（`<本体の checkout>` と `<枝>` は実際の値に置き換えます）。
 
 - 取り込み済み: `取り込み済み` で始まる 1 行で終わります。
 - 新しいリリースを枝にマージして検証した: `検証済み（v<タグ> を取り込み）`。続けて 1 ブロック、変更の要点、検証の結果、セキュリティ診断の結果を書きます。
-- 前回の待ちを見つけた: `統合待ち（<未統合の最も古いコミットの日付> から）`。日付は手順 2 で控えたものです。未統合が 0 で、未 push かリリース待ちだけのときは、`統合待ち（push・リリース待ち）` です。続けて 1 ブロックを書きます。
+- 前回の待ちを見つけた: `統合待ち（<未統合の最も古いコミットの日付> から）`。日付は手順 2 で控えたものです。未統合が 0 なら `統合待ち（push 待ち）`、push 済みなら `リリース待ち` です。コマンドは統合か push が必要なときだけ書きます。
 - `git merge-tree` が 0 以外（衝突）: `統合不可（衝突）`。コマンドは書かず、衝突したファイルを書きます。
 - セキュリティ診断で重大な懸念を見つけた: `セキュリティ要確認`。コマンドは書かず、該当箇所と根拠を書きます。
 - 判定が想定外（API のエラー、本体の checkout の状態が違う、など）: `要確認（<理由>）`。原因を探さず、結果と根拠を書いて止まります。
@@ -525,7 +503,7 @@ fork の重複を消します。意図が反映されていなければ、新し
 
 - 次の実行は、手順 2 で統合待ちと判定し、手順 4 から検証までをやり直します。新しいリリースが来ていれば、枝の上に
   さらにマージして、まとめて報告します。
-- 利用者は、報告のブロックを端末で実行します（Pi の承認は要りません）。
+- 利用者は、統合・push が必要なときだけ報告のブロックを端末で実行します。
 - 枝と、束縛したスレッドは、統合が済むまで削除しません。スレッドを削除するとタスクも消えます。
 
 ### toolchain と既知の失敗
@@ -556,87 +534,17 @@ fork の重複を消します。意図が反映されていなければ、新し
 
 ## fork のリリース手順
 
-`v<base>-fork.<n>`（例: `v0.1.11-fork.1`）を GitHub Release に出す手順です。`release-fork.yml` が、CLI アーカイブ 3 つ、
-Windows CLI zip、`SHA256SUMS`、署名なしの Windows x64 インストーラ（`.blockmap` と `latest.yml` を含めて 8 ファイル）を作ります。
-定期実行は、新しい upstream リリースを取り込んだとき、下の手順 2〜4 をつないだコマンドを報告します
-（[取り込み手順](#upstream-の取り込み手順) の手順 7）。実行するのは利用者です。
+**利用者は `stable` の統合・push のみ**（[取り込み手順](#upstream-の取り込み手順) の手順 7）。以降はエージェントが担当します。
 
-- **`release-fork.yml` は、普段は無効にしておきます**（GitHub 上の設定で、状態は `disabled_manually`）。無効のまま起動すると
-  `HTTP 422: Cannot trigger a 'workflow_dispatch' on a disabled workflow` で失敗します。誰が・なぜ無効にしたかの記録は
-  ありません。v0.1.10 と v0.1.11 は、どちらも「下見の間だけ有効にし、公開は無効のまま」という流れで出しました。
-- **有効化しても `HTTP 422: Actions has been disabled for this repository.` が出るとき**: upstream の `.github/workflows/` 更新を
-  取り込んだ後など、fork の Actions 実行同意フラグが外れていることがあります（REST API の `actions/permissions` は `enabled: true` のまま、
-  モバイルアプリにも表示されません）。Web ブラウザで `https://github.com/applejxd/t3code/actions` トップ画面を開き、緑の有効化ボタン
-  （`I understand my workflows, go ahead and enable them`）を押すと解消します。不要な upstream の `schedule:`（cron）ワークフローは
-  `disabled_manually` にしておきます。
-- **CI は `stable` では走りません**（`ci.yml` は PR と `main` への push だけ）。下見ビルドが、取り込んだコードを全プラットフォームで
-  ビルドして確かめる、唯一の機会です。
-- **draft は `install.sh` と `install.ps1` から見えません**（どちらも draft を除外します）。GitHub の「latest」にも入りません
-  （`make_latest: false`）。
+1. 検証済みの `stable` が push され、別のリリース run が動いていないことを確認します。`v<base>-fork.<n>`（初回は `.1`）の
+   下書きを `gh workflow run release-fork.yml -R applejxd/t3code --ref stable -f version=<版>` で起動します（版に `v` は付けません）。
+2. 起動した run の成功、ビルドしたコミットが検証済みの `stable` と一致すること、下書きの配布物（Linux x64・arm64 と macOS arm64 の CLI、
+   Windows x64 の CLI zip・インストーラ・`.blockmap`・`latest.yml`、`SHA256SUMS`）を確認します。`skip_macos=true` など配布範囲を縮める場合は、起動前に利用者の確認を得ます。
+3. 下書きを公開し、`latest` とタグが対象版・ビルドしたコミットを指すことを確認して報告します。同じ版の下書きが既にあるときは、
+   再ビルドせず内容を確認します。
 
-次の `R`、`V` を使います。`V` は先頭の `v` を付けない版です。
-
-```sh
-R=applejxd/t3code; V=0.1.11-fork.1
-```
-
-1. **前提を確かめます**。`stable` を push 済みで、同じ版のタグ・リリース・draft が無く、実行中の run が無いことが条件です。
-   同じ版は、タグ push と dispatch で並行実行のキーが違うので、排他されません。
-
-   ```sh
-   gh api repos/$R/branches/stable --jq .commit.sha                  # git rev-parse stable と一致
-   gh api repos/$R/git/matching-refs/tags/v$V --jq length            # 0
-   gh api repos/$R/releases --jq "[.[] | select(.tag_name==\"v$V\")] | length"   # 0
-   gh run list -R $R --workflow release-fork.yml --limit 5 --json status --jq '[.[] | select(.status!="completed")] | length'   # 0
-   ```
-
-2. **下見ビルド（draft、タグなし）**: 有効にして起動し、完了を待ってから、無効に戻します。
-
-   ```sh
-   gh workflow enable  release-fork.yml -R $R
-   gh workflow run     release-fork.yml -R $R --ref stable -f version=$V -f draft=true
-   gh run list -R $R --workflow release-fork.yml --limit 1           # 完了まで約 12〜30 分
-   gh workflow disable release-fork.yml -R $R                        # 完了後
-   ```
-
-   GitHub Actions の `macos-15` ランナー障害（[actions/runner-images#15291](https://github.com/actions/runner-images/issues/15291)）で
-   `Build macOS arm64` が 15 分タイムアウトし続ける場合のみ、`-f skip_macos=true` を付けて Linux + Windows の 7 ファイルで
-   出せます（既定は `false` なので、ランナー復帰後はそのまま通常どおり macOS 込みになります）。
-
-   有効な間は、`v*-fork.*` のタグを push しないでください（ビルドが走ります）。run が実行中のまま無効にした場合の挙動は
-   未確認です（v0.1.11 では、完了の約 1 分前に無効にしても、run は最後まで成功しました）。
-
-3. **確かめます**: run の全 job が success で、draft に 8 ファイルがあること。
-
-   ```sh
-   gh release view v$V -R $R --json isDraft,assets --jq '{isDraft, assets: [.assets[].name]}'
-   ```
-
-   成果物は `t3-<V>-{darwin-arm64,linux-arm64,linux-x64}.tar.gz`、`t3-<V>-win32-x64.zip`、`T3-Code-<V>-x64.exe`
-   （と `.blockmap`）、`latest.yml`、`SHA256SUMS` です。動作は、Linux x64 のアーカイブを取得して見られます。
-   `sha256sum -c --ignore-missing SHA256SUMS` が OK で、`./t3 --version` が `t3 v<V>` と出れば十分です。
-
-4. **公開します**（workflow は無効のまま）: Releases ページの「Publish release」、または次のコマンド（未検証）です。
-   公開で、タグ `v<V>` が、下見をしたコミットに作られます。
-
-   ```sh
-   gh release edit v$V -R $R --draft=false --latest
-   ```
-
-   有効のまま公開すると、タグの作成でビルドが再び走るおそれがあります（有効のときの挙動は未確認です。v0.1.10 と
-   v0.1.11 は無効のまま公開し、再ビルドは走りませんでした）。
-
-5. **公開後に確かめます**:
-
-   ```sh
-   gh api repos/$R/releases/latest --jq .tag_name                    # v<V>
-   gh api repos/$R/git/ref/tags/v$V --jq '.object.sha[0:8]'          # 下見をしたコミット
-   ```
-
-6. **やめるとき**: draft を削除します（`gh release delete v$V -R $R`）。タグは作られていないので、他の片付けは要りません。
-
-下見を飛ばして、有効にしてからタグを push する方法もあります。ビルドが終わると、すぐ公開されて「latest」になります。
-取り消しに手間がかかるので、使いません。
+旧運用から移行するとき、まだ無効なら、新しい workflow が `stable` に入ってから一度だけ GitHub の Actions 画面で有効化します。
+以後は切り替え不要です。
 
 ## 定期見直しアイテム（運用検討事項）
 
